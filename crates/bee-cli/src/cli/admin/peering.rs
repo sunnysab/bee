@@ -13,7 +13,7 @@ pub(super) fn install(
     let bytes = super::read_bounded(
         path,
         if command == "install-issuer-delegation" {
-            bee_core::peering::authorization::PEERING_ISSUER_DELEGATION_MAX_BYTES
+            bee_core::peering::authorization::ISSUER_DELEGATION_BYTES
         } else {
             bee_core::peering::authorization::PEERING_ACCESS_CREDENTIAL_MAX_BYTES
         },

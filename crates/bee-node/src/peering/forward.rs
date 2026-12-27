@@ -647,22 +647,31 @@ impl Node {
     }
 
     pub(crate) fn peering_forward_node_owns_address(&self, node: NodeId, address: IpAddr, wall: u64) -> bool {
-        self.management_state().is_some_and(|state| {
-            state.claims().into_iter().any(|claim| {
-                claim.node == node
-                    && claim.address == address
-                    && claim.valid_until > wall
-                    && claim.kind != AddressClaimKind::Guest
+        self.peering_member_address_deadline(node, address, wall).is_some()
+    }
+
+    /// 成员证明不能越过地址租期，也不能使用由该成员代管的 Guest 地址。
+    pub(crate) fn peering_member_address_deadline(&self, node: NodeId, address: IpAddr, wall: u64) -> Option<u64> {
+        self.management_state()
+            .and_then(|state| {
+                state.claims().into_iter().find_map(|claim| {
+                    (claim.node == node
+                        && claim.address == address
+                        && claim.valid_until > wall
+                        && claim.kind != AddressClaimKind::Guest)
+                        .then_some(claim.valid_until)
+                })
             })
-        }) || self.address_view().is_some_and(|view| {
-            view.entries.into_iter().any(|entry| {
-                entry.node == node
-                    && entry.address == address
-                    && entry.valid_until > wall
-                    && entry.kind != AddressClaimKind::Guest
-                    && matches!(entry.phase, bee_core::ipam::Phase::Active)
+            .or_else(|| {
+                self.address_view()?.entries.into_iter().find_map(|entry| {
+                    (entry.node == node
+                        && entry.address == address
+                        && entry.valid_until > wall
+                        && entry.kind != AddressClaimKind::Guest
+                        && matches!(entry.phase, bee_core::ipam::Phase::Active))
+                    .then_some(entry.valid_until)
+                })
             })
-        })
     }
 
     pub(crate) fn peering_forward_address(&self, node: NodeId, wall: u64, ipv6: bool) -> Option<IpAddr> {
@@ -693,14 +702,20 @@ impl Node {
         &self,
         relation: PeeringRelationId,
         credential_bytes: &[u8],
-        expected_member: NodeId,
+        sender: (NodeId, IpAddr),
         expected_network: bee_core::NetworkId,
         expected_root: [u8; 32],
         wall: u64,
     ) -> Result<PeeringMemberCredential> {
         let credential = PeeringMemberCredential::decode(credential_bytes)?;
         credential.verify_for_network(expected_root, expected_network, relation, wall, true)?;
-        if credential.member != expected_member {
+        if credential.member != sender.0
+            || credential
+                .delegation
+                .as_ref()
+                .and_then(|d| d.scope)
+                .is_some_and(|scope| !scope.owns(sender.1))
+        {
             return Err(Error::Rpc(RpcFailure::PeeringDenied));
         }
         if !self.peering_member_credential_permits_data(relation, credential.issuing_network, &credential) {
@@ -1291,7 +1306,7 @@ impl Node {
         let credential = self.peering_forward_verify_member_credential(
             envelope.relation,
             credential_bytes,
-            envelope.sender,
+            (envelope.sender, envelope.sender_address),
             network,
             root,
             wall,
@@ -1361,7 +1376,7 @@ impl Node {
         let credential = self.peering_forward_verify_member_credential(
             relation,
             credential_bytes,
-            envelope.sender,
+            (envelope.sender, envelope.sender_address),
             remote_network,
             remote_root,
             wall,
@@ -1771,7 +1786,7 @@ impl Node {
         let credential = self.peering_forward_verify_member_credential(
             relation,
             credential_bytes,
-            envelope.sender,
+            (envelope.sender, envelope.sender_address),
             remote_network,
             remote_root,
             wall,

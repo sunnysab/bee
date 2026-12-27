@@ -3,8 +3,8 @@
 //! 未知或未授权查询统一得到不可用结果；目录可见不授予业务访问权限。
 
 use super::authorization::{
-    DELEGATION_PURPOSE_DISCOVERY, PEERING_ISSUER_DELEGATION_MAX_BYTES, PeeringIssuerDelegation, PeeringMemberInfo,
-    PeeringPurpose, PeeringRelationId, PeeringSubject, PeeringSubjectInfo,
+    DELEGATION_PURPOSE_DISCOVERY, PeeringIssuerDelegation, PeeringMemberInfo, PeeringPurpose, PeeringRelationId,
+    PeeringSubject, PeeringSubjectInfo,
 };
 use crate::identity::guest_id;
 use crate::identity::{self, Identity};
@@ -407,6 +407,31 @@ impl DirectoryRecord {
             }
             .into());
         }
+        if let Some(delegation) = &self.delegation {
+            if delegation.issuer != self.issuer
+                || delegation.network != self.publisher_network
+                || delegation.relation != self.relation
+            {
+                return Err(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated));
+            }
+            if let Some(scope) = delegation.scope {
+                let holder = identity::node_id(&self.issuer);
+                if self.members.len() > 1
+                    || !self.members.is_empty() && self.fields & DISCOVERY_FIELD_MEMBERS == 0
+                    || !self.candidates.is_empty() && self.fields & DISCOVERY_FIELD_CANDIDATES == 0
+                    || !self.services.is_empty()
+                    || self.members.iter().any(|m| {
+                        m.subject != PeeringSubject::Member(holder)
+                            || m.group != scope.group
+                            || !m.services.is_empty()
+                            || m.addresses.iter().any(|ip| !scope.owns(*ip))
+                    })
+                    || self.candidates.iter().any(|candidate| candidate.node != holder)
+                {
+                    return Err(Error::Rpc(RpcFailure::PeeringGrantOutOfScope));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -616,9 +641,7 @@ impl DirectoryRecord {
         let present = r.byte()?;
         let delegation = match present {
             0 => None,
-            1 => Some(PeeringIssuerDelegation::decode(
-                r.take(PEERING_ISSUER_DELEGATION_MAX_BYTES)?,
-            )?),
+            1 => Some(PeeringIssuerDelegation::decode(r.take(r.bytes.len() - r.pos)?)?),
             _ => {
                 return Err(DecodeError::InvalidValue {
                     field: "directory delegation",
@@ -688,7 +711,7 @@ impl DirectoryRecord {
                 .delegation
                 .as_ref()
                 .ok_or(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated))?;
-            delegation.verify(
+            delegation.verify_scoped(
                 root,
                 expected_network,
                 expected_relation,
@@ -879,6 +902,12 @@ impl DirectoryQuery {
         {
             return Err(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated));
         }
+        if let Some(scope) = self.delegation.as_ref().and_then(|d| d.scope)
+            && (self.requester_identity != PeeringSubject::Member(identity::node_id(&self.issuer))
+                || self.group != scope.group)
+        {
+            return Err(Error::Rpc(RpcFailure::PeeringGrantOutOfScope));
+        }
         Ok(())
     }
 
@@ -1046,9 +1075,7 @@ impl DirectoryQuery {
         let issuer = r.array()?;
         let delegation = match r.byte()? {
             0 => None,
-            1 => Some(PeeringIssuerDelegation::decode(
-                r.take(PEERING_ISSUER_DELEGATION_MAX_BYTES)?,
-            )?),
+            1 => Some(PeeringIssuerDelegation::decode(r.take(r.bytes.len() - r.pos)?)?),
             _ => {
                 return Err(DecodeError::InvalidValue {
                     field: "directory query delegation",
@@ -1104,7 +1131,7 @@ impl DirectoryQuery {
                 .delegation
                 .as_ref()
                 .ok_or(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated))?;
-            delegation.verify(
+            delegation.verify_scoped(
                 root,
                 expected_requester_network,
                 expected_relation,

@@ -367,10 +367,8 @@ fn privacy_relay_udp_handshake_forwarding_and_revocation() {
     };
     let relay_x = handshake(&mut x, &mut b, WALL);
     let relay_y = handshake(&mut y, &mut b, WALL);
-    x.peering_prepare_member_credential(relation, None, true, true, WALL)
-        .unwrap();
-    y.peering_prepare_member_credential(relation, None, true, true, WALL)
-        .unwrap();
+    x.peering_prepare_member_credential(relation, true, true, WALL).unwrap();
+    y.peering_prepare_member_credential(relation, true, true, WALL).unwrap();
 
     let y_service = y.transports.udp_local(0).unwrap();
     let rendezvous_key = [7; 32];

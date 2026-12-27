@@ -484,13 +484,22 @@ impl Node {
             purpose: PeeringPurpose::Discovery,
             policy_op,
         };
-        let cached = self.peering.enforcement.directory.get(&key, wall)?;
-        let record = cached.as_ref()?;
-        record
-            .members
-            .iter()
-            .find(|member| member.node == node)
+        self.peering
+            .enforcement
+            .directory
+            .get(&key, wall)
+            .flatten()
+            .and_then(|record| record.members.iter().find(|member| member.node == node))
             .map(|member| member.group)
+            .or_else(|| {
+                self.peering
+                    .enforcement
+                    .directory_target_members
+                    .iter()
+                    .find_map(|((id, _), (member, expiry))| {
+                        (*id == relation && *expiry > wall && member.node == node).then_some(member.group)
+                    })
+            })
     }
 
     pub(crate) fn directory_datagram(
@@ -529,11 +538,37 @@ impl Node {
         Ok(self.peering_directory_query_response_inner(bytes, wall, now)?.encoded)
     }
 
+    fn check_directory_scope(
+        &self,
+        delegation: Option<&bee_core::peering::authorization::PeeringIssuerDelegation>,
+    ) -> Result<()> {
+        let Some((d, scope)) = delegation.and_then(|d| d.scope.map(|scope| (d, scope))) else {
+            return Ok(());
+        };
+        let state = self
+            .management_state()
+            .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
+        if !state
+            .peering_relation(&d.relation.bytes())
+            .is_some_and(|entry| entry.relation.generation == scope.generation)
+            || !self.peering.enforcement.floors.permits(
+                d.relation,
+                d.network,
+                bee_core::peering::authorization::RevocationPurpose::Access,
+                scope.generation,
+                scope.version,
+            )
+        {
+            return Err(Error::Rpc(RpcFailure::PeeringRevoked));
+        }
+        Ok(())
+    }
     fn peering_directory_query_response_inner(&mut self, bytes: &[u8], wall: u64, now: u64) -> Result<DirectoryReply> {
         let query = DirectoryQuery::decode(bytes)?;
         let relation = query.relation;
         let (remote_network, remote_root) = self.privacy_relation_remote(relation, wall)?;
         query.verify_for_responder(remote_root, remote_network, relation, wall)?;
+        self.check_directory_scope(query.delegation.as_ref())?;
         // 只发布本关系 DHT 绑定 socket 上、当前有效且具备外部证明的地址；不跨 socket 或跨关系复用。
         #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
         let announce_external = {
@@ -708,6 +743,16 @@ impl Node {
                     services: Vec::new(),
                 });
             }
+            // 成员证明只覆盖本人。先过滤再匹配查询，避免借查询结果探知未获授权的其他成员。
+            if self.management_signer().is_none()
+                && let Some(scope) = self.peering_issuer_delegation(relation).and_then(|d| d.scope)
+            {
+                members.retain(|member| member.subject == PeeringSubject::Member(self.id()));
+                for member in &mut members {
+                    member.addresses.retain(|address| scope.owns(*address));
+                }
+                candidates.retain(|candidate| candidate.node == self.id());
+            }
             let has_selector = selector.is_some();
             let requested_node = match selector {
                 None => None,
@@ -851,6 +896,20 @@ impl Node {
         let relation = record.relation;
         let (remote_network, remote_root) = self.privacy_relation_remote(relation, wall)?;
         record.verify_for_requester(remote_root, remote_network, relation, self.id(), wall)?;
+        self.check_directory_scope(record.delegation.as_ref())?;
+        let scoped = record.delegation.as_ref().is_some_and(|d| d.scope.is_some());
+        // 成员可证明自己的虚拟地址，但不能指示接收方拨号到任意第三方端点。
+        // 保留签名原文供缓存核验，传输索引仅采纳本次直接收到回复的地址。
+        let mut observed;
+        let transport_record = if scoped {
+            observed = record.clone();
+            observed
+                .candidates
+                .retain(|candidate| arrival.is_some_and(|(_, endpoint)| candidate.endpoint == endpoint));
+            &observed
+        } else {
+            &record
+        };
         let matched_targets = self
             .peering
             .enforcement
@@ -865,17 +924,30 @@ impl Node {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let supplemental = !matched_targets.is_empty()
-            && self.peering_directory_cached(relation, wall).is_none_or(|cached| {
-                !cached
-                    .members
-                    .iter()
-                    .all(|cached_member| record.members.iter().any(|member| member.node == cached_member.node))
-            });
+        let cached = self.peering_directory_cached(relation, wall);
+        // 单个成员的目录不能淘汰同关系中其他成员的记录，或替换签发服务的全网视图。
+        let supplemental = if scoped {
+            cached.as_ref().is_some_and(|current| {
+                current.issuer != record.issuer || current.delegation.as_ref().is_none_or(|d| d.scope.is_none())
+            })
+        } else {
+            !matched_targets.is_empty()
+                && cached.as_ref().is_none_or(|cached| {
+                    !cached
+                        .members
+                        .iter()
+                        .all(|cached_member| record.members.iter().any(|member| member.node == cached_member.node))
+                })
+        };
         let socket_v4 = self.transports.udp_local_for_family(false).map(|(socket, _)| socket);
         let socket_v6 = self.transports.udp_local_for_family(true).map(|(socket, _)| socket);
         let mut protected = self.peering_relation_protected_addresses();
-        protected.extend(record.candidates.iter().map(|candidate| candidate.endpoint.ip()));
+        protected.extend(
+            transport_record
+                .candidates
+                .iter()
+                .map(|candidate| candidate.endpoint.ip()),
+        );
         let rejected = record
             .members
             .iter()
@@ -903,10 +975,13 @@ impl Node {
                         .insert((relation, *address), (member.clone(), record.expires));
                 }
             }
-            self.peering
-                .enforcement
-                .relation_wire
-                .index_directory_targeted(&record, socket_v4, socket_v6, wall, &protected);
+            self.peering.enforcement.relation_wire.index_directory_targeted(
+                transport_record,
+                socket_v4,
+                socket_v6,
+                wall,
+                &protected,
+            );
         } else {
             let policy_op = self
                 .management_state()
@@ -934,10 +1009,13 @@ impl Node {
                 .directory
                 .insert(key, Some(record.clone()), record.expires, wall)?;
             self.peering.enforcement.directory_refreshed.insert(relation, wall);
-            self.peering
-                .enforcement
-                .relation_wire
-                .index_directory(&record, socket_v4, socket_v6, wall, &protected);
+            self.peering.enforcement.relation_wire.index_directory(
+                transport_record,
+                socket_v4,
+                socket_v6,
+                wall,
+                &protected,
+            );
         }
         let observed_node = record
             .candidates

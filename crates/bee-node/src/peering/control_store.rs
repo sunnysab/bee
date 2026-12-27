@@ -19,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const CONTROL_VERSION: u8 = 3;
+const CONTROL_VERSION: u8 = 4;
 const CONTROL_MAX_BYTES: usize = 1024 * 1024;
 
 #[derive(Default, Serialize, Deserialize)]

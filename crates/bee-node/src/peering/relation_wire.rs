@@ -468,7 +468,13 @@ impl RelationWireState {
             if replace_members {
                 // 一条完整成员视图替代该关系旧地址；新记录期限变短也不能保留已移除的旧地址。
                 for entries in self.remote_addresses.values_mut() {
-                    entries.retain(|(relation, _, _)| *relation != record.relation);
+                    entries.retain(|(relation, node, _)| {
+                        *relation != record.relation
+                            || record
+                                .delegation
+                                .as_ref()
+                                .is_some_and(|d| d.scope.is_some() && bee_core::identity::node_id(&d.issuer) != *node)
+                    });
                 }
                 self.remote_addresses.retain(|_, entries| !entries.is_empty());
             }
@@ -1193,7 +1199,6 @@ impl Node {
     pub fn peering_prepare_member_credential(
         &mut self,
         relation: PeeringRelationId,
-        group: Option<u32>,
         data: bool,
         relay: bool,
         wall: u64,
@@ -1229,7 +1234,7 @@ impl Node {
             relation,
             network,
             &self.identity,
-            group.or(member_group),
+            member_group,
             data,
             relay,
             generation,

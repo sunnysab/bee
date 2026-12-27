@@ -1833,6 +1833,7 @@ impl Node {
                 .credentials_for(relation, remote_network, generation)
             {
                 if !credential.matches_request(&canonical, wall)
+                    || credential.check_member_signer(remote).is_err()
                     || !self.peering.enforcement.floors.permits(
                         relation,
                         remote_network,
@@ -1868,6 +1869,7 @@ impl Node {
                 .any(|other| {
                     other.policy_version == credential_version
                         && other.matches_request(&canonical, wall)
+                        && other.check_member_signer(remote).is_ok()
                         && self.peering.enforcement.floors.permits(
                             relation,
                             remote_network,
@@ -2312,18 +2314,8 @@ impl Node {
         network: NetworkId,
         credential: &PeeringMemberCredential,
     ) -> bool {
-        let permits = |purpose| {
-            self.peering.enforcement.floors.permits(
-                relation,
-                network,
-                purpose,
-                credential.generation,
-                credential.policy_version,
-            )
-        };
-        permits(RevocationPurpose::Relation)
-            && (credential.data && permits(RevocationPurpose::Access)
-                || credential.relay && permits(RevocationPurpose::Relay))
+        self.peering_member_credential_permits_data(relation, network, credential)
+            || self.peering_member_credential_permits_relay(relation, network, credential)
     }
 
     /// 数据用途检查：必须具备 data 权限，且 Access 与整关系水位均明确允许。
@@ -2333,16 +2325,7 @@ impl Node {
         network: NetworkId,
         credential: &PeeringMemberCredential,
     ) -> bool {
-        let permits = |purpose| {
-            self.peering.enforcement.floors.permits(
-                relation,
-                network,
-                purpose,
-                credential.generation,
-                credential.policy_version,
-            )
-        };
-        credential.data && permits(RevocationPurpose::Access) && permits(RevocationPurpose::Relation)
+        credential.data && self.member_proof_permits(relation, network, credential, RevocationPurpose::Access)
     }
 
     /// 中继用途检查：必须具备 relay 权限，且 Relay 与整关系水位均明确允许。
@@ -2352,16 +2335,29 @@ impl Node {
         network: NetworkId,
         credential: &PeeringMemberCredential,
     ) -> bool {
-        let permits = |purpose| {
-            self.peering.enforcement.floors.permits(
+        credential.relay && self.member_proof_permits(relation, network, credential, RevocationPurpose::Relay)
+    }
+
+    fn member_proof_permits(
+        &self,
+        relation: PeeringRelationId,
+        network: NetworkId,
+        credential: &PeeringMemberCredential,
+        purpose: RevocationPurpose,
+    ) -> bool {
+        credential.relation == relation
+            && credential.issuing_network == network
+            && self
+                .management_state()
+                .and_then(|state| state.peering_relation(&relation.bytes()))
+                .is_some_and(|entry| entry.relation.generation == credential.generation)
+            && self.peering.enforcement.floors.permits(
                 relation,
                 network,
                 purpose,
                 credential.generation,
                 credential.policy_version,
             )
-        };
-        credential.relay && permits(RevocationPurpose::Relay) && permits(RevocationPurpose::Relation)
     }
 
     pub(crate) fn peering_member_credential_current(
@@ -2425,6 +2421,16 @@ impl Node {
             .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?
             .network();
         credential.verify_for_network_context(expected_network, expected_relation, remote_root, local_network, wall)?;
+        if credential.delegation.as_ref().is_some_and(|d| d.scope.is_some()) {
+            let remote = if credential.subject == self.id() {
+                credential.target
+            } else if credential.target == self.id() {
+                credential.subject
+            } else {
+                return Err(Error::Rpc(RpcFailure::PeeringGrantOutOfScope));
+            };
+            credential.check_member_signer(remote)?;
+        }
         let active_generation = self
             .management_state()
             .and_then(|state| state.peering_relation(&expected_relation.bytes()))

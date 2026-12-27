@@ -10,10 +10,11 @@ use crate::routing::CidrPrefix;
 use crate::{DecodeError, Error, NetworkId, NodeId, Result, RpcFailure, random};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
-pub const PEERING_ISSUER_DELEGATION_MAX_BYTES: usize = 156;
+const MEMBER_SCOPE_BYTES: usize = 43;
+pub const ISSUER_DELEGATION_BYTES: usize = 5 + 6 + 32 + 32 + 1 + 8 + 8 + MEMBER_SCOPE_BYTES + 64;
 pub const PEERING_ACCESS_CREDENTIAL_MAX_BYTES: usize = 640;
 pub const PEERING_ACCESS_MAX_TTL_SECS: u64 = 300;
 pub const PEERING_REVOCATION_MAX_ENTRIES: usize = 1024;
@@ -23,6 +24,7 @@ pub const PEERING_FLOW_CAPACITY: usize = 1024;
 const RELATION_DOMAIN: &[u8] = b"bee-peering-relation-id-v1\0";
 const ACCESS_DOMAIN: &[u8] = b"bee-peering-access-credential-v1\0";
 const DELEGATION_DOMAIN: &[u8] = b"bee-peering-issuer-delegation-v1\0";
+const MEMBER_SCOPE_DOMAIN: &[u8] = b"bee-peering-member-scope-v2\0";
 const REVOCATION_DOMAIN: &[u8] = b"bee-peering-revocation-v1\0";
 const CREDENTIAL_MAGIC: &[u8; 4] = b"PAC1";
 const ACCESS_QUERY_MAGIC: &[u8; 4] = b"PAQ1";
@@ -843,6 +845,8 @@ impl PeeringAccessQuery {
         } else {
             credential.verify_for_network(expected_requester_network, expected_relation, root, now)?;
         }
+        // 自用证明只能以持有者自己的身份发起，目标的响应不能重放成请求。
+        credential.check_member_signer(self.request.initiator)?;
         if !credential.matches_request(&self.request, now) {
             return Err(Error::Rpc(RpcFailure::PeeringDenied));
         }
@@ -1124,7 +1128,88 @@ pub fn evaluate_access_subject<'a>(
     }
 }
 
-/// 根签发的短期签发者委派；绑定网络、关系、签发者和用途。
+/// 根在配置时证明成员本人可使用的地址和角色，不授权代签其他主体。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemberScope {
+    pub generation: u64,
+    pub version: u64,
+    pub group: Option<u32>,
+    pub relay: bool,
+    pub ipv4: Option<Ipv4Addr>,
+    pub ipv6: Option<Ipv6Addr>,
+}
+
+impl MemberScope {
+    pub fn owns(&self, address: IpAddr) -> bool {
+        match address {
+            IpAddr::V4(ip) => self.ipv4 == Some(ip),
+            IpAddr::V6(ip) => self.ipv6 == Some(ip),
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.generation == 0
+            || self.version == 0
+            || self.group == Some(0)
+            || self.ipv4.is_none() && self.ipv6.is_none()
+            || self.ipv4.is_some_and(|ip| {
+                ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || ip.is_broadcast() || ip.is_link_local()
+            })
+            || self.ipv6.is_some_and(|ip| {
+                ip.is_unspecified()
+                    || ip.is_loopback()
+                    || ip.is_multicast()
+                    || ip.is_unicast_link_local()
+                    || ip.to_ipv4_mapped().is_some()
+            })
+        {
+            return Err(Error::Rpc(RpcFailure::PeeringGrantOutOfScope));
+        }
+        Ok(())
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.extend(self.generation.to_be_bytes());
+        out.extend(self.version.to_be_bytes());
+        out.extend(self.group.unwrap_or_default().to_be_bytes());
+        out.push(u8::from(self.relay));
+        out.push(u8::from(self.ipv4.is_some()));
+        out.extend(self.ipv4.unwrap_or(Ipv4Addr::UNSPECIFIED).octets());
+        out.push(u8::from(self.ipv6.is_some()));
+        out.extend(self.ipv6.unwrap_or(Ipv6Addr::UNSPECIFIED).octets());
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        let generation = r.u64()?;
+        let version = r.u64()?;
+        let group = u32::from_be_bytes(r.array()?);
+        let relay = r.byte()?;
+        let has_v4 = r.byte()?;
+        let ipv4 = Ipv4Addr::from(r.array::<4>()?);
+        let has_v6 = r.byte()?;
+        let ipv6 = Ipv6Addr::from(r.array::<16>()?);
+        if relay > 1
+            || has_v4 > 1
+            || has_v6 > 1
+            || (has_v4 == 0) != ipv4.is_unspecified()
+            || (has_v6 == 0) != ipv6.is_unspecified()
+        {
+            return Err(Error::Rpc(RpcFailure::PeeringGrantOutOfScope));
+        }
+        let scope = Self {
+            generation,
+            version,
+            group: (group != 0).then_some(group),
+            relay: relay == 1,
+            ipv4: (has_v4 == 1).then_some(ipv4),
+            ipv6: (has_v6 == 1).then_some(ipv6),
+        };
+        scope.validate()?;
+        Ok(scope)
+    }
+}
+
+/// 统一委派证明。作用域全零表示服务委派，否则只能代表成员本人。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeeringIssuerDelegation {
     pub network: NetworkId,
@@ -1133,6 +1218,7 @@ pub struct PeeringIssuerDelegation {
     pub purposes: u8,
     pub not_before: u64,
     pub expires: u64,
+    pub scope: Option<MemberScope>,
     pub signature: [u8; 64],
 }
 
@@ -1144,6 +1230,35 @@ const ALL_DELEGATION_PURPOSES: u8 =
     DELEGATION_PURPOSE_ACCESS | DELEGATION_PURPOSE_RELAY | DELEGATION_PURPOSE_DISCOVERY | DELEGATION_PURPOSE_MEMBER;
 
 impl PeeringIssuerDelegation {
+    const MEMBER_PURPOSES: u8 = DELEGATION_PURPOSE_ACCESS | DELEGATION_PURPOSE_MEMBER | DELEGATION_PURPOSE_DISCOVERY;
+
+    pub fn sign_member(
+        root: &Identity,
+        network: NetworkId,
+        relation: PeeringRelationId,
+        issuer: [u8; 32],
+        scope: MemberScope,
+        not_before: u64,
+        expires: u64,
+    ) -> Result<Self> {
+        scope.validate()?;
+        if issuer == root.public() || network == [0; 6] || issuer == [0; 32] || expires <= not_before {
+            return Err(Error::Rpc(RpcFailure::PeeringGrantOutOfScope));
+        }
+        key(&issuer)?;
+        let mut value = Self::unsigned(
+            network,
+            relation,
+            issuer,
+            Self::MEMBER_PURPOSES,
+            not_before,
+            expires,
+            [0; 64],
+        );
+        value.scope = Some(scope);
+        value.signature = root.sign(&signing_input(MEMBER_SCOPE_DOMAIN, &value.body()));
+        Ok(value)
+    }
     pub fn sign(
         root: &Identity,
         network: NetworkId,
@@ -1194,6 +1309,7 @@ impl PeeringIssuerDelegation {
             purposes,
             not_before,
             expires,
+            scope: None,
             signature,
         }
     }
@@ -1206,27 +1322,35 @@ impl PeeringIssuerDelegation {
         out.push(self.purposes);
         out.extend(self.not_before.to_be_bytes());
         out.extend(self.expires.to_be_bytes());
+        if let Some(scope) = self.scope {
+            scope.encode(&mut out);
+        }
         out
     }
 
     pub fn encode(&self) -> Vec<u8> {
         let mut out = DELEGATION_MAGIC.to_vec();
-        out.push(1);
+        out.push(2);
         out.extend(self.body());
+        // 服务委派使用独立签名域，固定宽度的空作用域只用于传输。
+        if self.scope.is_none() {
+            out.extend([0; MEMBER_SCOPE_BYTES]);
+        }
         out.extend(self.signature);
         out
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() != 5 + 6 + 32 + 32 + 1 + 8 + 8 + 64 || &bytes[..4] != DELEGATION_MAGIC {
+        let expected = ISSUER_DELEGATION_BYTES;
+        if bytes.len() != expected || &bytes[..4] != DELEGATION_MAGIC {
             return Err(DecodeError::InvalidLength {
                 field: "peering issuer delegation",
-                expected: 156,
+                expected,
                 actual: bytes.len(),
             }
             .into());
         }
-        if bytes[4] != 1 {
+        if bytes[4] != 2 {
             return Err(DecodeError::UnsupportedVersion(bytes[4]).into());
         }
         let mut r = Reader::new(bytes, 5)?;
@@ -1236,6 +1360,12 @@ impl PeeringIssuerDelegation {
         let purposes = r.byte()?;
         let not_before = r.u64()?;
         let expires = r.u64()?;
+        let raw = r.take(MEMBER_SCOPE_BYTES)?;
+        let scope = if raw == [0; MEMBER_SCOPE_BYTES] {
+            None
+        } else {
+            Some(MemberScope::decode(&mut Reader::new(raw, 0)?)?)
+        };
         let signature = r.array::<64>()?;
         r.done()?;
         if network == [0; 6]
@@ -1243,6 +1373,7 @@ impl PeeringIssuerDelegation {
             || purposes == 0
             || purposes & !ALL_DELEGATION_PURPOSES != 0
             || expires <= not_before
+            || scope.is_some() && purposes != Self::MEMBER_PURPOSES
         {
             return Err(DecodeError::InvalidValue {
                 field: "peering issuer delegation",
@@ -1258,6 +1389,7 @@ impl PeeringIssuerDelegation {
             purposes,
             not_before,
             expires,
+            scope,
             signature,
         })
     }
@@ -1270,6 +1402,27 @@ impl PeeringIssuerDelegation {
         purpose: u8,
         now: u64,
     ) -> Result<()> {
+        if self.scope.is_some() {
+            return Err(Error::Rpc(RpcFailure::PeeringGrantOutOfScope));
+        }
+        self.verify_scoped(root, expected_network, expected_relation, purpose, now)
+    }
+
+    /// 只验证根签名和委派本身；调用方必须另外核对具体对象与 scope 的绑定。
+    pub fn verify_scoped(
+        &self,
+        root: [u8; 32],
+        expected_network: NetworkId,
+        expected_relation: PeeringRelationId,
+        purpose: u8,
+        now: u64,
+    ) -> Result<()> {
+        if let Some(scope) = self.scope {
+            scope.validate()?;
+            if self.issuer == root || self.purposes != Self::MEMBER_PURPOSES {
+                return Err(Error::Rpc(RpcFailure::PeeringGrantOutOfScope));
+            }
+        }
         if self.network != expected_network
             || self.relation != expected_relation
             || self.purposes & purpose != purpose
@@ -1281,7 +1434,12 @@ impl PeeringIssuerDelegation {
         if self.issuer == root {
             return Ok(());
         }
-        identity::verify_signature(&root, &signing_input(DELEGATION_DOMAIN, &self.body()), &self.signature)
+        let domain = if self.scope.is_some() {
+            MEMBER_SCOPE_DOMAIN
+        } else {
+            DELEGATION_DOMAIN
+        };
+        identity::verify_signature(&root, &signing_input(domain, &self.body()), &self.signature)
     }
 }
 
@@ -1497,6 +1655,18 @@ impl PeeringAccessCredential {
         {
             return Err(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated));
         }
+        if let Some(scope) = self.delegation.as_ref().and_then(|d| d.scope) {
+            let holder = PeeringSubject::Member(identity::node_id(&self.issuer));
+            let own_source =
+                self.subject_identity == holder && scope.owns(self.source) && self.subject_group == scope.group;
+            let own_destination = self.target_identity == holder && scope.owns(self.destination);
+            if self.generation != scope.generation
+                || self.policy_version != scope.version
+                || !(own_source || own_destination)
+            {
+                return Err(Error::Rpc(RpcFailure::PeeringGrantOutOfScope));
+            }
+        }
         key(&self.issuer)?;
         Ok(())
     }
@@ -1649,9 +1819,7 @@ impl PeeringAccessCredential {
         let present = r.byte()?;
         let delegation = match present {
             0 => None,
-            1 => Some(PeeringIssuerDelegation::decode(
-                r.take(PEERING_ISSUER_DELEGATION_MAX_BYTES)?,
-            )?),
+            1 => Some(PeeringIssuerDelegation::decode(r.take(r.bytes.len() - r.pos)?)?),
             _ => {
                 return Err(DecodeError::InvalidValue {
                     field: "peering access credential",
@@ -1686,6 +1854,13 @@ impl PeeringAccessCredential {
         Ok(result)
     }
 
+    /// 受限成员只能代表自己；凭据用于请求或响应时须按对应方向核对。
+    pub fn check_member_signer(&self, expected: NodeId) -> Result<()> {
+        if self.delegation.as_ref().is_some_and(|d| d.scope.is_some()) && identity::node_id(&self.issuer) != expected {
+            return Err(Error::Rpc(RpcFailure::PeeringGrantOutOfScope));
+        }
+        Ok(())
+    }
     /// 验证网络、关系、签发资格、期限和签名；撤销水位由调用方另行检查。
     pub fn verify_for_network(
         &self,
@@ -1709,7 +1884,7 @@ impl PeeringAccessCredential {
                 .delegation
                 .as_ref()
                 .ok_or(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated))?;
-            delegation.verify(
+            delegation.verify_scoped(
                 root,
                 expected_network,
                 expected_relation,

@@ -182,7 +182,7 @@ impl GuestRelationDescriptor {
         let delegation = match r.byte()? {
             0 => None,
             1 => Some(PeeringIssuerDelegation::decode(
-                r.take(PEERING_ISSUER_DELEGATION_MAX_BYTES)?,
+                r.take(bee_core::peering::authorization::ISSUER_DELEGATION_BYTES)?,
             )?),
             _ => {
                 return Err(Error::Decode(bee_core::DecodeError::InvalidValue {
@@ -261,9 +261,6 @@ impl GuestRelationDescriptor {
         )
     }
 }
-
-const PEERING_ISSUER_DELEGATION_MAX_BYTES: usize =
-    bee_core::peering::authorization::PEERING_ISSUER_DELEGATION_MAX_BYTES;
 
 fn guest_signing_input(domain: &[u8], body: &[u8]) -> Result<Vec<u8>> {
     if body.len() + domain.len() > 2048 {
@@ -1084,6 +1081,10 @@ impl GuestPeering {
             return Err(Error::Rpc(RpcFailure::PeeringDenied));
         }
         let local_access = PeeringAccessCredential::decode(&grant.local_access)?;
+        // 本侧 Guest 凭据必须来自治理根或专门获委派的服务，成员不能为 Guest 代签。
+        if local_access.delegation.as_ref().is_some_and(|d| d.scope.is_some()) {
+            return Err(Error::Rpc(RpcFailure::PeeringGrantOutOfScope));
+        }
         let remote_access = PeeringAccessCredential::decode(&grant.remote_access)?;
         let local_credential = PeeringMemberCredential::decode(&grant.local_credential)?;
         let local_root = descriptor.root;
@@ -1185,6 +1186,7 @@ impl GuestPeering {
         {
             return Err(Error::Rpc(RpcFailure::PeeringDenied));
         }
+        remote_access.check_member_signer(if role == 0 { target.id() } else { initiator.id() })?;
         if !local_access.matches_request(&request, wall) || !remote_access.matches_request(&request, wall) {
             return Err(Error::Rpc(RpcFailure::PeeringDenied));
         }
@@ -2609,7 +2611,7 @@ impl Node {
             .peering_issuer_delegation(relation)
             .cloned()
             .ok_or(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated))?;
-        if delegation.issuer != self.identity.public() {
+        if delegation.issuer != self.identity.public() || delegation.scope.is_some() {
             return Err(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated));
         }
         descriptor.with_delegation(delegation)?.sign(&self.identity)
@@ -3568,6 +3570,7 @@ impl Node {
                         snapshot.local_network,
                         wall,
                     )?;
+                    remote_pac.check_member_signer(access_request.target)?;
                     if !remote_pac.matches_request(&access_request, wall)
                         || remote_pac.target_identity != target_subject
                         || remote_pac.generation != snapshot.generation

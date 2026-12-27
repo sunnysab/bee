@@ -3,9 +3,7 @@
 //! 两个网络按关系固定彼此治理根；成员凭据绑定签发网络、成员身份和 Noise 公钥。
 //! 会话独立于实名动态 Peering 会话，不向中间节点暴露另一侧网络身份。
 
-use super::authorization::{
-    DELEGATION_PURPOSE_MEMBER, PEERING_ISSUER_DELEGATION_MAX_BYTES, PeeringIssuerDelegation, PeeringRelationId,
-};
+use super::authorization::{DELEGATION_PURPOSE_MEMBER, PeeringIssuerDelegation, PeeringRelationId};
 use crate::identity::{self, Identity, NOISE};
 use crate::identity::{SubjectKind, guest_id};
 use crate::peering::authorization::PeeringSubject;
@@ -350,6 +348,17 @@ impl PeeringMemberCredential {
         {
             return Err(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated));
         }
+        if let Some(scope) = self.delegation.as_ref().and_then(|d| d.scope)
+            && (self.is_guest()
+                || self.holder_public != self.issuer
+                || self.group != scope.group
+                || !self.data
+                || self.relay && !scope.relay
+                || self.generation != scope.generation
+                || self.policy_version != scope.version)
+        {
+            return Err(Error::Rpc(RpcFailure::PeeringGrantOutOfScope));
+        }
         Ok(())
     }
 
@@ -470,9 +479,7 @@ impl PeeringMemberCredential {
         let issuer = r.array()?;
         let delegation = match r.byte()? {
             0 => None,
-            1 => Some(PeeringIssuerDelegation::decode(
-                r.take(PEERING_ISSUER_DELEGATION_MAX_BYTES)?,
-            )?),
+            1 => Some(PeeringIssuerDelegation::decode(r.take(r.bytes.len() - r.pos)?)?),
             _ => {
                 return Err(DecodeError::InvalidValue {
                     field: "peering member delegation",
@@ -535,7 +542,7 @@ impl PeeringMemberCredential {
                 .delegation
                 .as_ref()
                 .ok_or(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated))?;
-            delegation.verify(
+            delegation.verify_scoped(
                 root,
                 expected_network,
                 expected_relation,
@@ -560,36 +567,10 @@ impl PeeringMemberCredential {
         now: u64,
         require_data: bool,
     ) -> Result<()> {
-        self.validate()?;
-        if self.issuing_network != expected_network
-            || self.relation != expected_relation
-            || self.member != expected_member
-            || self.holder_noise.as_slice() != expected_noise
-            || !(self.not_before..self.expires).contains(&now)
-            || require_data && !self.data
-            || self.issuer == [0; 32]
-        {
+        if self.member != expected_member || self.holder_noise.as_slice() != expected_noise {
             return Err(Error::Rpc(RpcFailure::PeeringDenied));
         }
-        if self.issuer == root {
-            // 根直接签发。
-        } else {
-            let delegation = self
-                .delegation
-                .as_ref()
-                .ok_or(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated))?;
-            delegation.verify(
-                root,
-                expected_network,
-                expected_relation,
-                DELEGATION_PURPOSE_MEMBER,
-                now,
-            )?;
-            if self.not_before < delegation.not_before || self.expires > delegation.expires {
-                return Err(Error::Rpc(RpcFailure::PeeringDelegationExpired));
-            }
-        }
-        identity::verify_signature(&self.issuer, &signed(CREDENTIAL_DOMAIN, &self.body()), &self.signature)
+        self.verify_for_network(root, expected_network, expected_relation, now, require_data)
     }
 }
 

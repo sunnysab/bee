@@ -14,6 +14,26 @@ pub(super) fn command() -> Command {
     let enabled = || flag("--enabled").help("启用策略；不指定则禁用");
     let selector = |name| required(name, "node:HEX|group:N[:future]|all[:future]");
     let subcommands = vec![
+        Command::new("sign-member-delegation")
+            .about("离线签发成员本人使用的 PID1 委托")
+            .long_about("离线签发成员本人使用的 PID1 委托。参数须来自已核验的当前治理状态或受信任导出；本命令不验证成员、地址归属、关系或期限是否仍有效。输出文件不可覆盖，安装前须核对。")
+            .args([
+                required("--root", "FILE").help("本网络当前治理根身份文件"),
+                required("--network", "HEX").help("本网络 ID，12 位小写十六进制字符"),
+                required("--relation", "HEX").help("关系 ID，64 位小写十六进制字符"),
+                required("--member-public", "HEX").help("成员身份公钥，64 位小写十六进制字符"),
+                required("--generation", "N").help("跨网关系代次"),
+                required("--version", "N").help("根认证的证明版本，须高于相应已撤销水位"),
+                required("--group", "N|none").help("成员组；无组时指定 none"),
+                required("--role", "data|data-relay")
+                    .value_parser(["data", "data-relay"])
+                    .help("成员须具有 data 权限；同时具有 relay 权限时指定 data-relay"),
+                required("--ipv4", "IP|none").help("成员拥有的 IPv4 地址；没有时指定 none"),
+                required("--ipv6", "IP|none").help("成员拥有的 IPv6 地址；没有时指定 none"),
+                required("--not-before", "UNIX_SECONDS").help("委托生效时间"),
+                required("--expires", "UNIX_SECONDS").help("委托到期时间"),
+                required("--output", "FILE").help("新建 PID1 公有证明文件，不覆盖已有文件"),
+            ]),
         signed(connection(Command::new("put-relation").about("设置跨网关系"))).args([
             required("--remote-network", "HEX"),
             required("--remote-root", "HEX"),
@@ -161,9 +181,78 @@ pub(super) fn command() -> Command {
 pub(super) fn dispatch(matches: &ArgMatches) -> ExitCode {
     match matches.subcommand() {
         #[cfg(target_os = "linux")]
+        Some(("sign-member-delegation", args)) => sign_member_delegation(args),
+        #[cfg(target_os = "linux")]
         Some((action, args)) => super::admin::peering(action, args),
         _ => super::bad_arguments(),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn sign_member_delegation(args: &ArgMatches) -> ExitCode {
+    match write_member_delegation(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("成员委托签发失败：{error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn write_member_delegation(args: &ArgMatches) -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    use bee_core::peering::authorization::{MemberScope, PeeringIssuerDelegation, PeeringRelationId};
+    use std::{
+        fs::OpenOptions,
+        io::Write,
+        net::{Ipv4Addr, Ipv6Addr},
+        path::Path,
+    };
+
+    let value = |name: &str| args.get_one::<String>(name).expect("required by clap").as_str();
+    let network = super::decode::<6>(value("--network")).context("无效的网络 ID")?;
+    let relation = PeeringRelationId::from_bytes(super::decode::<32>(value("--relation"))?).context("无效的关系 ID")?;
+    let issuer = super::decode::<32>(value("--member-public")).context("无效的成员公钥")?;
+    let generation = value("--generation").parse::<u64>().context("无效的关系代次")?;
+    let version = value("--version").parse::<u64>().context("无效的证明版本")?;
+    let group = match value("--group") {
+        "none" => None,
+        input => Some(input.parse::<u32>().context("无效的成员组")?),
+    };
+    let ipv4 = match value("--ipv4") {
+        "none" => None,
+        input => Some(input.parse::<Ipv4Addr>().context("无效的 IPv4 地址")?),
+    };
+    let ipv6 = match value("--ipv6") {
+        "none" => None,
+        input => Some(input.parse::<Ipv6Addr>().context("无效的 IPv6 地址")?),
+    };
+    ensure!(ipv4.is_some() || ipv6.is_some(), "至少指定一个成员拥有的地址");
+    let not_before = value("--not-before").parse::<u64>().context("无效的生效时间")?;
+    let expires = value("--expires").parse::<u64>().context("无效的到期时间")?;
+    let scope = MemberScope {
+        generation,
+        version,
+        group,
+        relay: value("--role") == "data-relay",
+        ipv4,
+        ipv6,
+    };
+    let root = bee_local_config::identity::load(Path::new(value("--root"))).context("无法加载治理根身份")?;
+    let delegation = PeeringIssuerDelegation::sign_member(&root, network, relation, issuer, scope, not_before, expires)
+        .context("无法签发成员委托")?;
+    let path = Path::new(value("--output"));
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .context("无法新建证明文件，现有文件不会被覆盖")?;
+    output
+        .write_all(&delegation.encode())
+        .context("证明文件写入失败，输出文件可能不完整")?;
+    output.sync_all().context("证明文件同步失败，输出文件状态不确定")?;
+    Ok(())
 }
 
 #[cfg(all(test, target_os = "linux"))]

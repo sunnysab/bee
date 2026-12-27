@@ -361,7 +361,14 @@ impl Node {
             active: true,
         };
         let verdict = self.peering_authorize_access_request(relation, &request, &initiator_info, &target_info, wall)?;
-        let expiry = verdict.expires.min(member.expires).min(directory_expires);
+        let source_expires = self
+            .peering_member_address_deadline(self.id(), request.initiator_address, wall)
+            .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
+        let expiry = verdict
+            .expires
+            .min(member.expires)
+            .min(directory_expires)
+            .min(source_expires);
         let ports = verdict.ports;
         // Guest 目标按具体流签发最小端口凭据，使新 TCP 连接重新申请带对应源端口的
         // 入站会话，而不是复用宽端口凭据却落不到 Guest 的逐流会话表。
@@ -451,6 +458,7 @@ impl Node {
             .any(|credential| {
                 credential.expires > wall.saturating_add(margin)
                     && credential.matches_request(request, wall)
+                    && credential.check_member_signer(request.target).is_ok()
                     && self.peering.enforcement.floors.permits(
                         request.relation,
                         remote_network,
@@ -480,13 +488,20 @@ impl Node {
             .needs_member_credential(relation, wall)
             || stale
         {
+            self.refresh_member_proof(relation, wall, now)?;
             if self.peering_can_issue_purpose(relation, DELEGATION_PURPOSE_MEMBER, wall) {
                 let (data, relay) = self
                     .management_state()
                     .and_then(|state| state.member(&self.id(), wall))
                     .map(|member| (member.data, member.relay))
                     .unwrap_or((true, false));
-                self.peering_prepare_member_credential(relation, None, data, relay, wall)?;
+                let relay = relay
+                    && (self.management_signer().is_some()
+                        || self
+                            .peering_issuer_delegation(relation)
+                            .and_then(|d| d.scope)
+                            .is_none_or(|scope| scope.relay));
+                self.peering_prepare_member_credential(relation, data, relay, wall)?;
             } else {
                 self.peering_request_member_credential(relation, wall, now)?;
             }
@@ -905,6 +920,14 @@ impl Node {
             .network();
         let supplied_credential =
             query.verify_for_responder_context(remote_root, remote_network, relation, local_network, wall)?;
+        if self.management_signer().is_none()
+            && self
+                .peering_issuer_delegation(relation)
+                .is_some_and(|d| d.scope.is_some())
+            && query.request.target != self.id()
+        {
+            return Err(Error::Rpc(RpcFailure::PeeringGrantOutOfScope));
+        }
         let subject_group = supplied_credential.subject_group;
         let initiator_subject = supplied_credential.subject_identity;
         let (response, supplied) = {
@@ -945,7 +968,14 @@ impl Node {
             local_request.direction = AccessDirection::RemoteToLocal;
             let verdict =
                 self.peering_authorize_access_request(relation, &local_request, &initiator_info, &target_info, wall)?;
-            let expiry = verdict.expires.min(target.expires);
+            let address_expires = self
+                .peering_member_address_deadline(query.request.target, query.request.target_address, wall)
+                .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
+            let expiry = verdict
+                .expires
+                .min(target.expires)
+                .min(address_expires)
+                .min(supplied_credential.expires);
             let local_ports = verdict.ports;
             let supplied_ports = PortRect {
                 source: supplied_credential.source_ports,
@@ -1148,6 +1178,53 @@ mod tests {
         packet
     }
 
+    fn address_setup(network: u8, node: NodeId, host: u8, pool_byte: u8) -> (Action, Action) {
+        let pool: [u8; 16] = [pool_byte; 16];
+        let realm: [u8; 16] = [1; 16];
+        (
+            Action::SetIpPool(gov::SetIpPool {
+                pool: pool.try_into().unwrap(),
+                realm: realm.try_into().unwrap(),
+                address: [10, network, 0, 0].into(),
+                prefix_len: 24,
+                kind: gov::PoolKind::Member,
+                lease_secs: 3600,
+            }),
+            Action::ReserveAddress(gov::ReserveAddress {
+                claim: gov::AddressClaimId::new([host; 32]).unwrap(),
+                realm: realm.try_into().unwrap(),
+                pool: pool.try_into().unwrap(),
+                node,
+                address: [10, network, 0, host].into(),
+                kind: gov::AddressClaimKind::Static,
+                generation: 1,
+                valid_until: PERMANENT,
+            }),
+        )
+    }
+
+    fn install_member_proof(node: &mut Node, root: &Identity, network: u8, relation: PeeringRelationId) {
+        let scope = bee_core::peering::authorization::MemberScope {
+            generation: 1,
+            version: 1,
+            group: None,
+            relay: true,
+            ipv4: Some([10, network, 0, 1].into()),
+            ipv6: None,
+        };
+        let proof = PeeringIssuerDelegation::sign_member(
+            root,
+            [network; 6],
+            relation,
+            node.identity.public(),
+            scope,
+            WALL - 1,
+            WALL + 200,
+        )
+        .unwrap();
+        node.install_peering_issuer_delegation(&proof.encode(), WALL).unwrap();
+    }
+
     #[test]
     fn access_material_exchange_installs_both_sides_credentials() {
         let dir = TempDir::new("bee-access-wire");
@@ -1181,30 +1258,6 @@ mod tests {
                 expected_op: gov::OpId::NONE,
                 enabled: true,
             })
-        };
-        let address_setup = |network: u8, node: NodeId, host: u8, pool_byte: u8| {
-            let pool: [u8; 16] = [pool_byte; 16];
-            let realm: [u8; 16] = [1; 16];
-            (
-                Action::SetIpPool(gov::SetIpPool {
-                    pool: pool.try_into().unwrap(),
-                    realm: realm.try_into().unwrap(),
-                    address: [10, network, 0, 0].into(),
-                    prefix_len: 24,
-                    kind: gov::PoolKind::Member,
-                    lease_secs: 3600,
-                }),
-                Action::ReserveAddress(gov::ReserveAddress {
-                    claim: gov::AddressClaimId::new([host; 32]).unwrap(),
-                    realm: realm.try_into().unwrap(),
-                    pool: pool.try_into().unwrap(),
-                    node,
-                    address: [10, network, 0, host].into(),
-                    kind: gov::AddressClaimKind::Static,
-                    generation: 1,
-                    valid_until: PERMANENT,
-                }),
-            )
         };
         let access_action = |direction, subject: NodeId, target: NodeId, relation: PeeringRelationId| {
             Action::PutPeeringAccessRule(PeeringAccessRule {
@@ -1257,31 +1310,8 @@ mod tests {
             access_action(AccessDirection::RemoteToLocal, a_id, b_id, relation),
         ];
         apply_actions(&mut b, &root_b, b_actions);
-        let purposes = DELEGATION_PURPOSE_ACCESS | DELEGATION_PURPOSE_DISCOVERY | DELEGATION_PURPOSE_MEMBER;
-        let delegation_a = PeeringIssuerDelegation::sign(
-            &root_a,
-            [1; 6],
-            relation,
-            a.identity.public(),
-            purposes,
-            WALL - 1,
-            WALL + 200,
-        )
-        .unwrap();
-        let delegation_b = PeeringIssuerDelegation::sign(
-            &root_b,
-            [2; 6],
-            relation,
-            b.identity.public(),
-            purposes,
-            WALL - 1,
-            WALL + 200,
-        )
-        .unwrap();
-        a.install_peering_issuer_delegation(&delegation_a.encode(), WALL)
-            .unwrap();
-        b.install_peering_issuer_delegation(&delegation_b.encode(), WALL)
-            .unwrap();
+        install_member_proof(&mut a, &root_a, 1, relation);
+        install_member_proof(&mut b, &root_b, 2, relation);
         let b_address = b.transports.udp_local(0).unwrap();
         a.peering_set_bootstrap_endpoint(relation, 0, b_address, WALL).unwrap();
         a.peering_material_tick(WALL, 0).unwrap();
@@ -1368,9 +1398,9 @@ mod tests {
         assert_eq!(&packet_buf[..length], syn_ack.as_slice());
 
         // 凭据在旧会话到期前轮换：NodeID 较小一侧发起重叠握手，完成后新会话继续承载业务。
-        a.peering_prepare_member_credential(relation, None, true, true, WALL + 5)
+        a.peering_prepare_member_credential(relation, true, true, WALL + 5)
             .unwrap();
-        b.peering_prepare_member_credential(relation, None, true, true, WALL + 5)
+        b.peering_prepare_member_credential(relation, true, true, WALL + 5)
             .unwrap();
         {
             let (first, second) = if a_id < b_id {
@@ -1456,11 +1486,15 @@ mod tests {
                 expected_op: gov::OpId::NONE,
             })
         };
+        let (a_pool, a_reserve) = address_setup(1, a_id, 1, 1);
+        let (b_pool, b_reserve) = address_setup(2, b_id, 1, 2);
         apply_actions(
             &mut a,
             &root_a,
             vec![
+                a_pool,
                 member(a_id),
+                a_reserve,
                 relation_action([2; 6], root_b.public()),
                 rule(
                     [1; 16],
@@ -1476,31 +1510,13 @@ mod tests {
                 ),
             ],
         );
-        let b_pool: [u8; 16] = [2; 16];
-        let realm: [u8; 16] = [1; 16];
         apply_actions(
             &mut b,
             &root_b,
             vec![
-                Action::SetIpPool(gov::SetIpPool {
-                    pool: b_pool.try_into().unwrap(),
-                    realm: realm.try_into().unwrap(),
-                    address: [10, 2, 0, 0].into(),
-                    prefix_len: 24,
-                    kind: gov::PoolKind::Member,
-                    lease_secs: 3600,
-                }),
+                b_pool,
                 member(b_id),
-                Action::ReserveAddress(gov::ReserveAddress {
-                    claim: gov::AddressClaimId::new([2; 32]).unwrap(),
-                    realm: realm.try_into().unwrap(),
-                    pool: b_pool.try_into().unwrap(),
-                    node: b_id,
-                    address: [10, 2, 0, 1].into(),
-                    kind: gov::AddressClaimKind::Static,
-                    generation: 1,
-                    valid_until: PERMANENT,
-                }),
+                b_reserve,
                 relation_action([1; 6], root_a.public()),
                 rule(
                     [3; 16],
@@ -1525,31 +1541,8 @@ mod tests {
                 }),
             ],
         );
-        let purposes = DELEGATION_PURPOSE_ACCESS | DELEGATION_PURPOSE_DISCOVERY | DELEGATION_PURPOSE_MEMBER;
-        let delegation_a = PeeringIssuerDelegation::sign(
-            &root_a,
-            [1; 6],
-            relation,
-            a.identity.public(),
-            purposes,
-            WALL - 1,
-            WALL + 200,
-        )
-        .unwrap();
-        let delegation_b = PeeringIssuerDelegation::sign(
-            &root_b,
-            [2; 6],
-            relation,
-            b.identity.public(),
-            purposes,
-            WALL - 1,
-            WALL + 200,
-        )
-        .unwrap();
-        a.install_peering_issuer_delegation(&delegation_a.encode(), WALL)
-            .unwrap();
-        b.install_peering_issuer_delegation(&delegation_b.encode(), WALL)
-            .unwrap();
+        install_member_proof(&mut a, &root_a, 1, relation);
+        install_member_proof(&mut b, &root_b, 2, relation);
         let b_address = b.transports.udp_local(0).unwrap();
         a.peering_set_bootstrap_endpoint(relation, 0, b_address, WALL).unwrap();
         a.peering_material_tick(WALL, 0).unwrap();

@@ -1274,6 +1274,14 @@ impl Node {
                 )
             };
             self.relation_session_credentials_permitted(relation, &local_credential, &peer_credential)?;
+            if peer_credential
+                .delegation
+                .as_ref()
+                .and_then(|d| d.scope)
+                .is_some_and(|scope| !scope.owns(peer_address))
+            {
+                return Err(Error::Rpc(RpcFailure::PeeringGrantOutOfScope));
+            }
             let gateway_local = self
                 .management_state()
                 .is_some_and(|state| state.member(&gateway, wall).is_some());

@@ -160,7 +160,7 @@ Linux 用户态节点在以下情况下短暂推迟读取 UDP。
 | Guest `sequence_file` 附加 `.credential-<index>` | 各能力凭证拉取的持久 floor，防止已接受的凭证版本和撤销状态回退；须与 Guest 身份及序号文件一起保存，不能单独重建 |
 | `member.sequence`（`SEQJ` schema 3） | 前缀含不可变管理绑定：治理公钥、epoch、realm 与原 `state_file` 规范绝对路径。早期版本的独立 `.management-mode` 绑定文件已被并入前缀，不再单独存在 |
 | `management.state_file` 指向的文件（如 `management.state`）与追加 `.ipam` 的文件 | 治理状态双槽，每槽 8 MiB（镜像最多 8,388,564 字节）；地址状态独立双槽，每槽 1 MiB |
-| `management.state_file` 派生的 `peering-control`（如 `management.peering-control`） | 跨网本机控制声明，版本 3，上限 1 MiB；保存固定发现入口、关系 DHT 本地绑定（密钥文件路径和代次，不含密钥内容）、签发委托、会合配置和访问凭据；不保存 DHT 查询结果、签发服务返回地址或入口确认状态。旧版文件拒绝加载，参见[从 v2 离线升级](peering.md#从-v2-离线升级) |
+| `management.state_file` 派生的 `peering-control`（如 `management.peering-control`） | 跨网本机控制声明，版本 4，上限 1 MiB；保存固定发现入口、关系 DHT 本地绑定（密钥文件路径和代次，不含密钥内容）、签发委托、会合配置和访问凭据；不保存 DHT 查询结果、签发服务返回地址或入口确认状态。旧版文件拒绝加载，参见[离线转换控制文件](peering.md#离线转换控制文件) |
 | `state_dir/management-requests/` 和可配置的审计目录 | 持久请求日志及可选审计；恢复时也要核对绑定、权限与锁，见[管理 API](management-api.md#幂等写入与审计) |
 
 双槽更新不靠恢复旧槽修复。槽损坏、末尾多余字节、generation 关系不符或跨上下文绑定都拒绝；部分写入或目录同步不确定时，保留原文件并独占重开校验，不能通过删除或重算校验恢复。管理绑定不是独立的双槽文件，而是 `SEQJ` schema 3 成员日志前缀的一部分：成员日志不存在或版本不符时绑定额外无从表达。配置的治理公钥、epoch、realm 或 `state_file` 与既有前缀不一致会以 `MANAGEMENT_BINDING_CONFLICT` 拒绝，且不改写任何字节。缺成员序号、缺 floor 或缺服务状态对时，分别检查 `SEQUENCE_JOURNAL_REQUIRED`、`AUTHORIZATION_STORE_REQUIRED`、`SERVICE_STATE_REQUIRED`，不要补建。受管时先打开管理状态，再创建 Service / Guest / Exposure；SDK 已开服务时不能首次开启管理，持久提升途中失败则应销毁该 Node 并核对磁盘。
@@ -168,6 +168,14 @@ Linux 用户态节点在以下情况下短暂推迟读取 UDP。
 旧魔数的持久文件不支持原地迁移。遇到 `*_FORMAT_INCOMPATIBLE` 或 `BAD_*_MAGIC` 时保留原文件；不要改文件头、重算摘要、重建序号日志或清空账本。`BDGT` schema 1 到 schema 2 的迁移仅适用于带新魔数且完整校验通过的双槽文件，不是旧文件的迁移入口。
 
 Policy 全局最多 1024 事件、每 key 128、每事件 16 个父项；达到不可用边界时状态不可清除。存储 generation 耗尽或 `*_CORRUPT`、`*_CONTEXT`、`*_POISONED` 时停止写入、保留字节。降低负载不能消除粘滞的不可用状态。诊断优先走本地 socket；离线仅核对副本大小、权限、哈希和对应上下文，不编辑原件。
+
+### 治理根离线与单写接管
+
+成员运行时可以不配置 `management.signer_file`。成员通过已有治理公钥验证提交并传播，不能凭设备身份确认新的治理提交。持有本人地址分配权限的成员可自行续租；动态 Guest 地址由原签发成员在池权限和 Guest 声明仍有效时续租。地址续租不延长[跨网成员证明](peering.md#治理根离线的成员互访)，也不保证跨租期的会话不会重建。
+
+切换管理设备前停止旧签名者写入，确认已受理的变更都已提交且生效，记录旧签名者最终的网络、epoch、日志序号和提交 ID。候选设备须先同步到相同的日志头，并确认治理状态可用。不能确认最后一次提交时不要接管。只在新设备上加载与治理公钥匹配的根签名身份，沿用该成员自己的状态文件，不重新初始化网络。完成修改并核对传播结果后，可移除配置中的签名文件引用并重启该实例。重启会中断会话。
+
+Bee 按本地日志头签署下一条提交，不会替多台离线设备协调写入。两台设备同时持根写入可能分叉；即使修改的字段不同也不会自动合并。
 
 ### 治理日志容量与前向兼容
 

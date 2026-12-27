@@ -337,7 +337,7 @@ impl RelayCredential {
         let delegation = match present {
             0 => None,
             1 => Some(PeeringIssuerDelegation::decode(
-                r.take(super::authorization::PEERING_ISSUER_DELEGATION_MAX_BYTES)?,
+                r.take(super::authorization::ISSUER_DELEGATION_BYTES)?,
             )?),
             _ => {
                 return Err(DecodeError::InvalidValue {
