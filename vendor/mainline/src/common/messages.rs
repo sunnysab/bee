@@ -6,8 +6,7 @@
 
 mod internal;
 
-use std::convert::TryInto;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, SocketAddr};
 
 use crate::common::{Id, Node, ID_SIZE};
 
@@ -22,7 +21,7 @@ pub struct Message {
 
     /// The IP address and port ("SocketAddr") of the requester as seen from the responder's point of view.
     /// This should be set only on response, but is defined at this level with the other common fields to avoid defining yet another layer on the response objects.
-    pub requester_ip: Option<SocketAddrV4>,
+    pub requester_ip: Option<SocketAddr>,
 
     pub message_type: MessageType,
 
@@ -102,9 +101,57 @@ pub struct PingResponseArguments {
     pub responder_id: Id,
 }
 
+/// BEP 32 的节点列表选择。缺省字段用 `None` 表示，显式空列表不请求任何节点。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(from = "Vec<serde_bytes::ByteBuf>", into = "Vec<serde_bytes::ByteBuf>")]
+pub struct Want {
+    pub n4: bool,
+    pub n6: bool,
+}
+
+impl Want {
+    pub const BOTH: Self = Self { n4: true, n6: true };
+
+    pub fn includes(self, addr: SocketAddr) -> bool {
+        if addr.is_ipv4() {
+            self.n4
+        } else {
+            self.n6
+        }
+    }
+}
+
+impl From<Vec<serde_bytes::ByteBuf>> for Want {
+    fn from(values: Vec<serde_bytes::ByteBuf>) -> Self {
+        let mut want = Self::default();
+        for value in values {
+            match value.as_slice() {
+                b"n4" => want.n4 = true,
+                b"n6" => want.n6 = true,
+                _ => {}
+            }
+        }
+        want
+    }
+}
+
+impl From<Want> for Vec<serde_bytes::ByteBuf> {
+    fn from(want: Want) -> Self {
+        let mut values = Vec::new();
+        if want.n4 {
+            values.push(serde_bytes::ByteBuf::from(b"n4"));
+        }
+        if want.n6 {
+            values.push(serde_bytes::ByteBuf::from(b"n6"));
+        }
+        values
+    }
+}
+
 // === FIND_NODE ===
 #[derive(Debug, PartialEq, Clone)]
 pub struct FindNodeRequestArguments {
+    pub want: Option<Want>,
     pub target: Id,
 }
 
@@ -118,6 +165,7 @@ pub struct FindNodeResponseArguments {
 
 #[derive(Debug, PartialEq, Clone)]
 pub struct GetValueRequestArguments {
+    pub want: Option<Want>,
     pub target: Id,
     pub seq: Option<i64>,
     // A bit of a hack, using this to carry an optional
@@ -137,6 +185,7 @@ pub struct NoValuesResponseArguments {
 
 #[derive(Debug, PartialEq, Clone)]
 pub struct GetPeersRequestArguments {
+    pub want: Option<Want>,
     pub info_hash: Id,
 }
 
@@ -144,7 +193,7 @@ pub struct GetPeersRequestArguments {
 pub struct GetPeersResponseArguments {
     pub responder_id: Id,
     pub token: Box<[u8]>,
-    pub values: Vec<SocketAddrV4>,
+    pub values: Vec<SocketAddr>,
     pub nodes: Option<Box<[Node]>>,
 }
 
@@ -211,6 +260,7 @@ pub struct PutMutableRequestArguments {
 
 impl Message {
     fn into_serde_message(self) -> internal::DHTMessage {
+        let source_v6 = self.requester_ip.is_some_and(|addr| addr.is_ipv6());
         internal::DHTMessage {
             transaction_id: self.transaction_id.to_be_bytes(),
             version: self.version,
@@ -230,10 +280,12 @@ impl Message {
                         arguments: internal::DHTFindNodeRequestArguments {
                             id: requester_id.into(),
                             target: find_node_args.target.into(),
+                            want: find_node_args.want,
                         },
                     },
                     RequestTypeSpecific::GetPeers(get_peers_args) => internal::DHTRequestSpecific::GetPeers {
                         arguments: internal::DHTGetPeersRequestArguments {
+                            want: get_peers_args.want,
                             id: requester_id.into(),
                             info_hash: get_peers_args.info_hash.into(),
                         },
@@ -242,6 +294,7 @@ impl Message {
                         arguments: internal::DHTGetValueRequestArguments {
                             id: requester_id.into(),
                             target: get_mutable_args.target.into(),
+                            want: get_mutable_args.want,
                             seq: get_mutable_args.seq,
                         },
                     },
@@ -257,11 +310,7 @@ impl Message {
 
                                     info_hash: announce_peer_args.info_hash.into(),
                                     port: announce_peer_args.port,
-                                    implied_port: if announce_peer_args.implied_port.is_some() {
-                                        Some(1)
-                                    } else {
-                                        Some(0)
-                                    },
+                                    implied_port: announce_peer_args.implied_port.map(u8::from),
                                 },
                             }
                         }
@@ -309,14 +358,16 @@ impl Message {
                     ResponseSpecific::FindNode(find_node_args) => internal::DHTResponseSpecific::FindNode {
                         arguments: internal::DHTFindNodeResponseArguments {
                             id: find_node_args.responder_id.into(),
-                            nodes: nodes4_to_bytes(&find_node_args.nodes),
+                            nodes: compact_nodes(Some(&find_node_args.nodes), false, source_v6),
+                            nodes6: compact_nodes(Some(&find_node_args.nodes), true, source_v6),
                         },
                     },
                     ResponseSpecific::GetPeers(get_peers_args) => internal::DHTResponseSpecific::GetPeers {
                         arguments: internal::DHTGetPeersResponseArguments {
                             id: get_peers_args.responder_id.into(),
                             token: get_peers_args.token,
-                            nodes: get_peers_args.nodes.as_ref().map(|nodes| nodes4_to_bytes(nodes)),
+                            nodes: compact_nodes(get_peers_args.nodes.as_deref(), false, source_v6),
+                            nodes6: compact_nodes(get_peers_args.nodes.as_deref(), true, source_v6),
                             values: peers_to_bytes(&get_peers_args.values),
                         },
                     },
@@ -324,14 +375,16 @@ impl Message {
                         arguments: internal::DHTNoValuesResponseArguments {
                             id: no_values_arguments.responder_id.into(),
                             token: no_values_arguments.token,
-                            nodes: no_values_arguments.nodes.as_ref().map(|nodes| nodes4_to_bytes(nodes)),
+                            nodes: compact_nodes(no_values_arguments.nodes.as_deref(), false, source_v6),
+                            nodes6: compact_nodes(no_values_arguments.nodes.as_deref(), true, source_v6),
                         },
                     },
                     ResponseSpecific::GetImmutable(get_immutable_args) => internal::DHTResponseSpecific::GetImmutable {
                         arguments: internal::DHTGetImmutableResponseArguments {
                             id: get_immutable_args.responder_id.into(),
                             token: get_immutable_args.token,
-                            nodes: get_immutable_args.nodes.as_ref().map(|nodes| nodes4_to_bytes(nodes)),
+                            nodes: compact_nodes(get_immutable_args.nodes.as_deref(), false, source_v6),
+                            nodes6: compact_nodes(get_immutable_args.nodes.as_deref(), true, source_v6),
                             v: get_immutable_args.v,
                         },
                     },
@@ -339,7 +392,8 @@ impl Message {
                         arguments: internal::DHTGetMutableResponseArguments {
                             id: get_mutable_args.responder_id.into(),
                             token: get_mutable_args.token,
-                            nodes: get_mutable_args.nodes.as_ref().map(|nodes| nodes4_to_bytes(nodes)),
+                            nodes: compact_nodes(get_mutable_args.nodes.as_deref(), false, source_v6),
+                            nodes6: compact_nodes(get_mutable_args.nodes.as_deref(), true, source_v6),
                             v: get_mutable_args.v,
                             k: get_mutable_args.k,
                             seq: get_mutable_args.seq,
@@ -350,7 +404,8 @@ impl Message {
                         arguments: internal::DHTNoMoreRecentValueResponseArguments {
                             id: args.responder_id.into(),
                             token: args.token,
-                            nodes: args.nodes.as_ref().map(|nodes| nodes4_to_bytes(nodes)),
+                            nodes: compact_nodes(args.nodes.as_deref(), false, source_v6),
+                            nodes6: compact_nodes(args.nodes.as_deref(), true, source_v6),
                             seq: args.seq,
                         },
                     },
@@ -386,11 +441,13 @@ impl Message {
                         requester_id: Id::from_bytes(arguments.id)?,
                         request_type: RequestTypeSpecific::FindNode(FindNodeRequestArguments {
                             target: Id::from_bytes(arguments.target)?,
+                            want: arguments.want,
                         }),
                     },
                     internal::DHTRequestSpecific::GetPeers { arguments } => RequestSpecific {
                         requester_id: Id::from_bytes(arguments.id)?,
                         request_type: RequestTypeSpecific::GetPeers(GetPeersRequestArguments {
+                            want: arguments.want,
                             info_hash: Id::from_bytes(arguments.info_hash)?,
                         }),
                     },
@@ -398,6 +455,7 @@ impl Message {
                         requester_id: Id::from_bytes(arguments.id)?,
 
                         request_type: RequestTypeSpecific::GetValue(GetValueRequestArguments {
+                            want: arguments.want,
                             target: Id::from_bytes(arguments.target)?,
                             seq: arguments.seq,
                             salt: None,
@@ -461,19 +519,19 @@ impl Message {
                         })
                     }
                     internal::DHTResponseSpecific::FindNode { arguments } => {
-                        ResponseSpecific::FindNode(FindNodeResponseArguments {
-                            responder_id: Id::from_bytes(arguments.id)?,
-                            nodes: bytes_to_nodes4(&arguments.nodes)?,
-                        })
+                        let responder_id = Id::from_bytes(arguments.id)?;
+                        match decode_nodes(arguments.nodes, arguments.nodes6)? {
+                            Some(nodes) => {
+                                ResponseSpecific::FindNode(FindNodeResponseArguments { responder_id, nodes })
+                            }
+                            None => ResponseSpecific::Ping(PingResponseArguments { responder_id }),
+                        }
                     }
                     internal::DHTResponseSpecific::GetPeers { arguments } => {
                         ResponseSpecific::GetPeers(GetPeersResponseArguments {
                             responder_id: Id::from_bytes(arguments.id)?,
                             token: arguments.token,
-                            nodes: match arguments.nodes {
-                                Some(nodes) => Some(bytes_to_nodes4(nodes)?),
-                                None => None,
-                            },
+                            nodes: decode_nodes(arguments.nodes, arguments.nodes6)?,
                             values: bytes_to_peers(arguments.values)?,
                         })
                     }
@@ -481,20 +539,14 @@ impl Message {
                         ResponseSpecific::NoValues(NoValuesResponseArguments {
                             responder_id: Id::from_bytes(arguments.id)?,
                             token: arguments.token,
-                            nodes: match arguments.nodes {
-                                Some(nodes) => Some(bytes_to_nodes4(nodes)?),
-                                None => None,
-                            },
+                            nodes: decode_nodes(arguments.nodes, arguments.nodes6)?,
                         })
                     }
                     internal::DHTResponseSpecific::GetImmutable { arguments } => {
                         ResponseSpecific::GetImmutable(GetImmutableResponseArguments {
                             responder_id: Id::from_bytes(arguments.id)?,
                             token: arguments.token,
-                            nodes: match arguments.nodes {
-                                Some(nodes) => Some(bytes_to_nodes4(nodes)?),
-                                None => None,
-                            },
+                            nodes: decode_nodes(arguments.nodes, arguments.nodes6)?,
                             v: arguments.v,
                         })
                     }
@@ -502,10 +554,7 @@ impl Message {
                         ResponseSpecific::GetMutable(GetMutableResponseArguments {
                             responder_id: Id::from_bytes(arguments.id)?,
                             token: arguments.token,
-                            nodes: match arguments.nodes {
-                                Some(nodes) => Some(bytes_to_nodes4(nodes)?),
-                                None => None,
-                            },
+                            nodes: decode_nodes(arguments.nodes, arguments.nodes6)?,
                             v: arguments.v,
                             k: arguments.k,
                             seq: arguments.seq,
@@ -516,10 +565,7 @@ impl Message {
                         ResponseSpecific::NoMoreRecentValue(NoMoreRecentValueResponseArguments {
                             responder_id: Id::from_bytes(arguments.id)?,
                             token: arguments.token,
-                            nodes: match arguments.nodes {
-                                Some(nodes) => Some(bytes_to_nodes4(nodes)?),
-                                None => None,
-                            },
+                            nodes: decode_nodes(arguments.nodes, arguments.nodes6)?,
                             seq: arguments.seq,
                         })
                     }
@@ -606,76 +652,74 @@ impl Message {
     }
 }
 
-fn bytes_to_sockaddr<T: AsRef<[u8]>>(bytes: T) -> Result<SocketAddrV4, DecodeMessageError> {
+fn bytes_to_sockaddr<T: AsRef<[u8]>>(bytes: T) -> Result<SocketAddr, DecodeMessageError> {
     let bytes = bytes.as_ref();
-    match bytes.len() {
-        6 => {
-            let ip = Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]);
-
-            let port_bytes_as_array: [u8; 2] = bytes[4..6]
+    let (ip, port) = match bytes {
+        [a, b, c, d, hi, lo] => (IpAddr::from([*a, *b, *c, *d]), [*hi, *lo]),
+        [addr @ .., hi, lo] if addr.len() == 16 => {
+            let address: [u8; 16] = addr
                 .try_into()
-                .map_err(|_| DecodeMessageError::InvalidPortEncoding)?;
-
-            let port: u16 = u16::from_be_bytes(port_bytes_as_array);
-
-            Ok(SocketAddrV4::new(ip, port))
+                .map_err(|_| DecodeMessageError::InvalidSocketAddrEncodingLength)?;
+            (IpAddr::from(address), [*hi, *lo])
         }
-        18 => Err(DecodeMessageError::Ipv6Unsupported),
-        _ => Err(DecodeMessageError::InvalidSocketAddrEncodingLength),
+        _ => return Err(DecodeMessageError::InvalidSocketAddrEncodingLength),
+    };
+    let port = u16::from_be_bytes(port);
+    if port == 0 {
+        return Err(DecodeMessageError::InvalidPortEncoding);
     }
+    if ip.to_canonical() != ip {
+        return Err(DecodeMessageError::MappedAddress);
+    }
+    Ok(SocketAddr::new(ip, port))
 }
 
-pub fn sockaddr_to_bytes(sockaddr: &SocketAddrV4) -> [u8; 6] {
-    let mut bytes = [0u8; 6];
-
-    bytes[0..4].copy_from_slice(&sockaddr.ip().octets());
-
-    bytes[4..6].copy_from_slice(&sockaddr.port().to_be_bytes());
-
+pub fn sockaddr_to_bytes(sockaddr: &SocketAddr) -> Vec<u8> {
+    let mut bytes = match sockaddr.ip() {
+        IpAddr::V4(ip) => ip.octets().to_vec(),
+        IpAddr::V6(ip) => ip.octets().to_vec(),
+    };
+    bytes.extend_from_slice(&sockaddr.port().to_be_bytes());
     bytes
 }
 
-const NODE_BYTE_SIZE: usize = ID_SIZE + 6;
-
-fn nodes4_to_bytes(nodes: &[Node]) -> Box<[u8]> {
-    let mut bytes = Vec::with_capacity(NODE_BYTE_SIZE * nodes.len());
-
-    for node in nodes {
+fn compact_nodes(nodes: Option<&[Node]>, ipv6: bool, source_v6: bool) -> Option<Box<[u8]>> {
+    let nodes = nodes?;
+    let mut bytes = Vec::new();
+    for node in nodes.iter().filter(|n| n.address().is_ipv6() == ipv6) {
         bytes.extend_from_slice(node.id().as_bytes());
         bytes.extend_from_slice(&sockaddr_to_bytes(&node.address()));
     }
-
-    bytes.into_boxed_slice()
+    (!bytes.is_empty() || (nodes.is_empty() && ipv6 == source_v6)).then(|| bytes.into_boxed_slice())
 }
 
-fn bytes_to_nodes4<T: AsRef<[u8]>>(bytes: T) -> Result<Box<[Node]>, DecodeMessageError> {
-    let bytes = bytes.as_ref();
-
-    if bytes.len() % NODE_BYTE_SIZE != 0 {
-        return Err(DecodeMessageError::InvalidNodes4);
+fn decode_nodes(v4: Option<Box<[u8]>>, v6: Option<Box<[u8]>>) -> Result<Option<Box<[Node]>>, DecodeMessageError> {
+    if v4.is_none() && v6.is_none() {
+        return Ok(None);
     }
-
-    let expected_num = bytes.len() / NODE_BYTE_SIZE;
-    let mut to_ret = Vec::with_capacity(expected_num);
-    for i in 0..bytes.len() / NODE_BYTE_SIZE {
-        let i = i * NODE_BYTE_SIZE;
-        let id = Id::from_bytes(&bytes[i..i + ID_SIZE])?;
-        let sockaddr = bytes_to_sockaddr(&bytes[i + ID_SIZE..i + NODE_BYTE_SIZE])?;
-        let node = Node::new(id, sockaddr);
-        to_ret.push(node);
+    let mut nodes = Vec::new();
+    for (list, width) in [(v4, ID_SIZE + 6), (v6, ID_SIZE + 18)] {
+        let Some(list) = list else { continue };
+        let entries = list.chunks_exact(width);
+        if !entries.remainder().is_empty() {
+            return Err(DecodeMessageError::InvalidNodes);
+        }
+        for entry in entries {
+            let (id, endpoint) = entry.split_at(ID_SIZE);
+            nodes.push(Node::new(Id::from_bytes(id)?, bytes_to_sockaddr(endpoint)?));
+        }
     }
-
-    Ok(to_ret.into_boxed_slice())
+    Ok(Some(nodes.into_boxed_slice()))
 }
 
-fn peers_to_bytes(peers: &[SocketAddrV4]) -> Vec<serde_bytes::ByteBuf> {
+fn peers_to_bytes(peers: &[SocketAddr]) -> Vec<serde_bytes::ByteBuf> {
     peers
         .iter()
         .map(|p| serde_bytes::ByteBuf::from(sockaddr_to_bytes(p)))
         .collect()
 }
 
-fn bytes_to_peers<T: AsRef<[serde_bytes::ByteBuf]>>(bytes: T) -> Result<Vec<SocketAddrV4>, DecodeMessageError> {
+fn bytes_to_peers<T: AsRef<[serde_bytes::ByteBuf]>>(bytes: T) -> Result<Vec<SocketAddr>, DecodeMessageError> {
     let bytes = bytes.as_ref();
     bytes.iter().map(bytes_to_sockaddr).collect()
 }
@@ -690,13 +734,13 @@ pub enum DecodeMessageError {
     NotBencodeDictionary,
 
     #[error("Wrong number of bytes for nodes")]
-    InvalidNodes4,
+    InvalidNodes,
 
-    #[error("wrong number of bytes for port")]
+    #[error("IPv4-mapped IPv6 address")]
+    MappedAddress,
+
+    #[error("invalid port")]
     InvalidPortEncoding,
-
-    #[error("IPv6 is not yet implemented")]
-    Ipv6Unsupported,
 
     #[error("Wrong number of bytes for sockaddr")]
     InvalidSocketAddrEncodingLength,
@@ -769,7 +813,10 @@ mod tests {
             read_only: false,
             message_type: MessageType::Request(RequestSpecific {
                 requester_id: Id::random(),
-                request_type: RequestTypeSpecific::FindNode(FindNodeRequestArguments { target: Id::random() }),
+                request_type: RequestTypeSpecific::FindNode(FindNodeRequestArguments {
+                    want: None,
+                    target: Id::random(),
+                }),
             }),
         };
 
@@ -789,7 +836,10 @@ mod tests {
             read_only: true,
             message_type: MessageType::Request(RequestSpecific {
                 requester_id: Id::random(),
-                request_type: RequestTypeSpecific::FindNode(FindNodeRequestArguments { target: Id::random() }),
+                request_type: RequestTypeSpecific::FindNode(FindNodeRequestArguments {
+                    want: None,
+                    target: Id::random(),
+                }),
             }),
         };
 
@@ -809,7 +859,11 @@ mod tests {
             read_only: false,
             message_type: MessageType::Response(ResponseSpecific::FindNode(FindNodeResponseArguments {
                 responder_id: Id::random(),
-                nodes: [Node::new(Id::random(), "49.50.52.52:5354".parse().unwrap())].into(),
+                nodes: [
+                    Node::new(Id::random(), "49.50.52.52:5354".parse().unwrap()),
+                    Node::new(Id::random(), "[2001:db8::2]:5354".parse().unwrap()),
+                ]
+                .into(),
             })),
         };
 
@@ -838,6 +892,7 @@ mod tests {
             message_type: MessageType::Request(RequestSpecific {
                 requester_id: Id::random(),
                 request_type: RequestTypeSpecific::GetPeers(GetPeersRequestArguments {
+                    want: Some(crate::common::Want::BOTH),
                     info_hash: Id::random(),
                 }),
             }),
@@ -917,6 +972,7 @@ mod tests {
                     id: Id::random().into(),
                     token: vec![0, 1].into(),
                     nodes: None,
+                    nodes6: None,
                 },
             }),
         };
@@ -937,6 +993,7 @@ mod tests {
             message_type: MessageType::Request(RequestSpecific {
                 requester_id: Id::random(),
                 request_type: RequestTypeSpecific::GetValue(GetValueRequestArguments {
+                    want: None,
                     target: Id::random(),
                     seq: Some(1231),
                     salt: None,

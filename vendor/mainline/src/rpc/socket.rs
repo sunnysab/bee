@@ -6,7 +6,7 @@ use crate::common::{ErrorSpecific, Id, Message, MessageType, RequestSpecific, Re
 use inflight_requests::InflightRequests;
 pub use io::DatagramIo;
 use std::io::ErrorKind;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 use tracing::{debug, trace, warn};
 
@@ -42,13 +42,13 @@ impl Socket {
             Self::Controlled(socket) => socket.recv_from(buffer),
         }
     }
-    fn send_to(&mut self, bytes: &[u8], target: SocketAddrV4) -> std::io::Result<usize> {
+    fn send_to(&mut self, bytes: &[u8], target: SocketAddr) -> std::io::Result<usize> {
         match self {
             Self::Default(socket) => socket.send_to(bytes, target),
             Self::Controlled(socket) => socket.send_to(bytes, target),
         }
     }
-    fn check_target(&self, target: SocketAddrV4) -> std::io::Result<()> {
+    fn check_target(&self, target: SocketAddr) -> std::io::Result<()> {
         match self {
             Self::Default(_) => Ok(()),
             Self::Controlled(socket) => socket.check_target(target),
@@ -71,14 +71,14 @@ pub struct KrpcSocket {
     pub(crate) server_mode: bool,
     inflight_requests: InflightRequests,
     last_cleanup: Instant,
-    local_addr: SocketAddrV4,
+    local_addr: SocketAddr,
     /// Outbound request budget; present only on explicit client-only sockets.
     request_budget: Option<RequestBudget>,
     /// Target of the iterative query currently driving this socket, if any.
     /// Requests sent while it is set are tagged so cancelling that query can drop them.
     scope: Option<Id>,
     /// Outbound target filter, checked before a request is sent or registered.
-    request_filter: Option<fn(SocketAddrV4) -> bool>,
+    request_filter: Option<fn(SocketAddr) -> bool>,
     request_guard: Option<super::RequestGuard>,
     // poll_interval: Duration,
 }
@@ -89,19 +89,25 @@ impl KrpcSocket {
         Self::new_inner(config, None)
     }
 
-    pub(crate) fn validate_io(config: &Config, io: &dyn DatagramIo) -> std::io::Result<SocketAddrV4> {
+    pub(crate) fn validate_io(config: &Config, io: &dyn DatagramIo) -> std::io::Result<SocketAddr> {
         let address = match io.local_addr()? {
-            SocketAddr::V4(address) if !address.ip().is_unspecified() && address.port() != 0 => address,
+            address
+                if !address.ip().is_unspecified()
+                    && address.ip().to_canonical() == address.ip()
+                    && address.port() != 0 =>
+            {
+                address
+            }
             _ => {
                 return Err(std::io::Error::new(
                     ErrorKind::InvalidInput,
-                    "controlled I/O needs a bound IPv4 address",
+                    "controlled I/O needs a bound unicast address",
                 ))
             }
         };
         if !config.client_only
             || config.bootstrap.is_none()
-            || config.bind_address.is_some_and(|ip| ip != *address.ip())
+            || config.bind_address.is_some_and(|ip| ip != address.ip())
             || config.port.is_some_and(|port| port != address.port())
         {
             return Err(std::io::Error::new(
@@ -119,7 +125,7 @@ impl KrpcSocket {
             (Socket::Controlled(io), address)
         } else {
             let port = config.port;
-            let bind_addr = config.bind_address.unwrap_or(Ipv4Addr::UNSPECIFIED);
+            let bind_addr = config.bind_address.unwrap_or(Ipv4Addr::UNSPECIFIED.into());
 
             let socket = if let Some(port) = port {
                 UdpSocket::bind(SocketAddr::from((bind_addr, port)))?
@@ -137,10 +143,7 @@ impl KrpcSocket {
                 socket.set_write_timeout(Some(client_limits::WRITE_TIMEOUT))?;
             }
 
-            let local_addr = match socket.local_addr()? {
-                SocketAddr::V4(addr) => addr,
-                SocketAddr::V6(_) => unimplemented!("KrpcSocket does not support Ipv6"),
-            };
+            let local_addr = socket.local_addr()?;
 
             (Socket::Default(socket), local_addr)
         };
@@ -163,7 +166,7 @@ impl KrpcSocket {
     pub(crate) fn server() -> Result<Self, std::io::Error> {
         Self::new(&Config {
             server_mode: true,
-            bind_address: Some(Ipv4Addr::LOCALHOST),
+            bind_address: Some(Ipv4Addr::LOCALHOST.into()),
             ..Default::default()
         })
     }
@@ -171,7 +174,7 @@ impl KrpcSocket {
     #[cfg(test)]
     pub(crate) fn client() -> Result<Self, std::io::Error> {
         Self::new(&Config {
-            bind_address: Some(Ipv4Addr::LOCALHOST),
+            bind_address: Some(Ipv4Addr::LOCALHOST.into()),
             ..Default::default()
         })
     }
@@ -198,7 +201,7 @@ impl KrpcSocket {
 
     /// Returns the address the server is listening to.
     #[inline]
-    pub fn local_addr(&self) -> SocketAddrV4 {
+    pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
 
@@ -234,7 +237,7 @@ impl KrpcSocket {
     /// the returned id is then an unregistered transaction id (a hole in the tid sequence), so
     /// the caller must treat it as done immediately. In-crate query and ping code uses
     /// [`Self::try_request`] instead.
-    pub fn request(&mut self, address: SocketAddrV4, request: RequestSpecific) -> u32 {
+    pub fn request(&mut self, address: SocketAddr, request: RequestSpecific) -> u32 {
         match self.try_request(address, request) {
             Some(tid) => tid,
             None => self.tid(),
@@ -247,8 +250,11 @@ impl KrpcSocket {
     /// a partial send. No such request remains registered as inflight; a provider reporting a
     /// partial send may already have dispatched bytes. Default UDP send errors keep their legacy
     /// registered transaction and return its id.
-    pub(crate) fn try_request(&mut self, address: SocketAddrV4, request: RequestSpecific) -> Option<u32> {
+    pub(crate) fn try_request(&mut self, address: SocketAddr, request: RequestSpecific) -> Option<u32> {
         if self.request_guard.as_ref().is_some_and(|guard| !(guard.0)()) {
+            return None;
+        }
+        if address.is_ipv6() != self.local_addr.is_ipv6() || address.ip().to_canonical() != address.ip() {
             return None;
         }
         if self.request_filter.is_some_and(|filter| !filter(address)) {
@@ -287,7 +293,7 @@ impl KrpcSocket {
     }
 
     /// Send a response to the given address.
-    pub fn response(&mut self, address: SocketAddrV4, transaction_id: u32, response: ResponseSpecific) {
+    pub fn response(&mut self, address: SocketAddr, transaction_id: u32, response: ResponseSpecific) {
         let message = self.response_message(MessageType::Response(response), address, transaction_id);
         trace!(context = "socket_message_sending", message = ?message);
         let _ = self.send(address, message).map_err(|e| {
@@ -296,7 +302,7 @@ impl KrpcSocket {
     }
 
     /// Send an error to the given address.
-    pub fn error(&mut self, address: SocketAddrV4, transaction_id: u32, error: ErrorSpecific) {
+    pub fn error(&mut self, address: SocketAddr, transaction_id: u32, error: ErrorSpecific) {
         let message = self.response_message(MessageType::Error(error), address, transaction_id);
         let _ = self.send(address, message).map_err(|e| {
             debug!(?e, "Error sending error message");
@@ -305,7 +311,7 @@ impl KrpcSocket {
 
     /// Receives a single krpc message on the socket.
     /// On success, returns the dht message and the origin.
-    pub fn recv_from(&mut self) -> Option<(Message, SocketAddrV4)> {
+    pub fn recv_from(&mut self) -> Option<(Message, SocketAddr)> {
         let mut buf = [0u8; MTU];
 
         let now = Instant::now();
@@ -315,7 +321,10 @@ impl KrpcSocket {
         }
 
         match self.socket.recv_from(&mut buf) {
-            Ok((amt, SocketAddr::V4(from))) if amt <= buf.len() => {
+            Ok((amt, from)) if amt <= buf.len() => {
+                if from.is_ipv6() != self.local_addr.is_ipv6() || from.ip().to_canonical() != from.ip() {
+                    return None;
+                }
                 let bytes = &buf[..amt];
 
                 if from.port() == 0 {
@@ -370,11 +379,8 @@ impl KrpcSocket {
                     }
                 }
             }
-            Ok((_, SocketAddr::V4(_))) => {
+            Ok((_, _)) => {
                 warn!("Datagram provider reported a length larger than the buffer");
-            }
-            Ok((_, SocketAddr::V6(_))) => {
-                trace!(context = "socket_validation", message = "Received IPv6 packet");
             }
             Err(error) => match error.kind() {
                 ErrorKind::WouldBlock => {}
@@ -406,7 +412,7 @@ impl KrpcSocket {
         }
     }
 
-    fn is_expected_response(&mut self, message: &Message, from: &SocketAddrV4) -> bool {
+    fn is_expected_response(&mut self, message: &Message, from: &SocketAddr) -> bool {
         // Find and remove the matching inflight request
         if let Some(_request) = self.inflight_requests.remove(message.transaction_id, from) {
             return true;
@@ -443,7 +449,7 @@ impl KrpcSocket {
     }
 
     /// Same as request_message but with request transaction_id and the requester_ip.
-    fn response_message(&mut self, message: MessageType, requester_ip: SocketAddrV4, request_tid: u32) -> Message {
+    fn response_message(&mut self, message: MessageType, requester_ip: SocketAddr, request_tid: u32) -> Message {
         Message {
             transaction_id: request_tid,
             message_type: message,
@@ -455,8 +461,34 @@ impl KrpcSocket {
     }
 
     /// Send a raw dht message
-    fn send(&mut self, address: SocketAddrV4, message: Message) -> Result<(), SendMessageError> {
-        let bytes = message.to_bytes()?;
+    fn send(&mut self, address: SocketAddr, mut message: Message) -> Result<(), SendMessageError> {
+        let mut bytes = message.to_bytes()?;
+        // BEP 32：保留 peer 和令牌，必要时从最远的节点开始裁剪。BEP 44 值另有预算。
+        const MAX_DISCOVERY_BYTES: usize = 1024;
+        if bytes.len() > MAX_DISCOVERY_BYTES {
+            if let MessageType::Response(ResponseSpecific::GetPeers(args)) = &mut message.message_type {
+                if let Some(nodes) = args.nodes.take() {
+                    let mut nodes = nodes.into_vec();
+                    let mut excess = bytes.len() - MAX_DISCOVERY_BYTES;
+                    while excess > 0 {
+                        let Some(node) = nodes.pop() else { break };
+                        excess = excess.saturating_sub(if node.address().is_ipv4() { 26 } else { 38 });
+                    }
+                    args.nodes = Some(nodes.into_boxed_slice());
+                    bytes = message.to_bytes()?;
+                }
+            }
+            if bytes.len() > MAX_DISCOVERY_BYTES
+                && matches!(
+                    message.message_type,
+                    MessageType::Response(
+                        ResponseSpecific::FindNode(_) | ResponseSpecific::GetPeers(_) | ResponseSpecific::NoValues(_)
+                    )
+                )
+            {
+                return Err(std::io::Error::new(ErrorKind::InvalidData, "oversized discovery response").into());
+            }
+        }
         let sent = self.socket.send_to(&bytes, address)?;
         if matches!(self.socket, Socket::Controlled(_)) && sent != bytes.len() {
             return Err(std::io::Error::new(ErrorKind::WriteZero, "partial datagram send").into());
@@ -628,18 +660,15 @@ mod test {
         let mut socket = KrpcSocket::new(&Config {
             server_mode: true,
             client_only: true,
-            bind_address: Some(Ipv4Addr::LOCALHOST),
+            bind_address: Some(Ipv4Addr::LOCALHOST.into()),
             ..Default::default()
         })
         .unwrap();
         assert!(!socket.server_mode);
 
-        let listener = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let listener = UdpSocket::bind(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0)).unwrap();
         listener.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
-        let listener_addr = match listener.local_addr().unwrap() {
-            SocketAddr::V4(addr) => addr,
-            SocketAddr::V6(_) => unreachable!("loopback is ipv4"),
-        };
+        let listener_addr = listener.local_addr().unwrap();
 
         let info_hash = Id::random();
         let peer_port = 45_555;
@@ -648,7 +677,10 @@ mod test {
             listener_addr,
             RequestSpecific {
                 requester_id: Id::random(),
-                request_type: RequestTypeSpecific::GetPeers(GetPeersRequestArguments { info_hash }),
+                request_type: RequestTypeSpecific::GetPeers(GetPeersRequestArguments {
+                    info_hash,
+                    want: Some(crate::common::Want::BOTH),
+                }),
             },
         );
         socket.request(
@@ -702,17 +734,14 @@ mod test {
     fn client_only_consumes_expected_response() {
         let mut client = KrpcSocket::new(&Config {
             client_only: true,
-            bind_address: Some(Ipv4Addr::LOCALHOST),
+            bind_address: Some(Ipv4Addr::LOCALHOST.into()),
             ..Default::default()
         })
         .unwrap();
         let client_address = client.local_addr();
 
-        let responder = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let responder_addr = match responder.local_addr().unwrap() {
-            SocketAddr::V4(addr) => addr,
-            SocketAddr::V6(_) => unreachable!("loopback is ipv4"),
-        };
+        let responder = UdpSocket::bind(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0)).unwrap();
+        let responder_addr = responder.local_addr().unwrap();
 
         client.inflight_requests.add(8, responder_addr);
 
@@ -727,7 +756,7 @@ mod test {
         };
 
         responder
-            .send_to(&response.to_bytes().unwrap(), SocketAddr::from(client_address))
+            .send_to(&response.to_bytes().unwrap(), client_address)
             .unwrap();
 
         let mut received = None;
@@ -755,7 +784,7 @@ mod test {
 
         server
             .inflight_requests
-            .add(8, SocketAddrV4::new([127, 0, 0, 1].into(), client_address.port() + 1));
+            .add(8, SocketAddr::new([127, 0, 0, 1].into(), client_address.port() + 1));
 
         let response = ResponseSpecific::Ping(PingResponseArguments {
             responder_id: Id::random(),
@@ -779,18 +808,15 @@ mod test {
     fn strict_socket() -> KrpcSocket {
         KrpcSocket::new(&Config {
             client_only: true,
-            bind_address: Some(Ipv4Addr::LOCALHOST),
+            bind_address: Some(Ipv4Addr::LOCALHOST.into()),
             ..Default::default()
         })
         .unwrap()
     }
 
-    fn loopback_listener() -> (UdpSocket, SocketAddrV4) {
-        let listener = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let address = match listener.local_addr().unwrap() {
-            SocketAddr::V4(address) => address,
-            SocketAddr::V6(_) => unreachable!("loopback is ipv4"),
-        };
+    fn loopback_listener() -> (UdpSocket, SocketAddr) {
+        let listener = UdpSocket::bind(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0)).unwrap();
+        let address = listener.local_addr().unwrap();
 
         (listener, address)
     }
@@ -942,7 +968,7 @@ mod test {
         }));
         let mut socket = KrpcSocket::new(&Config {
             client_only: true,
-            bind_address: Some(Ipv4Addr::LOCALHOST),
+            bind_address: Some(Ipv4Addr::LOCALHOST.into()),
             request_guard: Some(guard),
             ..Default::default()
         })
@@ -967,10 +993,10 @@ mod test {
 
     #[test]
     fn request_filter_refuses_before_sending_and_registers_nothing() {
-        fn refuse(_: SocketAddrV4) -> bool {
+        fn refuse(_: SocketAddr) -> bool {
             false
         }
-        fn permit(_: SocketAddrV4) -> bool {
+        fn permit(_: SocketAddr) -> bool {
             true
         }
 
@@ -1019,7 +1045,7 @@ mod test {
     #[test]
     fn default_udp_send_error_keeps_inflight() {
         let mut socket = KrpcSocket::client().unwrap();
-        let target = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
+        let target = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0);
         if let Socket::Default(raw) = &socket.socket {
             assert!(raw.send_to(b"test", target).is_err());
         } else {
@@ -1041,14 +1067,14 @@ mod test {
         fn local_addr(&self) -> std::io::Result<SocketAddr> {
             Ok(SocketAddr::from(([127, 0, 0, 1], 12345)))
         }
-        fn check_target(&self, _: SocketAddrV4) -> std::io::Result<()> {
+        fn check_target(&self, _: SocketAddr) -> std::io::Result<()> {
             if self.reject_target {
                 Err(ErrorKind::PermissionDenied.into())
             } else {
                 Ok(())
             }
         }
-        fn send_to(&mut self, bytes: &[u8], _: SocketAddrV4) -> std::io::Result<usize> {
+        fn send_to(&mut self, bytes: &[u8], _: SocketAddr) -> std::io::Result<usize> {
             if self.fail {
                 Err(ErrorKind::PermissionDenied.into())
             } else if self.partial {
@@ -1073,7 +1099,7 @@ mod test {
             bootstrap: Some(vec![]),
             ..Default::default()
         };
-        let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 12346);
+        let address = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 12346);
         for (reject_target, partial, fail) in [(true, false, false), (false, true, false), (false, false, true)] {
             let io = ControlledFake {
                 reject_target,

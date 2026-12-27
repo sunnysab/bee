@@ -1,4 +1,4 @@
-use std::net::SocketAddrV4;
+use std::net::SocketAddr;
 
 use crate::Id;
 
@@ -8,8 +8,8 @@ use super::Rpc;
 #[derive(Debug, Clone)]
 pub struct Info {
     id: Id,
-    local_addr: SocketAddrV4,
-    public_address: Option<SocketAddrV4>,
+    local_addr: SocketAddr,
+    public_address: Option<SocketAddr>,
     firewalled: bool,
     dht_size_estimate: (usize, f64),
     server_mode: bool,
@@ -21,7 +21,7 @@ impl Info {
         &self.id
     }
     /// Local UDP Ipv4 socket address that this node is listening on.
-    pub fn local_addr(&self) -> SocketAddrV4 {
+    pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
     /// Returns the best guess for this node's Public address.
@@ -29,7 +29,7 @@ impl Info {
     /// If [crate::DhtBuilder::public_ip] was set, this is what will be returned
     /// (plus the local port), otherwise it will rely on consensus from
     /// responding nodes voting on our public IP and port.
-    pub fn public_address(&self) -> Option<SocketAddrV4> {
+    pub fn public_address(&self) -> Option<SocketAddr> {
         self.public_address
     }
     /// Returns `true` if we can't confirm that [Self::public_address] is publicly addressable.

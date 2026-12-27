@@ -1,6 +1,6 @@
 //! Bounds that a strict `Rpc` enforces on its cached iterative query results.
 
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr};
 
 use crate::common::{FindNodeRequestArguments, Id, Node};
 
@@ -10,7 +10,7 @@ fn rpc(client_only: bool) -> Rpc {
     Rpc::new(config::Config {
         client_only,
         bootstrap: Some(vec![]),
-        bind_address: Some(Ipv4Addr::LOCALHOST),
+        bind_address: Some(Ipv4Addr::LOCALHOST.into()),
         ..Default::default()
     })
     .unwrap()
@@ -23,11 +23,11 @@ fn query(strict: bool) -> IterativeQuery {
     let mut query = IterativeQuery::new(
         Id::random(),
         target,
-        GetRequestSpecific::FindNode(FindNodeRequestArguments { target }),
+        GetRequestSpecific::FindNode(FindNodeRequestArguments { want: None, target }),
         strict,
     );
 
-    query.add_candidate(Node::new(Id::random(), SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1)));
+    query.add_candidate(Node::new(Id::random(), SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 1)));
 
     query
 }

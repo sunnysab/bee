@@ -17,8 +17,7 @@ pub struct DHTMessage {
 
     #[serde(default)]
     #[serde(with = "serde_bytes")]
-    // Ipv6 is not supported anyways.
-    pub ip: Option<[u8; 6]>,
+    pub ip: Option<Vec<u8>>,
 
     #[serde(default)]
     #[serde(rename = "ro")]
@@ -152,6 +151,8 @@ pub struct DHTPingResponseArguments {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct DHTFindNodeRequestArguments {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub want: Option<super::Want>,
     #[serde(with = "serde_bytes")]
     pub id: [u8; 20],
 
@@ -165,7 +166,10 @@ pub struct DHTFindNodeResponseArguments {
     pub id: [u8; 20],
 
     #[serde(with = "serde_bytes")]
-    pub nodes: Box<[u8]>,
+    #[serde(default)]
+    pub nodes: Option<Box<[u8]>>,
+    #[serde(default, with = "serde_bytes")]
+    pub nodes6: Option<Box<[u8]>>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -179,12 +183,16 @@ pub struct DHTNoValuesResponseArguments {
     #[serde(with = "serde_bytes")]
     #[serde(default)]
     pub nodes: Option<Box<[u8]>>,
+    #[serde(default, with = "serde_bytes")]
+    pub nodes6: Option<Box<[u8]>>,
 }
 
 // === Get Peers ===
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct DHTGetPeersRequestArguments {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub want: Option<super::Want>,
     #[serde(with = "serde_bytes")]
     pub id: [u8; 20],
 
@@ -203,6 +211,8 @@ pub struct DHTGetPeersResponseArguments {
     #[serde(with = "serde_bytes")]
     #[serde(default)]
     pub nodes: Option<Box<[u8]>>,
+    #[serde(default, with = "serde_bytes")]
+    pub nodes6: Option<Box<[u8]>>,
 
     // values are not optional, because if they are missing this missing
     // we can just treat this as DHTNoValuesResponseArguments
@@ -232,6 +242,8 @@ pub struct DHTAnnouncePeerRequestArguments {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct DHTGetValueRequestArguments {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub want: Option<super::Want>,
     #[serde(with = "serde_bytes")]
     pub id: [u8; 20],
 
@@ -253,6 +265,8 @@ pub struct DHTGetImmutableResponseArguments {
     #[serde(with = "serde_bytes")]
     #[serde(default)]
     pub nodes: Option<Box<[u8]>>,
+    #[serde(default, with = "serde_bytes")]
+    pub nodes6: Option<Box<[u8]>>,
 
     #[serde(with = "serde_bytes")]
     pub v: Box<[u8]>,
@@ -269,6 +283,8 @@ pub struct DHTNoMoreRecentValueResponseArguments {
     #[serde(with = "serde_bytes")]
     #[serde(default)]
     pub nodes: Option<Box<[u8]>>,
+    #[serde(default, with = "serde_bytes")]
+    pub nodes6: Option<Box<[u8]>>,
 
     pub seq: i64,
 }
@@ -284,6 +300,8 @@ pub struct DHTGetMutableResponseArguments {
     #[serde(with = "serde_bytes")]
     #[serde(default)]
     pub nodes: Option<Box<[u8]>>,
+    #[serde(default, with = "serde_bytes")]
+    pub nodes6: Option<Box<[u8]>>,
 
     #[serde(with = "serde_bytes")]
     pub v: Box<[u8]>,

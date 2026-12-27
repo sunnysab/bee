@@ -1,5 +1,5 @@
 use std::{
-    net::{Ipv4Addr, SocketAddrV4},
+    net::{IpAddr, SocketAddr},
     time::Duration,
 };
 
@@ -11,7 +11,7 @@ pub struct Config {
     /// Bootstrap nodes
     ///
     /// Defaults to [super::DEFAULT_BOOTSTRAP_NODES]
-    pub bootstrap: Option<Vec<SocketAddrV4>>,
+    pub bootstrap: Option<Vec<SocketAddr>>,
     /// Explicit port to listen on.
     ///
     /// Defaults to None
@@ -44,11 +44,11 @@ pub struct Config {
     /// a secure node Id from according to [BEP_0042](https://www.bittorrent.org/beps/bep_0042.html)
     ///
     /// Defaults to None, where we depend on suggestions from responding nodes.
-    pub public_ip: Option<Ipv4Addr>,
+    pub public_ip: Option<IpAddr>,
     /// Address to bind to.
     ///
     /// Defaults to 0.0.0.0 (all interfaces)
-    pub bind_address: Option<Ipv4Addr>,
+    pub bind_address: Option<IpAddr>,
     /// Optional filter for outbound request targets.
     ///
     /// A target the filter refuses is neither sent a request nor registered as inflight, so a
@@ -56,7 +56,7 @@ pub struct Config {
     /// applies to every outbound request (ping, GET and PUT) and to nothing else.
     ///
     /// Defaults to None, which sends to every target like before.
-    pub request_filter: Option<fn(SocketAddrV4) -> bool>,
+    pub request_filter: Option<fn(SocketAddr) -> bool>,
     /// Optional nonblocking fence checked before every outbound request. Defaults to None.
     pub request_guard: Option<super::RequestGuard>,
 }

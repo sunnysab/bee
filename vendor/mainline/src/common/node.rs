@@ -1,7 +1,7 @@
 //! Struct and implementation of the Node entry in the Kademlia routing table
 use std::{
     fmt::{self, Debug, Formatter},
-    net::SocketAddrV4,
+    net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -17,7 +17,7 @@ pub const TOKEN_ROTATE_INTERVAL: Duration = Duration::from_secs(60 * 5);
 #[derive(PartialEq)]
 pub(crate) struct NodeInner {
     pub(crate) id: Id,
-    pub(crate) address: SocketAddrV4,
+    pub(crate) address: SocketAddr,
     pub(crate) token: Option<Box<[u8]>>,
     pub(crate) last_seen: Instant,
 }
@@ -26,7 +26,7 @@ impl NodeInner {
     pub fn random() -> Self {
         Self {
             id: Id::random(),
-            address: SocketAddrV4::new(0.into(), 0),
+            address: SocketAddr::new(std::net::Ipv4Addr::from(0).into(), 0),
             token: None,
             last_seen: Instant::now(),
         }
@@ -49,7 +49,7 @@ impl Debug for Node {
 
 impl Node {
     /// Creates a new Node from an id and socket address.
-    pub fn new(id: Id, address: SocketAddrV4) -> Node {
+    pub fn new(id: Id, address: SocketAddr) -> Node {
         Node(Arc::new(NodeInner {
             id,
             address,
@@ -58,7 +58,7 @@ impl Node {
         }))
     }
 
-    pub(crate) fn new_with_token(id: Id, address: SocketAddrV4, token: Box<[u8]>) -> Self {
+    pub(crate) fn new_with_token(id: Id, address: SocketAddr, token: Box<[u8]>) -> Self {
         Node(Arc::new(NodeInner {
             id,
             address,
@@ -75,7 +75,10 @@ impl Node {
     /// Create a node that is unique per `i` as it has a random Id and sets IP and port to `i`
     #[cfg(test)]
     pub fn unique(i: usize) -> Node {
-        Node::new(Id::random(), SocketAddrV4::new((i as u32).into(), i as u16))
+        Node::new(
+            Id::random(),
+            SocketAddr::new(std::net::Ipv4Addr::from(i as u32).into(), i as u16),
+        )
     }
 
     // === Getters ===
@@ -86,7 +89,7 @@ impl Node {
     }
 
     /// Returns the address of this node
-    pub fn address(&self) -> SocketAddrV4 {
+    pub fn address(&self) -> SocketAddr {
         self.0.address
     }
 
@@ -123,7 +126,7 @@ impl Node {
     ///
     /// Check [BEP_0042](https://www.bittorrent.org/beps/bep_0042.html).
     pub fn is_secure(&self) -> bool {
-        self.0.id.is_valid_for_ip(*self.0.address.ip())
+        self.0.id.is_valid_for_ip(self.0.address.ip())
     }
 
     /// Returns true if Any of the existing nodes:

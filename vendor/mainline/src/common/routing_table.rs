@@ -247,7 +247,7 @@ impl Default for KBucket {
 
 #[cfg(test)]
 mod test {
-    use std::net::SocketAddrV4;
+    use std::net::SocketAddr;
     use std::str::FromStr;
     use std::sync::Arc;
     use std::time::Instant;
@@ -327,7 +327,7 @@ mod test {
     #[test]
     fn should_not_add_self() {
         let mut table = RoutingTable::new(Id::random());
-        let node = Node::new(*table.id(), SocketAddrV4::new(0.into(), 0));
+        let node = Node::new(*table.id(), SocketAddr::new(std::net::Ipv4Addr::from(0).into(), 0));
 
         table.add(node.clone());
 
@@ -374,7 +374,7 @@ mod test {
             let mut bucket = KBucket::new();
 
             let node1 = Node::random();
-            let node2 = Node::new(*node1.id(), SocketAddrV4::new(*node1.address().ip(), 1));
+            let node2 = Node::new(*node1.id(), SocketAddr::new(node1.address().ip(), 1));
 
             bucket.add(node1.clone());
             bucket.add(Node::random());
@@ -392,12 +392,12 @@ mod test {
 
             let secure = Node(Arc::new(NodeInner {
                 id: Id::from_str("5a3ce9c14e7a08645677bbd1cfe7d8f956d53256").unwrap(),
-                address: SocketAddrV4::new([21, 75, 31, 124].into(), 0),
+                address: SocketAddr::new([21, 75, 31, 124].into(), 0),
                 token: None,
                 last_seen: Instant::now(),
             }));
 
-            let unsecure = Node::new(*secure.id(), SocketAddrV4::new([0, 0, 0, 0].into(), 1));
+            let unsecure = Node::new(*secure.id(), SocketAddr::new([0, 0, 0, 0].into(), 1));
 
             {
                 bucket.add(unsecure.clone());
@@ -419,7 +419,7 @@ mod test {
             let mut bucket = KBucket::new();
 
             let node1 = Node::random();
-            let node2 = Node::new(*node1.id(), SocketAddrV4::new([0, 0, 0, 1].into(), 1));
+            let node2 = Node::new(*node1.id(), SocketAddr::new([0, 0, 0, 1].into(), 1));
 
             bucket.add(node1.clone());
             bucket.add(Node::random());
@@ -546,7 +546,7 @@ mod test {
                 let id = Id::from_str(str).unwrap();
                 Node(Arc::new(NodeInner {
                     id,
-                    address: SocketAddrV4::new((i as u32).into(), i as u16),
+                    address: SocketAddr::new(std::net::Ipv4Addr::from(i as u32).into(), i as u16),
                     token: None,
                     last_seen: Instant::now(),
                 }))

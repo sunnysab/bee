@@ -27,7 +27,7 @@ impl DatagramIo for CountingIo {
         }
         result
     }
-    fn send_to(&mut self, bytes: &[u8], target: SocketAddrV4) -> io::Result<usize> {
+    fn send_to(&mut self, bytes: &[u8], target: SocketAddr) -> io::Result<usize> {
         let result = self.socket.send_to(bytes, target);
         if result.is_ok() {
             let _ = self.sent.try_send(());
@@ -57,7 +57,7 @@ fn owned_loopback_io_sends_receives_and_releases_port() {
         .bind_address(Ipv4Addr::LOCALHOST)
         .port(local.port());
     let dht = builder.build_with_io(Box::new(io)).unwrap();
-    assert_eq!(SocketAddr::V4(dht.try_info().unwrap().local_addr()), local);
+    assert_eq!(dht.try_info().unwrap().local_addr(), local);
     send_rx.recv_timeout(Duration::from_secs(5)).expect("actual send");
     recv_rx.recv_timeout(Duration::from_secs(5)).expect("actual receive");
     dht.shutdown_timeout(Duration::from_secs(2)).unwrap();
@@ -73,7 +73,7 @@ impl DatagramIo for AddressIo {
     fn recv_from(&mut self, _: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         Err(io::ErrorKind::WouldBlock.into())
     }
-    fn send_to(&mut self, bytes: &[u8], _: SocketAddrV4) -> io::Result<usize> {
+    fn send_to(&mut self, bytes: &[u8], _: SocketAddr) -> io::Result<usize> {
         Ok(bytes.len())
     }
 }
@@ -92,7 +92,7 @@ fn owned_io_rejects_invalid_configuration_before_actor_start() {
     for invalid in [
         SocketAddr::from(([0, 0, 0, 0], 12345)),
         SocketAddr::from(([127, 0, 0, 1], 0)),
-        SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 12345),
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 12345),
     ] {
         assert!(builder.build_with_io(Box::new(AddressIo(invalid))).is_err());
     }
@@ -124,7 +124,7 @@ impl DatagramIo for PanicIo {
         }
         Err(io::ErrorKind::WouldBlock.into())
     }
-    fn send_to(&mut self, bytes: &[u8], _: SocketAddrV4) -> io::Result<usize> {
+    fn send_to(&mut self, bytes: &[u8], _: SocketAddr) -> io::Result<usize> {
         Ok(bytes.len())
     }
 }

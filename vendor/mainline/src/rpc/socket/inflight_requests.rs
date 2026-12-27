@@ -1,19 +1,19 @@
 use std::collections::BTreeMap;
-use std::net::SocketAddrV4;
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use crate::common::Id;
 
 #[derive(Debug, Clone)]
 pub struct InflightRequest {
-    pub to: SocketAddrV4,
+    pub to: SocketAddr,
     pub sent_at: Instant,
     /// Target of the iterative query that issued this request, when one did.
     pub scope: Option<Id>,
 }
 
 impl InflightRequest {
-    pub fn does_match(&self, socket: &SocketAddrV4) -> bool {
+    pub fn does_match(&self, socket: &SocketAddr) -> bool {
         if self.to.port() != socket.port() {
             return false;
         }
@@ -42,7 +42,7 @@ impl InflightRequests {
     }
 
     /// Add a new inflight request O(log n)
-    pub fn add(&mut self, transaction_id: u32, to: SocketAddrV4) {
+    pub fn add(&mut self, transaction_id: u32, to: SocketAddr) {
         self.requests.insert(
             transaction_id,
             InflightRequest {
@@ -80,7 +80,7 @@ impl InflightRequests {
 
     /// Remove inflight request by transaction_id if it exists and matches the address
     /// O(log n)
-    pub fn remove(&mut self, transaction_id: u32, from: &SocketAddrV4) -> Option<InflightRequest> {
+    pub fn remove(&mut self, transaction_id: u32, from: &SocketAddr) -> Option<InflightRequest> {
         let request = self.requests.get(&transaction_id)?;
 
         // Drop immediately if expired; avoid accepting late responses

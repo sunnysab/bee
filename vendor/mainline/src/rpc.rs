@@ -13,7 +13,7 @@ pub(crate) mod socket;
 mod client_limits_tests;
 
 use std::collections::HashMap;
-use std::net::{SocketAddr, SocketAddrV4, ToSocketAddrs};
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -65,7 +65,7 @@ const MAX_CACHED_ITERATIVE_QUERIES: usize = 1000;
 /// Internal Rpc called in the Dht thread loop, useful to create your own actor setup.
 pub struct Rpc {
     // Options
-    bootstrap: Box<[SocketAddrV4]>,
+    bootstrap: Box<[SocketAddr]>,
 
     socket: KrpcSocket,
 
@@ -102,7 +102,7 @@ pub struct Rpc {
 
     server: Server,
 
-    public_address: Option<SocketAddrV4>,
+    public_address: Option<SocketAddr>,
     firewalled: bool,
     /// Never switch to server mode, regardless of the configured `server_mode`.
     client_only: bool,
@@ -140,7 +140,7 @@ impl Rpc {
 
     pub(crate) fn new_inner(config: config::Config, io: Option<Box<dyn DatagramIo>>) -> Result<Self, std::io::Error> {
         let id = if let Some(ip) = config.public_ip {
-            Id::from_ip(ip.into())
+            Id::from_ip(ip)
         } else {
             Id::random()
         };
@@ -153,10 +153,12 @@ impl Rpc {
             MAX_CACHED_ITERATIVE_QUERIES
         };
 
-        let bootstrap = config
+        let mut bootstrap = config
             .bootstrap
             .unwrap_or_else(|| to_socket_address(&DEFAULT_BOOTSTRAP_NODES));
 
+        bootstrap
+            .retain(|addr| addr.is_ipv6() == socket.local_addr().is_ipv6() && addr.ip().to_canonical() == addr.ip());
         // A strict node keeps a fixed, small bootstrap list. Its callers are expected to hand
         // over addresses that are already resolved, so this never waits on a resolver here.
         let bootstrap = if config.client_only {
@@ -208,7 +210,7 @@ impl Rpc {
 
     /// Returns the address the server is listening to.
     #[inline]
-    pub fn local_addr(&self) -> SocketAddrV4 {
+    pub fn local_addr(&self) -> SocketAddr {
         self.socket.local_addr()
     }
 
@@ -217,7 +219,7 @@ impl Rpc {
     /// If [crate::DhtBuilder::public_ip] was set, this is what will be returned
     /// (plus the local port), otherwise it will rely on consensus from
     /// responding nodes voting on our public IP and port.
-    pub fn public_address(&self) -> Option<SocketAddrV4> {
+    pub fn public_address(&self) -> Option<SocketAddr> {
         self.public_address
     }
 
@@ -299,17 +301,17 @@ impl Rpc {
     }
 
     /// Send a request to the given address and return the transaction_id
-    pub fn request(&mut self, address: SocketAddrV4, request: RequestSpecific) -> u32 {
+    pub fn request(&mut self, address: SocketAddr, request: RequestSpecific) -> u32 {
         self.socket.request(address, request)
     }
 
     /// Send a response to the given address.
-    pub fn response(&mut self, address: SocketAddrV4, transaction_id: u32, response: ResponseSpecific) {
+    pub fn response(&mut self, address: SocketAddr, transaction_id: u32, response: ResponseSpecific) {
         self.socket.response(address, transaction_id, response)
     }
 
     /// Send an error to the given address.
-    pub fn error(&mut self, address: SocketAddrV4, transaction_id: u32, error: ErrorSpecific) {
+    pub fn error(&mut self, address: SocketAddr, transaction_id: u32, error: ErrorSpecific) {
         self.socket.error(address, transaction_id, error)
     }
 
@@ -414,6 +416,7 @@ impl Rpc {
 
                 let admission = self.admit_get(
                     GetRequestSpecific::GetValue(GetValueRequestArguments {
+                        want: None,
                         target,
                         seq: None,
                         salt,
@@ -451,7 +454,7 @@ impl Rpc {
     /// A client-only node refuses a new query when its fixed query budget is full; the refusal is
     /// visible as `None` too, so actor integrations must use the crate-private admission entry
     /// point to tell "created" from "refused".
-    pub fn get(&mut self, request: GetRequestSpecific, extra_nodes: Option<&[SocketAddrV4]>) -> Option<Vec<Response>> {
+    pub fn get(&mut self, request: GetRequestSpecific, extra_nodes: Option<&[SocketAddr]>) -> Option<Vec<Response>> {
         match self.admit_get(request, extra_nodes) {
             GetAdmission::Existing(responses) => Some(responses),
             GetAdmission::Started => None,
@@ -474,7 +477,7 @@ impl Rpc {
     pub(crate) fn admit_get(
         &mut self,
         request: GetRequestSpecific,
-        extra_nodes: Option<&[SocketAddrV4]>,
+        extra_nodes: Option<&[SocketAddr]>,
     ) -> GetAdmission {
         let target = *request.target();
 
@@ -627,7 +630,7 @@ impl Rpc {
     ///   rebootstrap query.
     ///
     /// Returns: Nothing.
-    fn handle_request(&mut self, from: SocketAddrV4, transaction_id: u32, request_specific: RequestSpecific) {
+    fn handle_request(&mut self, from: SocketAddr, transaction_id: u32, request_specific: RequestSpecific) {
         // By default we only add nodes that responds to our requests.
         //
         // This is the only exception; the first node creating the DHT,
@@ -659,11 +662,11 @@ impl Rpc {
             if from == our_address && is_ping {
                 self.firewalled = false;
 
-                let ipv4 = our_address.ip();
+                let ip = our_address.ip();
 
                 // Restarting our routing table with new secure Id if necessary.
-                if !self.id().is_valid_for_ip(*ipv4) {
-                    let new_id = Id::from_ipv4(*ipv4);
+                if !self.id().is_valid_for_ip(ip) {
+                    let new_id = Id::from_ip(ip);
 
                     info!(
                         "Our current id {} is not valid for address {}. Using new id {}",
@@ -673,7 +676,10 @@ impl Rpc {
                     );
 
                     self.get(
-                        GetRequestSpecific::FindNode(FindNodeRequestArguments { target: new_id }),
+                        GetRequestSpecific::FindNode(FindNodeRequestArguments {
+                            want: None,
+                            target: new_id,
+                        }),
                         None,
                     );
 
@@ -707,7 +713,7 @@ impl Rpc {
     /// Returns:
     /// - `Some((target, Response))` when a terminal value is obtained for the query.
     /// - `None` otherwise.
-    fn handle_response(&mut self, from: SocketAddrV4, message: Message) -> Option<(Id, Response)> {
+    fn handle_response(&mut self, from: SocketAddr, message: Message) -> Option<(Id, Response)> {
         // If someone claims to be readonly, then let's not store anything even if they respond.
         if message.read_only {
             if let Some(query) = self
@@ -757,7 +763,9 @@ impl Rpc {
             should_add_node = true;
 
             if let Some(nodes) = message.get_closer_nodes() {
-                for node in nodes {
+                for node in nodes.iter().filter(|n| {
+                    n.address().is_ipv6() == from.is_ipv6() && n.address().ip().to_canonical() == n.address().ip()
+                }) {
                     query.add_candidate(node.clone());
                 }
             }
@@ -766,7 +774,10 @@ impl Rpc {
                 query.add_responding_node(Node::new_with_token(responder_id, from, token.into()));
             }
 
-            if let Some(proposed_ip) = message.requester_ip {
+            if let Some(proposed_ip) = message
+                .requester_ip
+                .filter(|a| a.is_ipv6() == from.is_ipv6() && a.ip().to_canonical() == a.ip())
+            {
                 query.add_address_vote(proposed_ip);
             }
 
@@ -984,7 +995,7 @@ impl Rpc {
     }
 
     /// Pure decision function: compute which nodes to remove and which to ping.
-    fn purge_and_ping_candidates(&self) -> (Vec<Id>, Vec<SocketAddrV4>) {
+    fn purge_and_ping_candidates(&self) -> (Vec<Id>, Vec<SocketAddr>) {
         let mut to_purge = Vec::with_capacity(self.routing_table.size());
         let mut to_ping = Vec::with_capacity(self.routing_table.size());
 
@@ -1007,7 +1018,7 @@ impl Rpc {
     }
 
     /// Ping nodes.
-    fn ping_nodes(&mut self, addrs: &[SocketAddrV4]) {
+    fn ping_nodes(&mut self, addrs: &[SocketAddr]) {
         for address in addrs {
             self.ping(*address);
         }
@@ -1025,7 +1036,10 @@ impl Rpc {
         }
 
         self.get(
-            GetRequestSpecific::FindNode(FindNodeRequestArguments { target: *self.id() }),
+            GetRequestSpecific::FindNode(FindNodeRequestArguments {
+                want: None,
+                target: *self.id(),
+            }),
             None,
         );
     }
@@ -1034,7 +1048,7 @@ impl Rpc {
     ///
     /// Best effort: a refused send registers nothing, so it can never look like a pending
     /// request that will time out.
-    fn ping(&mut self, address: SocketAddrV4) {
+    fn ping(&mut self, address: SocketAddr) {
         let _ = self.socket.try_request(
             address,
             RequestSpecific {
@@ -1313,31 +1327,22 @@ pub struct RpcTickReport {
 
 #[derive(Debug, Clone)]
 pub enum Response {
-    Peers(Vec<SocketAddrV4>),
+    Peers(Vec<SocketAddr>),
     Immutable(Box<[u8]>),
     Mutable(MutableItem),
 }
 
-pub(crate) fn to_socket_address<T: ToSocketAddrs>(bootstrap: &[T]) -> Vec<SocketAddrV4> {
+pub(crate) fn to_socket_address<T: ToSocketAddrs>(bootstrap: &[T]) -> Vec<SocketAddr> {
     bootstrap
         .iter()
-        .flat_map(|s| {
-            s.to_socket_addrs().map(|addrs| {
-                addrs
-                    .filter_map(|addr| match addr {
-                        SocketAddr::V4(addr_v4) => Some(addr_v4),
-                        _ => None,
-                    })
-                    .collect::<Box<[_]>>()
-            })
-        })
+        .filter_map(|s| s.to_socket_addrs().ok())
         .flatten()
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+    use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 
     use crate::common::FindNodeResponseArguments;
     use ed25519_dalek::SigningKey;
@@ -1348,7 +1353,7 @@ mod tests {
     fn get_does_not_echo_inflight_mutable_put() {
         let mut rpc = Rpc::new(config::Config {
             bootstrap: Some(vec![]),
-            bind_address: Some(Ipv4Addr::LOCALHOST),
+            bind_address: Some(Ipv4Addr::LOCALHOST.into()),
             ..Default::default()
         })
         .unwrap();
@@ -1367,6 +1372,7 @@ mod tests {
         let responses = rpc
             .get(
                 GetRequestSpecific::GetValue(GetValueRequestArguments {
+                    want: None,
                     target,
                     seq: None,
                     salt: None,
@@ -1382,16 +1388,17 @@ mod tests {
     fn mutable_get_counts_wrong_primary_response_as_invalid() {
         let mut rpc = Rpc::new(config::Config {
             bootstrap: Some(vec![]),
-            bind_address: Some(Ipv4Addr::LOCALHOST),
+            bind_address: Some(Ipv4Addr::LOCALHOST.into()),
             ..Default::default()
         })
         .unwrap();
 
         let target = Id::random();
-        let responder = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 42_000);
+        let responder = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 42_000);
 
         rpc.get(
             GetRequestSpecific::GetValue(GetValueRequestArguments {
+                want: None,
                 target,
                 seq: None,
                 salt: None,
@@ -1430,7 +1437,7 @@ mod tests {
     fn client_only_initial_and_config_conflict() {
         let adaptive = Rpc::new(config::Config {
             bootstrap: Some(vec![]),
-            bind_address: Some(Ipv4Addr::LOCALHOST),
+            bind_address: Some(Ipv4Addr::LOCALHOST.into()),
             ..Default::default()
         })
         .unwrap();
@@ -1440,7 +1447,7 @@ mod tests {
         let strict = Rpc::new(config::Config {
             client_only: true,
             bootstrap: Some(vec![]),
-            bind_address: Some(Ipv4Addr::LOCALHOST),
+            bind_address: Some(Ipv4Addr::LOCALHOST.into()),
             ..Default::default()
         })
         .unwrap();
@@ -1451,7 +1458,7 @@ mod tests {
             client_only: true,
             server_mode: true,
             bootstrap: Some(vec![]),
-            bind_address: Some(Ipv4Addr::LOCALHOST),
+            bind_address: Some(Ipv4Addr::LOCALHOST.into()),
             ..Default::default()
         })
         .unwrap();
@@ -1464,7 +1471,7 @@ mod tests {
             client_only: true,
             server_mode: true,
             bootstrap: Some(vec![]),
-            bind_address: Some(Ipv4Addr::LOCALHOST),
+            bind_address: Some(Ipv4Addr::LOCALHOST.into()),
             ..Default::default()
         })
         .unwrap();
@@ -1482,7 +1489,7 @@ mod tests {
     fn client_only_positive_control_adaptive_upgrades() {
         let mut rpc = Rpc::new(config::Config {
             bootstrap: Some(vec![]),
-            bind_address: Some(Ipv4Addr::LOCALHOST),
+            bind_address: Some(Ipv4Addr::LOCALHOST.into()),
             ..Default::default()
         })
         .unwrap();
@@ -1506,7 +1513,7 @@ mod tests {
             client_only: true,
             server_mode: true,
             bootstrap: Some(vec![]),
-            bind_address: Some(Ipv4Addr::LOCALHOST),
+            bind_address: Some(Ipv4Addr::LOCALHOST.into()),
             ..Default::default()
         })
         .unwrap();
@@ -1516,7 +1523,7 @@ mod tests {
 
         let ping = ping_request(42);
         requester
-            .send_to(&ping.to_bytes().unwrap(), SocketAddr::from(strict.local_addr()))
+            .send_to(&ping.to_bytes().unwrap(), strict.local_addr())
             .unwrap();
 
         for _ in 0..3 {
@@ -1532,14 +1539,14 @@ mod tests {
         let mut server = Rpc::new(config::Config {
             server_mode: true,
             bootstrap: Some(vec![]),
-            bind_address: Some(Ipv4Addr::LOCALHOST),
+            bind_address: Some(Ipv4Addr::LOCALHOST.into()),
             ..Default::default()
         })
         .unwrap();
 
         let ping = ping_request(43);
         requester
-            .send_to(&ping.to_bytes().unwrap(), SocketAddr::from(server.local_addr()))
+            .send_to(&ping.to_bytes().unwrap(), server.local_addr())
             .unwrap();
 
         let mut answered = false;
@@ -1566,17 +1573,20 @@ mod tests {
         let mut rpc = Rpc::new(config::Config {
             client_only: true,
             bootstrap: Some(vec![]),
-            bind_address: Some(Ipv4Addr::LOCALHOST),
+            bind_address: Some(Ipv4Addr::LOCALHOST.into()),
             ..Default::default()
         })
         .unwrap();
 
         let (responder, responder_addr) = loopback_socket();
         let info_hash = Id::random();
-        let peer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 45_555);
+        let peer = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 45_555);
 
         rpc.get(
-            GetRequestSpecific::GetPeers(GetPeersRequestArguments { info_hash }),
+            GetRequestSpecific::GetPeers(GetPeersRequestArguments {
+                info_hash,
+                want: Some(crate::common::Want::BOTH),
+            }),
             Some(&[responder_addr]),
         );
 
@@ -1584,7 +1594,7 @@ mod tests {
         let (amt, from) = responder
             .recv_from(&mut buf)
             .expect("a client-only node should still send its queries");
-        assert_eq!(from, SocketAddr::from(rpc.local_addr()));
+        assert_eq!(from, rpc.local_addr());
 
         let request = Message::from_bytes(&buf[..amt]).unwrap();
         assert!(matches!(
@@ -1609,7 +1619,7 @@ mod tests {
         };
 
         responder
-            .send_to(&response.to_bytes().unwrap(), SocketAddr::from(rpc.local_addr()))
+            .send_to(&response.to_bytes().unwrap(), rpc.local_addr())
             .unwrap();
 
         let (target, response) = rpc
@@ -1633,14 +1643,11 @@ mod tests {
     }
 
     /// UdpSocket bound to loopback with a bounded read timeout.
-    fn loopback_socket() -> (UdpSocket, SocketAddrV4) {
-        let socket = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+    fn loopback_socket() -> (UdpSocket, SocketAddr) {
+        let socket = UdpSocket::bind(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0)).unwrap();
         socket.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
 
-        let address = match socket.local_addr().unwrap() {
-            SocketAddr::V4(address) => address,
-            SocketAddr::V6(_) => unreachable!("loopback is ipv4"),
-        };
+        let address = socket.local_addr().unwrap();
 
         (socket, address)
     }

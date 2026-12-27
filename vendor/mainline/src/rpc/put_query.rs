@@ -386,7 +386,7 @@ pub enum ConcurrencyError {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{Ipv4Addr, SocketAddrV4};
+    use std::net::{Ipv4Addr, SocketAddr};
     use std::time::Instant;
 
     use crate::{
@@ -403,7 +403,7 @@ mod tests {
     fn strict_socket() -> KrpcSocket {
         KrpcSocket::new(&Config {
             client_only: true,
-            bind_address: Some(Ipv4Addr::LOCALHOST),
+            bind_address: Some(Ipv4Addr::LOCALHOST.into()),
             ..Default::default()
         })
         .unwrap()
@@ -444,7 +444,7 @@ mod tests {
     fn token_node() -> Node {
         Node::new_with_token(
             Id::random(),
-            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 45_555),
+            SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 45_555),
             b"token".as_ref().into(),
         )
     }

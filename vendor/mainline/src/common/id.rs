@@ -86,11 +86,17 @@ impl Id {
         Id::from_ip(ip)
     }
 
-    /// Create a new Id from an Ipv4 address according to [BEP_0042](http://bittorrent.org/beps/bep_0042.html).
+    /// Create a new Id from an IP address according to [BEP_0042](http://bittorrent.org/beps/bep_0042.html).
     pub fn from_ip(ip: IpAddr) -> Id {
         match ip {
             IpAddr::V4(addr) => Id::from_ipv4(addr),
-            IpAddr::V6(_addr) => unimplemented!("Ipv6 is not supported"),
+            IpAddr::V6(addr) => {
+                let mut id = Self::random();
+                let prefix = id_prefix_ipv6(addr, id.0[ID_SIZE - 1]);
+                id.0[..2].copy_from_slice(&prefix[..2]);
+                id.0[2] = (prefix[2] & 0xf8) | (id.0[2] & 7);
+                id
+            }
         }
     }
 
@@ -103,14 +109,15 @@ impl Id {
     }
 
     /// Validate that this Id is valid with respect to [BEP_0042](http://bittorrent.org/beps/bep_0042.html).
-    pub fn is_valid_for_ip(&self, ipv4: Ipv4Addr) -> bool {
-        if ipv4.is_private() || ipv4.is_link_local() || ipv4.is_loopback() {
-            return true;
-        }
-
-        let expected = first_21_bits(&id_prefix_ipv4(ipv4, self.0[ID_SIZE - 1]));
-
-        self.first_21_bits() == expected
+    pub fn is_valid_for_ip(&self, ip: impl Into<IpAddr>) -> bool {
+        let r = self.0[ID_SIZE - 1];
+        let prefix = match ip.into() {
+            IpAddr::V4(ip) if ip.is_private() || ip.is_link_local() || ip.is_loopback() => return true,
+            IpAddr::V6(ip) if ip.is_loopback() || ip.is_unicast_link_local() || ip.is_unique_local() => return true,
+            IpAddr::V4(ip) => id_prefix_ipv4(ip, r),
+            IpAddr::V6(ip) => id_prefix_ipv6(ip, r),
+        };
+        self.first_21_bits() == first_21_bits(&prefix)
     }
 
     pub(crate) fn first_21_bits(&self) -> [u8; 3] {
@@ -136,6 +143,14 @@ fn from_ipv4_and_r(bytes: [u8; 20], ip: Ipv4Addr, r: u8) -> Id {
     bytes[ID_SIZE - 1] = r;
 
     Id(bytes)
+}
+
+// BEP 42 只对 IPv6 的高 64 位应用逐字节掩码。
+fn id_prefix_ipv6(ip: std::net::Ipv6Addr, r: u8) -> [u8; 3] {
+    let high = (ip.to_bits() >> 64) as u64;
+    let masked = (high & 0x0103_070f_1f3f_7fff) | (u64::from(r & 7) << 61);
+    let [a, b, c, _] = CASTAGNOLI.checksum(&masked.to_be_bytes()).to_be_bytes();
+    [a, b, c]
 }
 
 fn id_prefix_ipv4(ip: Ipv4Addr, r: u8) -> [u8; 3] {

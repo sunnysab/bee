@@ -156,7 +156,10 @@ impl ClosestNodes {
 }
 
 fn subnet(node: &Node) -> u8 {
-    ((node.address().ip().to_bits() >> 26) & 0b0011_1111) as u8
+    match node.address().ip() {
+        std::net::IpAddr::V4(ip) => ip.octets()[0] >> 2,
+        std::net::IpAddr::V6(ip) => (ip.octets()[0] << 1 | ip.octets()[1] >> 7) & 63,
+    }
 }
 
 fn distance(target: &Id, node: &Node) -> u128 {
@@ -191,7 +194,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, net::SocketAddrV4, str::FromStr, sync::Arc, time::Instant};
+    use std::{collections::BTreeMap, net::SocketAddr, str::FromStr, sync::Arc, time::Instant};
 
     use crate::common::NodeInner;
     use crate::rpc::client_limits;
@@ -229,7 +232,7 @@ mod tests {
         let unsecure = Node::random();
         let secure = Node(Arc::new(NodeInner {
             id: Id::from_str("5a3ce9c14e7a08645677bbd1cfe7d8f956d53256").unwrap(),
-            address: SocketAddrV4::new([21, 75, 31, 124].into(), 0),
+            address: SocketAddr::new([21, 75, 31, 124].into(), 0),
             token: None,
             last_seen: Instant::now(),
         }));
@@ -261,7 +264,7 @@ mod tests {
         for _ in 0..20 {
             let mut bytes = target_bytes.to_vec();
             bytes[18..].copy_from_slice(&Id::random().as_bytes()[18..]);
-            let node = Node::new(Id::random(), SocketAddrV4::new(0.into(), 0));
+            let node = Node::new(Id::random(), SocketAddr::new(std::net::Ipv4Addr::from(0).into(), 0));
 
             sybil.add(node.clone());
             closest_nodes.add(node);
@@ -324,7 +327,7 @@ mod tests {
         bytes.copy_from_slice(target.as_bytes());
         bytes[0] ^= rank;
         // Unique ips keep `already_exists` from deduplicating the candidates.
-        let address = SocketAddrV4::new(std::net::Ipv4Addr::from(1 + rank as u32), 6881);
+        let address = SocketAddr::new(std::net::Ipv4Addr::from(1 + rank as u32).into(), 6881);
 
         loop {
             let id = Id::from_bytes(&bytes[..]).expect("20 bytes is a valid id");

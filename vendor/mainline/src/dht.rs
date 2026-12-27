@@ -1,7 +1,7 @@
 //! Dht node.
 
 use std::{
-    net::{Ipv4Addr, SocketAddrV4, ToSocketAddrs},
+    net::{Ipv4Addr, SocketAddr, ToSocketAddrs},
     sync::Arc,
     thread,
     time::Duration,
@@ -158,12 +158,12 @@ impl DhtBuilder {
         self
     }
 
-    /// A known public IPv4 address for this node to generate
+    /// A known public IP address for this node to generate
     /// a secure node Id from according to [BEP_0042](https://www.bittorrent.org/beps/bep_0042.html)
     ///
     /// Defaults to depending on suggestions from responding nodes.
-    pub fn public_ip(&mut self, public_ip: Ipv4Addr) -> &mut Self {
-        self.0.public_ip = Some(public_ip);
+    pub fn public_ip(&mut self, public_ip: impl Into<std::net::IpAddr>) -> &mut Self {
+        self.0.public_ip = Some(public_ip.into());
 
         self
     }
@@ -184,8 +184,8 @@ impl DhtBuilder {
     /// Set the address to bind to.
     ///
     /// Defaults to 0.0.0.0 (all interfaces).
-    pub fn bind_address(&mut self, bind_address: Ipv4Addr) -> &mut Self {
-        self.0.bind_address = Some(bind_address);
+    pub fn bind_address(&mut self, bind_address: impl Into<std::net::IpAddr>) -> &mut Self {
+        self.0.bind_address = Some(bind_address.into());
 
         self
     }
@@ -195,7 +195,7 @@ impl DhtBuilder {
     /// The filter runs before a request is sent or registered inflight, so a refused target
     /// receives no packet and is not counted as a queried node. It covers every outbound request
     /// (ping, GET and PUT). Defaults to None, which sends to every target.
-    pub fn request_filter(&mut self, filter: fn(SocketAddrV4) -> bool) -> &mut Self {
+    pub fn request_filter(&mut self, filter: fn(SocketAddr) -> bool) -> &mut Self {
         self.0.request_filter = Some(filter);
 
         self
@@ -212,7 +212,7 @@ impl DhtBuilder {
 
     /// Build a client-only actor using the uniquely owned, already bound datagram transport.
     ///
-    /// Requires an explicit bootstrap list and a concrete IPv4 address matching any explicit bind
+    /// Requires an explicit bootstrap list and a concrete IP address matching any explicit bind
     /// settings. The provider owns bounded I/O and authorization; this API grants no permissions.
     /// A panic in the initial `local_addr` call propagates on the caller thread before spawning;
     /// the supplied I/O owner is dropped during unwinding.
@@ -375,12 +375,15 @@ impl Dht {
     /// blocked by a slow actor. Unlike the legacy stream, the returned [PeersStatus] also reports
     /// a refusal for the query budget or a cancellation, so an empty stream is never ambiguous.
     #[allow(deprecated)]
-    pub fn try_get_peers(&self, info_hash: Id) -> Result<(GetIterator<Vec<SocketAddrV4>>, PeersStatus), RequestError> {
-        let (peers, receiver) = self.result_channel::<Vec<SocketAddrV4>>();
+    pub fn try_get_peers(&self, info_hash: Id) -> Result<(GetIterator<Vec<SocketAddr>>, PeersStatus), RequestError> {
+        let (peers, receiver) = self.result_channel::<Vec<SocketAddr>>();
         let (status, status_receiver) = flume::bounded(1);
 
         self.try_send_work(ActorMessage::Get(
-            GetRequestSpecific::GetPeers(GetPeersRequestArguments { info_hash }),
+            GetRequestSpecific::GetPeers(GetPeersRequestArguments {
+                info_hash,
+                want: Some(crate::common::Want::BOTH),
+            }),
             ResponseSender::PeersWithStatus { peers, status },
         ))?;
 
@@ -515,7 +518,7 @@ impl Dht {
     pub fn find_node(&self, target: Id) -> Box<[Node]> {
         let (tx, rx) = flume::bounded::<Box<[Node]>>(1);
         self.send(ActorMessage::Get(
-            GetRequestSpecific::FindNode(FindNodeRequestArguments { target }),
+            GetRequestSpecific::FindNode(FindNodeRequestArguments { want: None, target }),
             ResponseSender::ClosestNodes(tx),
         ));
 
@@ -536,10 +539,13 @@ impl Dht {
     /// to implement your own logic for gossipping more peers after you discover the first ones.
     #[allow(deprecated)]
     #[deprecated(note = "use the async API via Dht::as_async() instead")]
-    pub fn get_peers(&self, info_hash: Id) -> GetIterator<Vec<SocketAddrV4>> {
-        let (tx, rx) = self.result_channel::<Vec<SocketAddrV4>>();
+    pub fn get_peers(&self, info_hash: Id) -> GetIterator<Vec<SocketAddr>> {
+        let (tx, rx) = self.result_channel::<Vec<SocketAddr>>();
         self.send(ActorMessage::Get(
-            GetRequestSpecific::GetPeers(GetPeersRequestArguments { info_hash }),
+            GetRequestSpecific::GetPeers(GetPeersRequestArguments {
+                info_hash,
+                want: Some(crate::common::Want::BOTH),
+            }),
             ResponseSender::Peers(tx),
         ));
 
@@ -583,6 +589,7 @@ impl Dht {
         let (tx, rx) = self.result_channel::<Box<[u8]>>();
         self.send(ActorMessage::Get(
             GetRequestSpecific::GetValue(GetValueRequestArguments {
+                want: None,
                 target,
                 seq: None,
                 salt: None,
@@ -641,6 +648,7 @@ impl Dht {
         let (tx, rx) = self.result_channel::<MutableItem>();
         self.send(ActorMessage::Get(
             GetRequestSpecific::GetValue(GetValueRequestArguments {
+                want: None,
                 target,
                 seq: more_recent_than,
                 salt,
@@ -736,6 +744,7 @@ impl Dht {
         let (tx, rx) = flume::unbounded::<Box<[Node]>>();
         self.send(ActorMessage::Get(
             GetRequestSpecific::GetValue(GetValueRequestArguments {
+                want: None,
                 target,
                 salt: None,
                 seq: None,
@@ -923,10 +932,10 @@ pub(crate) enum ActorMessage {
 #[derive(Debug, Clone)]
 pub enum ResponseSender {
     ClosestNodes(Sender<Box<[Node]>>),
-    Peers(Sender<Vec<SocketAddrV4>>),
+    Peers(Sender<Vec<SocketAddr>>),
     /// Peers plus the terminal status of the query, used by the fallible API only.
     PeersWithStatus {
-        peers: Sender<Vec<SocketAddrV4>>,
+        peers: Sender<Vec<SocketAddr>>,
         status: Sender<Result<(), RequestError>>,
     },
     Mutable(Sender<MutableItem>),
@@ -1010,7 +1019,7 @@ impl PeersStatus {
 #[derive(Debug, Clone)]
 pub struct TestnetBuilder {
     count: usize,
-    bind_address: Ipv4Addr,
+    bind_address: std::net::IpAddr,
     seeded: bool,
 }
 
@@ -1024,7 +1033,7 @@ impl TestnetBuilder {
     pub fn new(count: usize) -> Self {
         Self {
             count,
-            bind_address: Ipv4Addr::LOCALHOST,
+            bind_address: Ipv4Addr::LOCALHOST.into(),
             seeded: true,
         }
     }
@@ -1033,8 +1042,8 @@ impl TestnetBuilder {
     ///
     /// Defaults to `127.0.0.1` (localhost).
     /// Use `Ipv4Addr::UNSPECIFIED` (`0.0.0.0`) to bind to all interfaces.
-    pub fn bind_address(&mut self, bind_address: Ipv4Addr) -> &mut Self {
-        self.bind_address = bind_address;
+    pub fn bind_address(&mut self, bind_address: impl Into<std::net::IpAddr>) -> &mut Self {
+        self.bind_address = bind_address.into();
         self
     }
 
@@ -1112,7 +1121,7 @@ impl Testnet {
     /// Nodes are bound to `0.0.0.0` (all interfaces). Use [`Self::builder`] to bind to
     /// a different address.
     pub fn new(count: usize) -> Result<Testnet, std::io::Error> {
-        Testnet::build_seeded(count, Ipv4Addr::UNSPECIFIED)
+        Testnet::build_seeded(count, Ipv4Addr::UNSPECIFIED.into())
     }
 
     /// Create a new testnet without pre-seeding routing tables.
@@ -1125,7 +1134,7 @@ impl Testnet {
     /// Nodes are bound to `0.0.0.0` (all interfaces). Use [`Self::builder`] with `.seeded(false)`
     /// to bind to a different address.
     pub fn new_unseeded(count: usize) -> Result<Testnet, std::io::Error> {
-        Testnet::build_unseeded(count, Ipv4Addr::UNSPECIFIED)
+        Testnet::build_unseeded(count, Ipv4Addr::UNSPECIFIED.into())
     }
 
     #[cfg(feature = "async")]
@@ -1136,7 +1145,7 @@ impl Testnet {
     /// Nodes are bound to `0.0.0.0` (all interfaces). Use [`Self::builder`] to bind to
     /// a different address.
     pub async fn new_async(count: usize) -> Result<Testnet, std::io::Error> {
-        Testnet::build_seeded(count, Ipv4Addr::UNSPECIFIED)
+        Testnet::build_seeded(count, Ipv4Addr::UNSPECIFIED.into())
     }
 
     #[cfg(feature = "async")]
@@ -1147,11 +1156,11 @@ impl Testnet {
     /// Nodes are bound to `0.0.0.0` (all interfaces). Use [`Self::builder`] with `.seeded(false)`
     /// to bind to a different address.
     pub async fn new_unseeded_async(count: usize) -> Result<Testnet, std::io::Error> {
-        Testnet::build_unseeded(count, Ipv4Addr::UNSPECIFIED)
+        Testnet::build_unseeded(count, Ipv4Addr::UNSPECIFIED.into())
     }
 
     #[allow(deprecated)]
-    fn build_seeded(count: usize, bind_address: Ipv4Addr) -> Result<Testnet, std::io::Error> {
+    fn build_seeded(count: usize, bind_address: std::net::IpAddr) -> Result<Testnet, std::io::Error> {
         let mut nodes = Vec::with_capacity(count);
 
         for _ in 0..count {
@@ -1186,7 +1195,7 @@ impl Testnet {
     }
 
     #[allow(deprecated)]
-    fn build_unseeded(count: usize, bind_address: Ipv4Addr) -> Result<Testnet, std::io::Error> {
+    fn build_unseeded(count: usize, bind_address: std::net::IpAddr) -> Result<Testnet, std::io::Error> {
         let mut nodes = Vec::with_capacity(count);
         let mut bootstrap = Vec::new();
 
@@ -1264,26 +1273,31 @@ mod test {
 
     #[test]
     fn announce_get_peer() {
-        let testnet = Testnet::builder(10).build().unwrap();
+        for ip in [
+            std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        ] {
+            let testnet = Testnet::builder(10).bind_address(ip).build().unwrap();
 
-        let a = Dht::builder()
-            .bootstrap(&testnet.bootstrap)
-            .bind_address(Ipv4Addr::LOCALHOST)
-            .build()
-            .unwrap();
-        let b = Dht::builder()
-            .bootstrap(&testnet.bootstrap)
-            .bind_address(Ipv4Addr::LOCALHOST)
-            .build()
-            .unwrap();
+            let a = Dht::builder()
+                .bootstrap(&testnet.bootstrap)
+                .bind_address(ip)
+                .build()
+                .unwrap();
+            let b = Dht::builder()
+                .bootstrap(&testnet.bootstrap)
+                .bind_address(ip)
+                .build()
+                .unwrap();
 
-        let info_hash = Id::random();
+            let info_hash = Id::random();
 
-        a.announce_peer(info_hash, Some(45555)).expect("failed to announce");
+            a.announce_peer(info_hash, Some(45555)).expect("failed to announce");
 
-        let peers = b.get_peers(info_hash).next().expect("No peers");
+            let peers = b.get_peers(info_hash).next().expect("No peers");
 
-        assert_eq!(peers.first().unwrap().port(), 45555);
+            assert_eq!(peers.first(), Some(&std::net::SocketAddr::new(ip, 45555)));
+        }
     }
 
     #[test]

@@ -3,7 +3,7 @@ use super::*;
 use crate::{common::AnnouncePeerRequestArguments, rpc::config::Config};
 use std::{
     io::ErrorKind,
-    net::{Ipv4Addr, SocketAddr, UdpSocket},
+    net::{Ipv4Addr, UdpSocket},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
@@ -15,7 +15,7 @@ fn socket() -> KrpcSocket {
     KrpcSocket::new(&Config {
         client_only: true,
         bootstrap: Some(Vec::new()),
-        bind_address: Some(Ipv4Addr::LOCALHOST),
+        bind_address: Some(Ipv4Addr::LOCALHOST.into()),
         port: Some(0),
         ..Default::default()
     })
@@ -27,9 +27,7 @@ fn receiver() -> (UdpSocket, Node) {
     receiver
         .set_read_timeout(Some(Duration::from_millis(100)))
         .expect("bounded read");
-    let SocketAddr::V4(address) = receiver.local_addr().expect("bound socket") else {
-        unreachable!()
-    };
+    let address = receiver.local_addr().expect("bound socket");
     let node = Node::new_with_token(Id::random(), address, b"token".as_ref().into());
     (receiver, node)
 }

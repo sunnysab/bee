@@ -7,7 +7,7 @@
 
 use std::{
     collections::HashMap,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs, UdpSocket},
+    net::{Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket},
     sync::{Arc, Mutex, Once, OnceLock},
     thread,
     time::{Duration, Instant},
@@ -64,12 +64,9 @@ fn default_isolated_client() -> Dht {
 }
 
 /// A bound socket that is never read, so every request to it stays unanswered.
-fn blackhole() -> (UdpSocket, SocketAddrV4) {
-    let socket = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("loopback bind");
-    let address = match socket.local_addr().expect("local address") {
-        SocketAddr::V4(address) => address,
-        SocketAddr::V6(_) => unreachable!("loopback is ipv4"),
-    };
+fn blackhole() -> (UdpSocket, SocketAddr) {
+    let socket = UdpSocket::bind(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0)).expect("loopback bind");
+    let address = socket.local_addr().expect("local address");
 
     (socket, address)
 }
@@ -566,7 +563,7 @@ fn actor_bound_shutdown_releases_the_socket() {
     dht.shutdown_timeout(Duration::from_secs(2))
         .expect("shutdown must finish in time");
 
-    let rebound = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+    let rebound = UdpSocket::bind(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port));
     assert!(
         rebound.is_ok(),
         "the actor socket must be closed once shutdown_timeout returned Ok"

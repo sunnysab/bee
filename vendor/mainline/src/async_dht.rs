@@ -1,7 +1,7 @@
 //! AsyncDht node.
 
 use std::{
-    net::SocketAddrV4,
+    net::SocketAddr,
     pin::Pin,
     task::{Context, Poll},
 };
@@ -98,7 +98,7 @@ impl AsyncDht {
     pub async fn find_node(&self, target: Id) -> Box<[Node]> {
         let (tx, rx) = flume::bounded::<Box<[Node]>>(1);
         self.send(ActorMessage::Get(
-            GetRequestSpecific::FindNode(FindNodeRequestArguments { target }),
+            GetRequestSpecific::FindNode(FindNodeRequestArguments { want: None, target }),
             ResponseSender::ClosestNodes(tx),
         ));
 
@@ -118,10 +118,13 @@ impl AsyncDht {
     /// for Bittorrent is that any peer will introduce you to more peers through "peer exchange"
     /// so if you are implementing something different from Bittorrent, you might want
     /// to implement your own logic for gossipping more peers after you discover the first ones.
-    pub fn get_peers(&self, info_hash: Id) -> GetStream<Vec<SocketAddrV4>> {
-        let (tx, rx) = self.0.result_channel::<Vec<SocketAddrV4>>();
+    pub fn get_peers(&self, info_hash: Id) -> GetStream<Vec<SocketAddr>> {
+        let (tx, rx) = self.0.result_channel::<Vec<SocketAddr>>();
         self.send(ActorMessage::Get(
-            GetRequestSpecific::GetPeers(GetPeersRequestArguments { info_hash }),
+            GetRequestSpecific::GetPeers(GetPeersRequestArguments {
+                info_hash,
+                want: Some(crate::common::Want::BOTH),
+            }),
             ResponseSender::Peers(tx),
         ));
 
@@ -133,12 +136,15 @@ impl AsyncDht {
     /// Returns [RequestError::Busy] when the bounded work queue is full, so a caller is never
     /// blocked by a slow actor. Unlike the legacy stream, the returned [PeersStatus] also reports
     /// a refusal for the query budget or a cancellation, so an empty stream is never ambiguous.
-    pub fn try_get_peers(&self, info_hash: Id) -> Result<(GetStream<Vec<SocketAddrV4>>, PeersStatus), RequestError> {
-        let (peers, receiver) = self.0.result_channel::<Vec<SocketAddrV4>>();
+    pub fn try_get_peers(&self, info_hash: Id) -> Result<(GetStream<Vec<SocketAddr>>, PeersStatus), RequestError> {
+        let (peers, receiver) = self.0.result_channel::<Vec<SocketAddr>>();
         let (status, status_receiver) = flume::bounded(1);
 
         self.0.try_send_work(ActorMessage::Get(
-            GetRequestSpecific::GetPeers(GetPeersRequestArguments { info_hash }),
+            GetRequestSpecific::GetPeers(GetPeersRequestArguments {
+                info_hash,
+                want: Some(crate::common::Want::BOTH),
+            }),
             ResponseSender::PeersWithStatus { peers, status },
         ))?;
 
@@ -212,6 +218,7 @@ impl AsyncDht {
         let (tx, rx) = self.0.result_channel::<Box<[u8]>>();
         self.send(ActorMessage::Get(
             GetRequestSpecific::GetValue(GetValueRequestArguments {
+                want: None,
                 target,
                 seq: None,
                 salt: None,
@@ -283,6 +290,7 @@ impl AsyncDht {
 
         self.send(ActorMessage::Get(
             GetRequestSpecific::GetValue(GetValueRequestArguments {
+                want: None,
                 target,
                 seq: more_recent_than,
                 salt,
@@ -387,6 +395,7 @@ impl AsyncDht {
         let (tx, rx) = flume::unbounded::<Box<[Node]>>();
         self.send(ActorMessage::Get(
             GetRequestSpecific::GetValue(GetValueRequestArguments {
+                want: None,
                 target,
                 salt: None,
                 seq: None,

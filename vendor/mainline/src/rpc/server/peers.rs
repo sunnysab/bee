@@ -1,19 +1,19 @@
 //! Manage announced peers for info_hashes
 
-use std::{net::SocketAddrV4, num::NonZeroUsize};
+use std::{net::SocketAddr, num::NonZeroUsize};
 
 use crate::common::Id;
 
 use lru::LruCache;
 
-const CHANCE_SCALE: f32 = 2.0 * (1u32 << 31) as f32;
+const SAMPLE_SIZE: usize = 10;
 
 #[derive(Debug, Clone)]
 /// An LRU cache of "Peers" per info hashes.
 ///
 /// Read [BEP_0005](https://www.bittorrent.org/beps/bep_0005.html) for more information.
 pub struct PeersStore {
-    info_hashes: LruCache<Id, LruCache<Id, SocketAddrV4>>,
+    info_hashes: LruCache<Id, LruCache<(Id, bool), SocketAddr>>,
     max_peers: NonZeroUsize,
 }
 
@@ -27,56 +27,36 @@ impl PeersStore {
     }
 
     /// Add a peer for an info hash.
-    pub fn add_peer(&mut self, info_hash: Id, peer: (&Id, SocketAddrV4)) {
+    pub fn add_peer(&mut self, info_hash: Id, peer: (&Id, SocketAddr)) {
         if let Some(info_hash_lru) = self.info_hashes.get_mut(&info_hash) {
-            info_hash_lru.put(*peer.0, peer.1);
+            info_hash_lru.put((*peer.0, peer.1.is_ipv6()), peer.1);
         } else {
             let mut info_hash_lru = LruCache::new(self.max_peers);
-            info_hash_lru.put(*peer.0, peer.1);
+            info_hash_lru.put((*peer.0, peer.1.is_ipv6()), peer.1);
             self.info_hashes.put(info_hash, info_hash_lru);
         };
     }
 
-    /// Returns a random set of peers per an info hash.
-    pub fn get_random_peers(&mut self, info_hash: &Id) -> Option<Vec<SocketAddrV4>> {
-        if let Some(info_hash_lru) = self.info_hashes.get(info_hash) {
-            let size = info_hash_lru.len();
-            let target_size = 10;
-
-            if size == 0 {
-                return None;
-            }
-            if size < target_size {
-                return Some(info_hash_lru.iter().map(|n| n.1.to_owned()).collect::<Vec<_>>());
-            }
-
-            let mut results = Vec::with_capacity(10);
-
-            let mut chunk = vec![0_u8; info_hash_lru.iter().len() * 4];
-            getrandom::fill(chunk.as_mut_slice()).expect("getrandom");
-
-            for (index, (_, addr)) in info_hash_lru.iter().enumerate() {
-                // Calculate the chance of adding the current item based on remaining items and slots
-                let remaining_slots = target_size - results.len();
-                let remaining_items = info_hash_lru.len() - index;
-                let current_chance = ((remaining_slots as f32 / remaining_items as f32) * CHANCE_SCALE) as u32;
-
-                // Get random integer from the chunk
-                let rand_int = u32::from_le_bytes(chunk[index..index + 4].try_into().expect("infallible"));
-
-                // Randomly decide to add the item based on the current chance
-                if rand_int < current_chance {
-                    results.push(*addr);
-                    if results.len() == target_size {
-                        break;
-                    }
+    /// 只在允许返回的地址中抽样，额外空间不随公告数增长。
+    pub fn get_random_peers(&mut self, info_hash: &Id, allow: impl Fn(SocketAddr) -> bool) -> Option<Vec<SocketAddr>> {
+        let peers = self.info_hashes.get(info_hash)?;
+        let eligible = peers.iter().map(|(_, addr)| *addr).filter(|addr| allow(*addr));
+        let mut remaining = eligible.clone().count();
+        if remaining == 0 {
+            return None;
+        }
+        let mut sample = Vec::with_capacity(SAMPLE_SIZE.min(remaining));
+        for addr in eligible {
+            let slots = SAMPLE_SIZE - sample.len();
+            if slots >= remaining || getrandom::u64().expect("getrandom") % (remaining as u64) < slots as u64 {
+                sample.push(addr);
+                if sample.len() == SAMPLE_SIZE {
+                    break;
                 }
             }
-
-            return Some(results);
+            remaining -= 1;
         }
-
-        None
+        Some(sample)
     }
 }
 
@@ -91,13 +71,13 @@ mod test {
         let info_hash_a = Id::random();
         let info_hash_b = Id::random();
 
-        store.add_peer(info_hash_a, (&info_hash_a, SocketAddrV4::new([127, 0, 1, 1].into(), 0)));
-        store.add_peer(info_hash_b, (&info_hash_b, SocketAddrV4::new([127, 0, 1, 1].into(), 0)));
+        store.add_peer(info_hash_a, (&info_hash_a, SocketAddr::new([127, 0, 1, 1].into(), 0)));
+        store.add_peer(info_hash_b, (&info_hash_b, SocketAddr::new([127, 0, 1, 1].into(), 0)));
 
         assert_eq!(store.info_hashes.len(), 1);
         assert_eq!(
-            store.get_random_peers(&info_hash_b),
-            Some([SocketAddrV4::new([127, 0, 1, 1].into(), 0)].into())
+            store.get_random_peers(&info_hash_b, |_| true),
+            Some([SocketAddr::new([127, 0, 1, 1].into(), 0)].into())
         );
     }
 
@@ -109,16 +89,16 @@ mod test {
         let info_hash_b = Id::random();
         let info_hash_c = Id::random();
 
-        store.add_peer(info_hash_a, (&info_hash_a, SocketAddrV4::new([127, 0, 1, 1].into(), 0)));
-        store.add_peer(info_hash_a, (&info_hash_b, SocketAddrV4::new([127, 0, 1, 2].into(), 0)));
-        store.add_peer(info_hash_a, (&info_hash_c, SocketAddrV4::new([127, 0, 1, 3].into(), 0)));
+        store.add_peer(info_hash_a, (&info_hash_a, SocketAddr::new([127, 0, 1, 1].into(), 0)));
+        store.add_peer(info_hash_a, (&info_hash_b, SocketAddr::new([127, 0, 1, 2].into(), 0)));
+        store.add_peer(info_hash_a, (&info_hash_c, SocketAddr::new([127, 0, 1, 3].into(), 0)));
 
         assert_eq!(
-            store.get_random_peers(&info_hash_a),
+            store.get_random_peers(&info_hash_a, |_| true),
             Some(
                 [
-                    SocketAddrV4::new([127, 0, 1, 3].into(), 0),
-                    SocketAddrV4::new([127, 0, 1, 2].into(), 0),
+                    SocketAddr::new([127, 0, 1, 3].into(), 0),
+                    SocketAddr::new([127, 0, 1, 2].into(), 0),
                 ]
                 .into()
             )
@@ -132,12 +112,12 @@ mod test {
         let info_hash = Id::random();
 
         for i in 0..200 {
-            store.add_peer(info_hash, (&Id::random(), SocketAddrV4::new([127, 0, 1, i].into(), 0)))
+            store.add_peer(info_hash, (&Id::random(), SocketAddr::new([127, 0, 1, i].into(), 0)))
         }
 
         assert_eq!(store.info_hashes.get(&info_hash).unwrap().len(), 200);
 
-        let sample = store.get_random_peers(&info_hash).unwrap();
+        let sample = store.get_random_peers(&info_hash, |_| true).unwrap();
 
         assert_eq!(sample.len(), 10);
     }

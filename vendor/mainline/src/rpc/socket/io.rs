@@ -2,7 +2,7 @@
 use std::{
     fmt::Debug,
     io,
-    net::{SocketAddr, SocketAddrV4, UdpSocket},
+    net::{SocketAddr, UdpSocket},
 };
 
 /// A uniquely owned datagram transport, not an authorization to access any network.
@@ -16,11 +16,11 @@ pub trait DatagramIo: Debug + Send + 'static {
     /// Receive at most one datagram into `buffer` within the implementer's bounded time.
     fn recv_from(&mut self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)>;
     /// Send one datagram within the implementer's bounded time; partial sends are failures.
-    fn send_to(&mut self, bytes: &[u8], target: SocketAddrV4) -> io::Result<usize>;
+    fn send_to(&mut self, bytes: &[u8], target: SocketAddr) -> io::Result<usize>;
     /// Check a request target without dispatching traffic or spending packet budget.
     /// Local liveness checks may fail closed. `send_to` must recheck authorization and charge
     /// the provider's packet budget for actual bytes.
-    fn check_target(&self, _target: SocketAddrV4) -> io::Result<()> {
+    fn check_target(&self, _target: SocketAddr) -> io::Result<()> {
         Ok(())
     }
 }
@@ -32,7 +32,7 @@ impl DatagramIo for UdpSocket {
     fn recv_from(&mut self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         UdpSocket::recv_from(self, buffer)
     }
-    fn send_to(&mut self, bytes: &[u8], target: SocketAddrV4) -> io::Result<usize> {
+    fn send_to(&mut self, bytes: &[u8], target: SocketAddr) -> io::Result<usize> {
         UdpSocket::send_to(self, bytes, target)
     }
 }

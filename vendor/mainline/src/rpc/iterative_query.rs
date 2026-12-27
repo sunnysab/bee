@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::net::SocketAddrV4;
+use std::net::SocketAddr;
 use std::time::Instant;
 
 use tracing::{debug, trace};
@@ -89,12 +89,12 @@ pub(crate) struct IterativeQuery {
     responders: ClosestNodes,
     inflight_requests: Vec<u32>,
     query_requests: Vec<u32>,
-    visited: HashSet<SocketAddrV4>,
+    visited: HashSet<SocketAddr>,
     /// Addresses whose request the strict transport refused, retried on later ticks.
-    deferred: Vec<SocketAddrV4>,
+    deferred: Vec<SocketAddr>,
     responses: Vec<Response>,
     mutable_outcome: GetMutableOutcome,
-    public_address_votes: HashMap<SocketAddrV4, u16>,
+    public_address_votes: HashMap<SocketAddr, u16>,
     /// Explicit client-only profile: hard caps, a query deadline, bounded transport use.
     strict: bool,
     /// When this query must complete; only set for the strict profile.
@@ -185,7 +185,7 @@ impl IterativeQuery {
         self.mutable_outcome.clone().finish(self.visited.len() as u32)
     }
 
-    pub fn best_address(&self) -> Option<SocketAddrV4> {
+    pub fn best_address(&self) -> Option<SocketAddr> {
         let mut max = 0_u16;
         let mut best_addr = None;
 
@@ -213,7 +213,7 @@ impl IterativeQuery {
     }
 
     /// Add a vote for this node's address.
-    pub fn add_address_vote(&mut self, address: SocketAddrV4) {
+    pub fn add_address_vote(&mut self, address: SocketAddr) {
         if let Some(counter) = self.public_address_votes.get_mut(&address) {
             *counter += 1;
             return;
@@ -231,7 +231,7 @@ impl IterativeQuery {
     ///
     /// Returns whether the query may keep visiting: a strict query stops as soon as the
     /// transport refuses a request, and retries that address on a later tick.
-    pub fn visit(&mut self, socket: &mut KrpcSocket, address: SocketAddrV4) -> bool {
+    pub fn visit(&mut self, socket: &mut KrpcSocket, address: SocketAddr) -> bool {
         if self.strict {
             return self.visit_strict(socket, address);
         }
@@ -255,7 +255,7 @@ impl IterativeQuery {
     }
 
     /// Strict visit: only a request the transport actually accepted counts as visited.
-    fn visit_strict(&mut self, socket: &mut KrpcSocket, address: SocketAddrV4) -> bool {
+    fn visit_strict(&mut self, socket: &mut KrpcSocket, address: SocketAddr) -> bool {
         if self.deadline_reached() {
             return false;
         }
@@ -299,7 +299,7 @@ impl IterativeQuery {
     }
 
     /// Remember a throttled address for a later tick, within the query's visit budget.
-    fn defer(&mut self, address: SocketAddrV4) {
+    fn defer(&mut self, address: SocketAddr) {
         if self.visited.contains(&address) || self.deferred.contains(&address) {
             return;
         }
@@ -327,7 +327,7 @@ impl IterativeQuery {
     }
 
     /// Store received response.
-    pub fn response(&mut self, from: SocketAddrV4, response: Response) {
+    pub fn response(&mut self, from: SocketAddr, response: Response) {
         if self.strict && self.responses.len() >= client_limits::MAX_RESPONSES {
             return;
         }
@@ -449,8 +449,8 @@ mod tests {
 
     use super::*;
 
-    fn loopback(port: u16) -> SocketAddrV4 {
-        SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)
+    fn loopback(port: u16) -> SocketAddr {
+        SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port)
     }
 
     fn query(strict: bool) -> IterativeQuery {
@@ -459,7 +459,7 @@ mod tests {
         IterativeQuery::new(
             Id::random(),
             target,
-            GetRequestSpecific::FindNode(FindNodeRequestArguments { target }),
+            GetRequestSpecific::FindNode(FindNodeRequestArguments { want: None, target }),
             strict,
         )
     }
@@ -467,19 +467,16 @@ mod tests {
     fn strict_socket() -> KrpcSocket {
         KrpcSocket::new(&Config {
             client_only: true,
-            bind_address: Some(Ipv4Addr::LOCALHOST),
+            bind_address: Some(Ipv4Addr::LOCALHOST.into()),
             ..Default::default()
         })
         .unwrap()
     }
 
-    fn loopback_listener() -> (UdpSocket, SocketAddrV4) {
+    fn loopback_listener() -> (UdpSocket, SocketAddr) {
         let listener = UdpSocket::bind(loopback(0)).unwrap();
         listener.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
-        let address = match listener.local_addr().unwrap() {
-            SocketAddr::V4(address) => address,
-            SocketAddr::V6(_) => unreachable!("loopback is ipv4"),
-        };
+        let address = listener.local_addr().unwrap();
 
         (listener, address)
     }
@@ -714,10 +711,7 @@ mod tests {
     fn client_bound_query_deadline_stops_traffic_and_completes() {
         let listener = UdpSocket::bind(loopback(0)).unwrap();
         listener.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
-        let listener_addr = match listener.local_addr().unwrap() {
-            SocketAddr::V4(address) => address,
-            SocketAddr::V6(_) => unreachable!("loopback is ipv4"),
-        };
+        let listener_addr = listener.local_addr().unwrap();
 
         let mut socket = KrpcSocket::client().unwrap();
         let mut query = query(true);

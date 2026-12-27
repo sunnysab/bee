@@ -3,7 +3,7 @@
 use crc::{Crc, CRC_32_ISCSI};
 use std::{
     fmt::{self, Debug, Formatter},
-    net::SocketAddrV4,
+    net::SocketAddr,
     time::Instant,
 };
 
@@ -47,7 +47,7 @@ impl Tokens {
     }
 
     /// Validate that the token was generated within the past 10 minutes
-    pub fn validate(&mut self, address: SocketAddrV4, token: &[u8]) -> bool {
+    pub fn validate(&mut self, address: SocketAddr, token: &[u8]) -> bool {
         let prev = self.internal_generate_token(address, self.prev_secret);
         let curr = self.internal_generate_token(address, self.curr_secret);
 
@@ -65,18 +65,19 @@ impl Tokens {
     }
 
     /// Generates a new token for a remote peer.
-    pub fn generate_token(&mut self, address: SocketAddrV4) -> [u8; 4] {
+    pub fn generate_token(&mut self, address: SocketAddr) -> [u8; 4] {
         self.internal_generate_token(address, self.curr_secret)
     }
 
     // === Private Methods ===
 
-    fn internal_generate_token(&mut self, address: SocketAddrV4, secret: [u8; SECRET_SIZE]) -> [u8; TOKEN_SIZE] {
+    fn internal_generate_token(&mut self, address: SocketAddr, secret: [u8; SECRET_SIZE]) -> [u8; TOKEN_SIZE] {
         let mut digest = CASTAGNOLI.digest();
 
-        let octets: Box<[u8]> = address.ip().octets().into();
-
-        digest.update(&octets);
+        match address.ip() {
+            std::net::IpAddr::V4(ip) => digest.update(&ip.octets()),
+            std::net::IpAddr::V6(ip) => digest.update(&ip.octets()),
+        }
         digest.update(&secret);
 
         let checksum = digest.finalize();
@@ -107,7 +108,7 @@ mod test {
     fn valid_tokens() {
         let mut tokens = Tokens::new();
 
-        let address = SocketAddrV4::new([127, 0, 0, 1].into(), 6881);
+        let address = SocketAddr::new([127, 0, 0, 1].into(), 6881);
         let token = tokens.generate_token(address);
 
         assert!(tokens.validate(address, &token))

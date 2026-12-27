@@ -3,7 +3,7 @@
 pub mod peers;
 pub mod tokens;
 
-use std::{fmt::Debug, net::SocketAddrV4, num::NonZeroUsize};
+use std::{fmt::Debug, net::SocketAddr, num::NonZeroUsize};
 
 use dyn_clone::DynClone;
 use lru::LruCache;
@@ -14,10 +14,15 @@ use crate::common::{
     FindNodeResponseArguments, GetImmutableResponseArguments, GetMutableResponseArguments, GetPeersRequestArguments,
     GetPeersResponseArguments, GetValueRequestArguments, Id, MutableItem, NoMoreRecentValueResponseArguments,
     NoValuesResponseArguments, PingResponseArguments, PutImmutableRequestArguments, PutMutableRequestArguments,
-    PutRequest, PutRequestSpecific, RequestTypeSpecific, ResponseSpecific, RoutingTable,
+    PutRequest, PutRequestSpecific, RequestTypeSpecific, ResponseSpecific, RoutingTable, Want,
 };
 
 use peers::PeersStore;
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// 同一双栈路由器可共享经令牌验证的 peer 公告；不共享路由表和令牌。
+#[derive(Debug, Clone, Default)]
+pub struct SharedPeers(Arc<OnceLock<Mutex<PeersStore>>>);
 use tokens::Tokens;
 
 pub use crate::common::{MessageType, RequestSpecific};
@@ -34,7 +39,7 @@ pub const MAX_VALUES: usize = 1000;
 /// the requester, or prohibit specific requests' details.
 pub trait RequestFilter: Send + Sync + Debug + DynClone {
     /// Returns true if the request from this source is allowed.
-    fn allow_request(&self, request: &RequestSpecific, from: SocketAddrV4) -> bool;
+    fn allow_request(&self, request: &RequestSpecific, from: SocketAddr) -> bool;
 }
 
 dyn_clone::clone_trait_object!(RequestFilter);
@@ -43,7 +48,7 @@ dyn_clone::clone_trait_object!(RequestFilter);
 struct DefaultFilter;
 
 impl RequestFilter for DefaultFilter {
-    fn allow_request(&self, _request: &RequestSpecific, _from: SocketAddrV4) -> bool {
+    fn allow_request(&self, _request: &RequestSpecific, _from: SocketAddr) -> bool {
         true
     }
 }
@@ -58,7 +63,7 @@ pub struct Server {
     /// Tokens generator
     tokens: Tokens,
     /// Peers store
-    peers: PeersStore,
+    peers: SharedPeers,
     /// Immutable values store
     immutable_values: LruCache<Id, Box<[u8]>>,
     /// Mutable values store
@@ -76,6 +81,8 @@ impl Default for Server {
 #[derive(Debug, Clone)]
 /// Settings for the default dht server.
 pub struct ServerSettings {
+    /// 仅供同一发现域内的一对 DHT 实例显式共享。
+    pub shared_peers: Option<SharedPeers>,
     /// The maximum info_hashes for which to store peers.
     ///
     /// Defaults to [MAX_INFO_HASHES]
@@ -101,6 +108,7 @@ pub struct ServerSettings {
 impl Default for ServerSettings {
     fn default() -> Self {
         Self {
+            shared_peers: None,
             max_info_hashes: MAX_INFO_HASHES,
             max_peers_per_info_hash: MAX_PEERS,
             max_mutable_values: MAX_VALUES,
@@ -116,15 +124,18 @@ impl Server {
     pub fn new(settings: ServerSettings) -> Self {
         let tokens = Tokens::new();
 
-        Self {
-            tokens,
-            peers: PeersStore::new(
+        let peers = settings.shared_peers.unwrap_or_default();
+        peers.0.get_or_init(|| {
+            Mutex::new(PeersStore::new(
                 NonZeroUsize::new(settings.max_info_hashes)
                     .unwrap_or(NonZeroUsize::new(MAX_INFO_HASHES).expect("MAX_PEERS is NonZeroUsize")),
                 NonZeroUsize::new(settings.max_peers_per_info_hash)
                     .unwrap_or(NonZeroUsize::new(MAX_PEERS).expect("MAX_PEERS is NonZeroUsize")),
-            ),
-
+            ))
+        });
+        Self {
+            tokens,
+            peers,
             immutable_values: LruCache::new(
                 NonZeroUsize::new(settings.max_immutable_values)
                     .unwrap_or(NonZeroUsize::new(MAX_VALUES).expect("MAX_VALUES is NonZeroUsize")),
@@ -143,7 +154,7 @@ impl Server {
     pub fn handle_request(
         &mut self,
         routing_table: &RoutingTable,
-        from: SocketAddrV4,
+        from: SocketAddr,
         request: RequestSpecific,
     ) -> Option<MessageType> {
         if !self.filter.allow_request(&request, from) {
@@ -157,43 +168,60 @@ impl Server {
 
         let requester_id = request.requester_id;
 
+        // 每个实例只有当前套接字所属族的路由表，不能用本族填补缺失的另一族。
+        let closest = |target, want: Option<Want>| {
+            want.is_none_or(|families| families.includes(from))
+                .then(|| routing_table.closest(target))
+        };
+
         Some(match request.request_type {
             RequestTypeSpecific::Ping => MessageType::Response(ResponseSpecific::Ping(PingResponseArguments {
                 responder_id: *routing_table.id(),
             })),
-            RequestTypeSpecific::FindNode(FindNodeRequestArguments { target, .. }) => {
+            RequestTypeSpecific::FindNode(FindNodeRequestArguments { target, want }) => {
+                let Some(nodes) = closest(target, want) else {
+                    return Some(MessageType::Response(ResponseSpecific::Ping(PingResponseArguments {
+                        responder_id: *routing_table.id(),
+                    })));
+                };
                 MessageType::Response(ResponseSpecific::FindNode(FindNodeResponseArguments {
                     responder_id: *routing_table.id(),
-                    nodes: routing_table.closest(target),
+                    nodes,
                 }))
             }
-            RequestTypeSpecific::GetPeers(GetPeersRequestArguments { info_hash, .. }) => {
-                MessageType::Response(match self.peers.get_random_peers(&info_hash) {
+            RequestTypeSpecific::GetPeers(GetPeersRequestArguments { info_hash, want }) => {
+                let peers = self.peers.0.get()?.lock().ok()?.get_random_peers(&info_hash, |peer| {
+                    // Bee 仅对显式双族请求混发 peer；单族 want 只选择路由节点。
+                    want == Some(Want::BOTH) || peer.is_ipv4() == from.is_ipv4()
+                });
+                let nodes = closest(info_hash, want);
+                MessageType::Response(match peers {
                     Some(peers) => ResponseSpecific::GetPeers(GetPeersResponseArguments {
                         responder_id: *routing_table.id(),
                         token: self.tokens.generate_token(from).into(),
-                        nodes: Some(routing_table.closest(info_hash)),
+                        nodes,
                         values: peers,
                     }),
                     None => ResponseSpecific::NoValues(NoValuesResponseArguments {
                         responder_id: *routing_table.id(),
                         token: self.tokens.generate_token(from).into(),
-                        nodes: Some(routing_table.closest(info_hash)),
+                        nodes,
                     }),
                 })
             }
-            RequestTypeSpecific::GetValue(GetValueRequestArguments { target, seq, .. }) => {
+            RequestTypeSpecific::GetValue(GetValueRequestArguments { target, seq, want, .. }) => {
+                let nodes = closest(target, want);
                 if seq.is_some() {
-                    MessageType::Response(self.handle_get_mutable(routing_table, from, target, seq))
+                    MessageType::Response(self.handle_get_mutable(routing_table, from, target, seq, nodes))
                 } else if let Some(v) = self.immutable_values.get(&target) {
                     MessageType::Response(ResponseSpecific::GetImmutable(GetImmutableResponseArguments {
                         responder_id: *routing_table.id(),
                         token: self.tokens.generate_token(from).into(),
-                        nodes: Some(routing_table.closest(target)),
+                        nodes,
                         v: v.clone(),
                     }))
                 } else {
-                    MessageType::Response(self.handle_get_mutable(routing_table, from, target, seq))
+                    MessageType::Response(self.handle_get_mutable(routing_table, from, target, seq, nodes))
                 }
             }
             RequestTypeSpecific::Put(PutRequest {
@@ -223,10 +251,22 @@ impl Server {
 
                     let peer = match implied_port {
                         Some(true) => from,
-                        _ => SocketAddrV4::new(*from.ip(), port),
+                        _ => SocketAddr::new(from.ip(), port),
                     };
 
-                    self.peers.add_peer(info_hash, (&request.requester_id, peer));
+                    if peer.port() == 0 || peer.ip().to_canonical() != peer.ip() {
+                        return Some(MessageType::Error(ErrorSpecific {
+                            code: 203,
+                            description: "Invalid peer address".to_string(),
+                        }));
+                    }
+
+                    self.peers
+                        .0
+                        .get()?
+                        .lock()
+                        .ok()?
+                        .add_peer(info_hash, (&request.requester_id, peer));
 
                     return Some(MessageType::Response(ResponseSpecific::Ping(PingResponseArguments {
                         responder_id: *routing_table.id(),
@@ -361,9 +401,10 @@ impl Server {
     fn handle_get_mutable(
         &mut self,
         routing_table: &RoutingTable,
-        from: SocketAddrV4,
+        from: SocketAddr,
         target: Id,
         seq: Option<i64>,
+        nodes: Option<Box<[crate::Node]>>,
     ) -> ResponseSpecific {
         match self.mutable_values.get(&target) {
             Some(item) => {
@@ -373,13 +414,13 @@ impl Server {
                     Some(true) => ResponseSpecific::NoMoreRecentValue(NoMoreRecentValueResponseArguments {
                         responder_id: *routing_table.id(),
                         token: self.tokens.generate_token(from).into(),
-                        nodes: Some(routing_table.closest(target)),
+                        nodes,
                         seq: item.seq(),
                     }),
                     _ => ResponseSpecific::GetMutable(GetMutableResponseArguments {
                         responder_id: *routing_table.id(),
                         token: self.tokens.generate_token(from).into(),
-                        nodes: Some(routing_table.closest(target)),
+                        nodes,
                         v: item.value().into(),
                         k: *item.key(),
                         seq: item.seq(),
@@ -390,7 +431,7 @@ impl Server {
             None => ResponseSpecific::NoValues(NoValuesResponseArguments {
                 responder_id: *routing_table.id(),
                 token: self.tokens.generate_token(from).into(),
-                nodes: Some(routing_table.closest(target)),
+                nodes,
             }),
         }
     }
