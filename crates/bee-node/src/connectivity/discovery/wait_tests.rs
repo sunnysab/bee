@@ -372,9 +372,11 @@ fn node_stop_during_guarded_open_closes_unpublished_actor_without_probe() -> Res
 }
 
 #[test]
-fn mechanism_withdraw_allow_during_resolution_never_opens_an_actor() {
+fn mechanism_withdraw_allow_during_resolution_never_opens_an_actor() -> Result<()> {
     let _serial = lock(&RESOLVER_TEST);
+    let scratch = crate::connectivity::discovery_tests::Scratch::new()?;
     let (mut discovery, mut worker) = diagnostic_fixture();
+    worker.secret = scratch.record();
     worker.bootstrap_names = vec!["resolver-pause.invalid:6881".to_string()];
     let (entered, observed) = mpsc::channel();
     let (release, gate) = mpsc::channel();
@@ -392,6 +394,7 @@ fn mechanism_withdraw_allow_during_resolution_never_opens_an_actor() {
         lock(&discovery.results).as_ref().and_then(|snapshot| snapshot.error),
         Some("DISCOVERY_START_REVOKED")
     );
+    Ok(())
 }
 
 // Mechanism-only lifecycle fixtures; real management policy coverage remains unchanged.
@@ -552,12 +555,13 @@ fn finished_failure_busy_results_survive_stop_until_reap() -> Result<()> {
 #[test]
 fn node_reclaims_revoked_resolution_and_can_restart() -> Result<()> {
     let _serial = lock(&RESOLVER_TEST);
+    let scratch = crate::connectivity::discovery_tests::Scratch::new()?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     let (a, b) = (Identity::generate()?, Identity::generate()?);
     let seed = b.id();
     let mut nodes = crate::connectivity::discovery_tests::pair(a, b)?;
     let config = || Config {
-        secret: PathBuf::from("unused"),
+        secret: scratch.record(),
         seeds: vec![seed],
         bootstrap: Vec::new(),
         bootstrap_names: vec!["resolver-pause.invalid:6881".to_string()],
@@ -601,6 +605,7 @@ fn node_reclaims_revoked_resolution_and_can_restart() -> Result<()> {
 #[test]
 fn blocked_resolution_does_not_block_node_or_allow_a_second_worker() -> Result<()> {
     let _serial = lock(&RESOLVER_TEST);
+    let scratch = crate::connectivity::discovery_tests::Scratch::new()?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     let (a, b) = (Identity::generate()?, Identity::generate()?);
     let (a_id, seed) = (a.id(), b.id());
@@ -618,7 +623,7 @@ fn blocked_resolution_does_not_block_node_or_allow_a_second_worker() -> Result<(
     session(&mut nodes, 0, 1, 0)?;
     let route = path(&mut nodes, &[0, 1], 0)?;
     let config = || Config {
-        secret: PathBuf::from("unused"),
+        secret: scratch.record(),
         seeds: vec![seed],
         bootstrap: Vec::new(),
         bootstrap_names: vec!["resolver-pause.invalid:6881".to_string()],
