@@ -23,7 +23,13 @@ fn entries(value: &Value) -> &[Value] {
 }
 
 impl Target {
-    pub(super) fn inspect(&self, report: &mut Report, config: &Value, status: Result<Status>, socket: Option<&Path>) {
+    pub(super) fn inspect(
+        &self,
+        report: &mut Report,
+        config: Option<&Value>,
+        status: Result<Status>,
+        socket: Option<&Path>,
+    ) {
         let (protocol, number) = match self.protocol {
             PacketProto::Tcp => ("TCP", 6),
             PacketProto::Udp => ("UDP", 17),
@@ -51,8 +57,12 @@ impl Target {
                 None
             }
         };
-        self.peering(report, config, status.as_ref());
-        self.acl(report, config);
+        self.peering(report, status.as_ref());
+        if let Some(config) = config {
+            self.acl(report, config);
+        } else {
+            report.add("config_checks", Level::Warning, "配置不可用，未检查本地 ACL");
+        }
         if let Some(socket) = socket {
             match local_status(socket) {
                 Ok(view) => {
@@ -62,6 +72,7 @@ impl Target {
                     };
                     self.routes(report, routing);
                     self.flows(report, &view.scheduler, number);
+                    super::member_paths(report, &view);
                     for (reason, count) in &view.mesh.drop_reasons {
                         if *count > 0 {
                             report.add(
@@ -238,7 +249,7 @@ impl Target {
         }
     }
 
-    fn peering(&self, report: &mut Report, _config: &Value, status: Option<&Status>) {
+    fn peering(&self, report: &mut Report, status: Option<&Status>) {
         let Some(status) = status else { return };
         let Some(peering) = status.response.peering.as_ref() else {
             return;

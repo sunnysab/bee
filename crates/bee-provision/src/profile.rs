@@ -105,9 +105,7 @@ pub fn create(request: &ProfileSpec) -> std::result::Result<CreatedProfile, Prof
     bind_addresses(bind.iter().map(String::as_str), false).map_err(|index| ProfileError::InvalidBind { index })?;
     if !endpoints.iter().all(|endpoint| usable_endpoint(endpoint))
         || !dht_bootstrap.iter().all(|dht| {
-            dht.parse::<std::net::SocketAddrV4>()
-                .is_ok_and(|addr| is_unicast_target(addr.into()))
-                || crate::onboarding::valid_dht_name(dht)
+            dht.parse::<std::net::SocketAddr>().is_ok_and(is_unicast_target) || crate::onboarding::valid_dht_name(dht)
         })
     {
         return Err(Error::Rpc(RpcFailure::NetworkProfileInvalid).into());

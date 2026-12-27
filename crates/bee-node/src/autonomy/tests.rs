@@ -1222,6 +1222,47 @@ fn deferred_initiator_can_dial_at_deadline_without_spending_an_early_attempt() {
             .values()
             .any(|h| h.peer == peer && h.initiator)
     );
+
+    // IPv6 路径仍有效时，也应替换过期的 IPv4 候选。
+    let mut lab = Lab::new(2);
+    let peer = lab.nodes[0].id();
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let replacement = socket.local_addr().unwrap();
+    let node = &mut lab.nodes[1];
+    let old = *node.transports.neighbors[&peer].configured.iter().next().unwrap();
+    let v6 = "[::1]:12345".parse().unwrap();
+    let neighbor = node.transports.neighbors.get_mut(&peer).unwrap();
+    neighbor.configured.insert(v6);
+    neighbor.endpoints.insert(v6);
+    neighbor.validated.insert((0, old), 999);
+    neighbor.validated.insert((0, v6), 10_000);
+    let state = node.enrollment.as_mut().unwrap();
+    state
+        .autonomy
+        .directory
+        .update(
+            HintUpdate {
+                peer,
+                sequence: 2,
+                expires: WALL + 30,
+                hints: vec![endpoint_hint(replacement, 0)],
+            },
+            &state.members,
+            WALL + 1,
+            1_000,
+        )
+        .unwrap();
+    node.discover_peers(WALL + 1, 1_000).unwrap();
+    let neighbor = &node.transports.neighbors[&peer];
+    assert!(neighbor.configured.contains(&replacement));
+    assert!(!neighbor.configured.contains(&old));
+    assert!(neighbor.validated.get(&(0, v6)).is_some_and(|until| *until > 1_000));
+    assert!(
+        node.session_engine
+            .handshakes
+            .values()
+            .any(|h| h.peer == peer && h.initiator)
+    );
 }
 
 #[test]

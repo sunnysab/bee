@@ -246,13 +246,21 @@ pub(crate) fn check_udp_socket(permit: &HostPermit, socket: &UdpSocket) -> Resul
     result
 }
 
-pub(crate) fn discovery_udp4(
+pub(crate) fn discovery_udp(
     role: bool,
     local: SocketAddr,
     remote: SocketAddr,
     transport: Option<TransportKind>,
 ) -> bool {
-    role && local.is_ipv4() && remote.is_ipv4() && transport == Some(TransportKind::Udp4)
+    role && local.is_ipv4() == remote.is_ipv4() && transport == Some(udp_kind(local))
+}
+
+fn udp_kind(local: SocketAddr) -> TransportKind {
+    if local.is_ipv4() {
+        TransportKind::Udp4
+    } else {
+        TransportKind::Udp6
+    }
 }
 
 pub(crate) fn send_udp(
@@ -264,12 +272,7 @@ pub(crate) fn send_udp(
 ) -> Result<usize> {
     let bytes = payload.bytes();
     let local = check_udp_socket(permit, socket)?;
-    let dynamic = discovery_udp4(
-        permit.core().discovery_peers(),
-        local,
-        remote,
-        Some(TransportKind::Udp4),
-    );
+    let dynamic = discovery_udp(permit.core().discovery_peers(), local, remote, Some(udp_kind(local)));
     match peer {
         Some(peer) if dynamic => permit.core().check_discovery_peer(Protocol::Udp, peer, remote)?,
         Some(peer) => permit.core().check_peer(Protocol::Udp, peer, remote)?,
@@ -311,12 +314,7 @@ pub(crate) fn recv_udp_shared(
         permit.core().charge_bytes(n)?;
         return Err(error);
     }
-    let endpoint_ok = if discovery_udp4(
-        permit.core().discovery_peers(),
-        local,
-        remote,
-        Some(TransportKind::Udp4),
-    ) {
+    let endpoint_ok = if discovery_udp(permit.core().discovery_peers(), local, remote, Some(udp_kind(local))) {
         permit.core().check_discovery_endpoint(Protocol::Udp, remote)
     } else {
         permit.core().check_endpoint(Protocol::Udp, remote)
@@ -336,12 +334,7 @@ pub(crate) fn recv_udp(permit: &HostPermit, socket: &UdpSocket, buffer: &mut [u8
         None => socket.recv_from(buffer)?,
     };
     let accepted = permit.core().check_accept(Protocol::Udp, local, remote).and_then(|_| {
-        if discovery_udp4(
-            permit.core().discovery_peers(),
-            local,
-            remote,
-            Some(TransportKind::Udp4),
-        ) {
+        if discovery_udp(permit.core().discovery_peers(), local, remote, Some(udp_kind(local))) {
             permit.core().check_discovery_endpoint(Protocol::Udp, remote)
         } else {
             permit.core().check_endpoint(Protocol::Udp, remote)
@@ -1140,15 +1133,15 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_selection_requires_role_and_physical_udp4() {
+    fn dynamic_selection_requires_role_and_matching_udp_family() {
         let v4 = "8.8.4.4:9000".parse().unwrap();
         let v6 = "[2001:4860:4860::8888]:9000".parse().unwrap();
-        assert!(discovery_udp4(true, v4, v4, Some(TransportKind::Udp4)));
-        assert!(!discovery_udp4(false, v4, v4, Some(TransportKind::Udp4)));
-        assert!(!discovery_udp4(true, v4, v4, Some(TransportKind::Tcp4)));
-        assert!(!discovery_udp4(true, v4, v4, None));
-        assert!(!discovery_udp4(true, v6, v6, Some(TransportKind::Udp6)));
-        assert!(!discovery_udp4(true, v6, v4, Some(TransportKind::Udp4)));
+        assert!(discovery_udp(true, v4, v4, Some(TransportKind::Udp4)));
+        assert!(!discovery_udp(false, v4, v4, Some(TransportKind::Udp4)));
+        assert!(!discovery_udp(true, v4, v4, Some(TransportKind::Tcp4)));
+        assert!(!discovery_udp(true, v4, v4, None));
+        assert!(discovery_udp(true, v6, v6, Some(TransportKind::Udp6)));
+        assert!(!discovery_udp(true, v6, v4, Some(TransportKind::Udp4)));
     }
 
     #[test]

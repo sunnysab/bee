@@ -231,7 +231,7 @@ pub struct Node {
     pub(crate) discovery_cleanup: Option<connectivity::discovery::DiscoveryCleanup>,
     /// One mapping fact's first real-time deadline, retained across discovery reconstruction.
     #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
-    pub(crate) discovery_announcement_window: Option<connectivity::discovery::AnnouncementWindow>,
+    pub(crate) discovery_announcement_windows: [Option<connectivity::discovery::AnnouncementWindow>; 2],
     pub(crate) identity: Identity,
     pub(crate) trust: Trust,
     pub(crate) limits: Limits,
@@ -749,10 +749,7 @@ mod node_flow_tests {
     #[test]
     fn wildcard_socket_disables_pmtud_and_keeps_udp_data() {
         use bee_core::native::Protocol;
-        use std::{
-            net::{IpAddr, SocketAddrV4},
-            os::fd::AsRawFd,
-        };
+        use std::{net::IpAddr, os::fd::AsRawFd};
 
         struct WildcardPolicy(DirectPolicy);
         impl TransportPolicy for WildcardPolicy {
@@ -783,7 +780,7 @@ mod node_flow_tests {
             fn check_discovery_peer(&self, protocol: Protocol, peer: NodeId, remote: SocketAddr) -> Result<()> {
                 self.0.check_discovery_peer(protocol, peer, remote)
             }
-            fn check_dht_endpoint(&self, remote: SocketAddrV4) -> Result<()> {
+            fn check_dht_endpoint(&self, remote: SocketAddr) -> Result<()> {
                 self.0.check_dht_endpoint(remote)
             }
             fn interface_index(&self, address: IpAddr) -> Result<u32> {

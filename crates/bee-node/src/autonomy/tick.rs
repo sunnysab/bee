@@ -403,7 +403,7 @@ impl Node {
                     !matches!(&record.body, Body::Node { endpoints, .. } if endpoints.iter().any(|hint| {
                         matches!(hint.address, SocketAddr::V4(address)
                             if hint.transport == TransportKind::Udp4
-                                && bee_core::native::public_dht_target(address))
+                                && bee_core::native::public_dht_target(address.into()))
                     }))
                 })
     }
@@ -451,7 +451,7 @@ impl Node {
                                 hints.iter().any(|hint| {
                                     matches!(hint.address, SocketAddr::V4(address)
                                 if hint.transport == TransportKind::Udp4
-                                    && !bee_core::native::public_dht_target(address)
+                                    && !bee_core::native::public_dht_target(address.into())
                                     && self.peer_address_permitted(*peer, hint.address))
                                 })
                             })
@@ -513,15 +513,18 @@ impl Node {
             {
                 continue;
             }
-            match self.punch_candidate(peer, address, wall, now) {
-                Ok(true) => {
-                    continue;
+            // 已认证邻接仍能补充其他地址族；不为此重复协调。
+            if self.neighbor_epoch(peer).is_none() || !self.live(now).contains(&peer) {
+                match self.punch_candidate(peer, address, wall, now) {
+                    Ok(true) => {
+                        continue;
+                    }
+                    Err(_) => {
+                        self.check_native()?;
+                        continue;
+                    }
+                    Ok(false) => {}
                 }
-                Err(_) => {
-                    self.check_native()?;
-                    continue;
-                }
-                Ok(false) => {}
             }
             #[cfg(all(target_os = "linux", feature = "connectivity"))]
             if !self.peer_address_permitted(peer, address) {
@@ -546,11 +549,29 @@ impl Node {
                     continue;
                 }
             } else if !self.transports.neighbors[&peer].configured.contains(&address) {
+                // 发现的候选地址不得占用其他邻居的地址。
+                if self.tuple_owner(address).is_some_and(|owner| owner != peer) {
+                    continue;
+                }
                 let n = self.transports.neighbors.get_mut(&peer).expect("present");
-                if n.validated.values().any(|until| *until > now) {
-                    // An alternative family is still only a candidate, never an overwrite.
-                    if n.configured.len() >= 2 || n.configured.iter().any(|a| a.is_ipv6() == address.is_ipv6()) {
+                let live = n.live_endpoints(now);
+                if !live.is_empty() {
+                    // 保留所有有效路径；另一地址族仍可用时，同族过期候选不能阻止尝试新地址。
+                    if live.iter().any(|a| a.is_ipv6() == address.is_ipv6()) {
                         continue;
+                    }
+                    let stale: Vec<_> = n
+                        .configured
+                        .iter()
+                        .copied()
+                        .filter(|a| a.is_ipv6() == address.is_ipv6() && !live.contains(a))
+                        .collect();
+                    if n.configured.len() - stale.len() >= 2 {
+                        continue;
+                    }
+                    for old in stale {
+                        n.configured.remove(&old);
+                        n.endpoints.remove(&old);
                     }
                     n.configured.insert(address);
                     n.endpoints.insert(address);

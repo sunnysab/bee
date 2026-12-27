@@ -145,7 +145,7 @@ impl DropReason {
             "BAD_DATA" | "BAD_CONTROL_PAYLOAD" | "BAD_HOP_FRAME_LENGTH" | "BAD_INGRESS_LABEL" | "INVALID_LABEL" => {
                 Self::Malformed
             }
-            "IO_ERROR" | "UNEXPECTED_TCP_CARRIER" => Self::Transport,
+            "IO_ERROR" | "UNEXPECTED_TCP_CARRIER" | "REBINDING_REQUIRES_CHALLENGE" => Self::Transport,
             "PACKET_ACL_DENIED" => Self::PacketAclDenied,
             "MANAGEMENT_QUEUED_ACCESS_REJECTED" => Self::Unauthorized,
             _ if code.starts_with("REPLAY") => Self::Replay,
@@ -173,8 +173,8 @@ impl DropReason {
     /// string classifier; domain variants are matched directly. No peer-controlled string is kept.
     pub fn from_error(error: &bee_core::Error) -> Self {
         use bee_core::{
-            ControlStateError, DhtError, DiscoveryError, Error, LabelError, MulticastError, PathError, RebindError,
-            ReservationFailure, ServiceRuntimeError, SessionError, TransportError,
+            ControlStateError, DhtError, DiscoveryError, Error, LabelError, MulticastError, PathError, PunchError,
+            RebindError, ReservationFailure, ServiceRuntimeError, SessionError, TransportError,
         };
         match error {
             Error::Invalid(code) => Self::classify(code),
@@ -248,6 +248,22 @@ impl DropReason {
                 | PathError::PolicyConflict,
             ) => Self::Unauthorized,
             Error::Access(_) => Self::Unauthorized,
+            Error::Punch(reason) => match reason {
+                PunchError::Expired => Self::Expired,
+                PunchError::RelayLimited | PunchError::ResourceLimited => Self::Capacity,
+                PunchError::RequiresAuthenticatedIngress
+                | PunchError::UnannouncedEndpoint
+                | PunchError::Unsolicited
+                | PunchError::DriftChallengeMismatch
+                | PunchError::DriftChallengeUnexpected
+                | PunchError::DriftChallengeUnverifiable => Self::Unauthorized,
+                PunchError::NoPair
+                | PunchError::Cancelled
+                | PunchError::Conflict
+                | PunchError::NoAnnouncement
+                | PunchError::NoPublication
+                | PunchError::UdpOnly => Self::Transport,
+            },
             Error::Rebind(
                 RebindError::Expired
                 | RebindError::ChallengeExpired

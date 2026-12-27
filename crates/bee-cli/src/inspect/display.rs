@@ -91,6 +91,40 @@ fn show_connectivity(connectivity: Option<&ConnectivitySummary>, out: &mut impl 
                 if let Some(error) = &dht.last_announce_error {
                     write!(out, " 公告错误={error}")?;
                 }
+                write!(out, " 部分可用={}", yes_no(dht.partial))?;
+                for (name, family) in [("IPv4", &dht.ipv4), ("IPv6", &dht.ipv6)] {
+                    let Some(f) = family else { continue };
+                    let addr = |v: Option<std::net::SocketAddr>| v.map_or_else(|| "-".to_owned(), |a| a.to_string());
+                    let ms = |v: Option<u64>| v.map_or_else(|| "-".to_owned(), |n| n.to_string());
+                    write!(
+                        out,
+                        "\n      {name}  状态={} 来源={} 监听={} 代次={} 重试(ms)={}",
+                        f.state,
+                        addr(f.source),
+                        addr(f.local),
+                        f.generation,
+                        ms(f.retry_ms)
+                    )?;
+                    write!(
+                        out,
+                        "\n        查询中={} 序号={} 候选={} 查询错误={}",
+                        yes_no(f.querying),
+                        f.sequence,
+                        f.hints_count,
+                        f.error.as_deref().unwrap_or("-")
+                    )?;
+                    if dht.announce_enabled || f.last_attempt.is_some() || f.announce_error.is_some() {
+                        write!(
+                            out,
+                            "\n        公告尝试={} 已发布={} 公告错误={} 重试(ms)={} 许可剩余(ms)={}",
+                            addr(f.last_attempt),
+                            addr(f.last_published),
+                            f.announce_error.as_deref().unwrap_or("-"),
+                            ms(f.announce_retry_ms),
+                            ms(f.permit_ms)
+                        )?;
+                    }
+                }
             }
             writeln!(out)?;
         }
@@ -248,6 +282,97 @@ pub(super) fn show(socket: &Path, monotonic: Option<u64>, view: &StatusView, out
     Ok(())
 }
 
+pub(super) fn show_selected(
+    peer: &PeerView,
+    view: &StatusView,
+    diagnostic: Option<&bee::member_status::ReachablePeerStatus>,
+    monotonic: Option<u64>,
+    out: &mut impl Write,
+) -> Result<()> {
+    if let Some(item) = diagnostic {
+        writeln!(out, "  {}", super::member_diagnostic(item))?;
+    }
+    show_peer(peer, view, monotonic, out)?;
+    writeln!(out, "  完整节点 ID  {}", peer.node)?;
+    if view.blocked_peers.contains(&peer.node) {
+        writeln!(out, "  调度策略  该成员处于阻止列表")?;
+    }
+    let Some(connectivity) = view.connectivity else {
+        writeln!(out, "  打洞诊断  不可用")?;
+        return Ok(());
+    };
+    let mut rounds = 0;
+    for round in &connectivity.punch {
+        if super::hex_bytes(&round.peer) != peer.node {
+            continue;
+        }
+        rounds += 1;
+        writeln!(
+            out,
+            "  打洞  事务={} 代次={} 状态={} 原因={} 发送={} 收到={} 截止(ms)={}",
+            super::hex_bytes(&round.transaction),
+            round.generation,
+            round.state.escape_debug(),
+            round.reason.escape_debug(),
+            round.sent,
+            round.received,
+            round.deadline_ms
+        )?;
+        for candidate in &round.candidates {
+            writeln!(
+                out,
+                "    候选  {} 套接字={} 代次={} 已验证={}",
+                candidate.address,
+                candidate.socket,
+                candidate.generation,
+                yes_no(candidate.proved)
+            )?;
+        }
+    }
+    if rounds == 0 {
+        writeln!(out, "  打洞  未报告轮次")?;
+    }
+    if diagnostic.is_none() && peer.active_paths == Some(0) && !view.paths.iter().any(|path| path.peer == peer.node) {
+        writeln!(out, "  无路径原因  当前观测不足以确定原因，打洞结果仅代表对应轮次")?;
+    }
+    for event in &connectivity.punch_announcement_rejections {
+        if super::hex_bytes(&event.peer) != peer.node {
+            continue;
+        }
+        writeln!(
+            out,
+            "  打洞公告拒绝  时刻(ms)={} 来源={} 入口={} 消息={} 阶段={} 引用序号={} 目录序号={:?} 目录候选={:?} 节点序号={:?} 节点 UDP 候选={:?}",
+            event.at_ms,
+            event.source,
+            super::hex_bytes(&event.ingress),
+            super::hex_bytes(&event.message_id),
+            event.phase,
+            event.referenced_sequence,
+            event.directory_sequence,
+            event.directory_candidates,
+            event.node_sequence,
+            event.node_udp_candidates
+        )?;
+    }
+    for event in &connectivity.direct_probe_events {
+        if super::hex_bytes(&event.peer) != peer.node {
+            continue;
+        }
+        writeln!(
+            out,
+            "  直连探测事件  时刻(ms)={} 消息={} 阶段={} 套接字={} 步骤={} 已验证={} 错误={}",
+            event.at_ms,
+            super::hex_bytes(&event.message_id),
+            event.phase,
+            event.socket,
+            event.stage.escape_debug(),
+            yes_no(event.verified),
+            event.error.as_deref().unwrap_or("无").escape_debug()
+        )?;
+    }
+    Ok(())
+}
+
 fn show_peering(peering: Option<&PeeringStatus>, out: &mut impl Write) -> Result<()> {
     let Some(peering) = peering else {
         return Ok(());
@@ -279,21 +404,7 @@ fn show_peering(peering: Option<&PeeringStatus>, out: &mut impl Write) -> Result
             relation.remote_members,
             relation.peer_candidates,
         )?;
-        writeln!(
-            out,
-            "    DHT  配置={} 本地={} 生效={} 固定入口={} DHT候选={} 已确认={} 服务候选={} 公告证明={}",
-            relation.dht.configured_mode,
-            relation.dht.local_mode,
-            relation.dht.effective_mode,
-            relation.dht.fixed_endpoints,
-            relation.dht.dht_candidates,
-            relation.dht.confirmed_candidates,
-            relation.dht.service_candidates,
-            yes_no(relation.dht.has_announce_proof),
-        )?;
-        if let Some(reason) = &relation.dht.blocked_reason {
-            writeln!(out, "      DHT 阻塞  {reason}")?;
-        }
+        super::show_relation_dht(&relation.dht, "    ", out)?;
         writeln!(
             out,
             "    路径  关系会话={} 隐私会话={} 转发路由={} 就绪路径={} 活跃流={}",

@@ -1000,7 +1000,7 @@ impl NeighborTransports {
                 |endpoint| {
                     !endpoint.tcp
                         && rank(endpoint) == rank(preferred)
-                        && matches!(endpoint.address, SocketAddr::V4(address) if bee_core::native::public_dht_target(address))
+                        && matches!(endpoint.address, SocketAddr::V4(address) if bee_core::native::public_dht_target(address.into()))
                         && usable(endpoint)
                 },
                 &rank,

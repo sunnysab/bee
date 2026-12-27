@@ -43,8 +43,8 @@ impl Drop for Scratch {
     }
 }
 
-fn backend(bootstrap: &[SocketAddrV4]) -> Result<DhtBackend> {
-    DhtBackend::open(Ipv4Addr::LOCALHOST, bootstrap)
+fn backend(bootstrap: &[SocketAddr]) -> Result<DhtBackend> {
+    DhtBackend::open(Ipv4Addr::LOCALHOST.into(), bootstrap)
 }
 
 /// The library's client request budget is the only wait; the Secret window is logical time.
@@ -103,21 +103,21 @@ fn a_rotated_key_only_survives_its_window_and_a_foreign_key_never_matches() -> R
     // Each announce carries only a WAN the DHT itself already observed, so a lookup comes first.
     settle();
     announcer.lookup(current)?;
-    announcer.announce(current, mesh)?;
+    announcer.announce(current, mesh.into())?;
     settle();
     announcer.lookup(previous)?;
-    announcer.announce(previous, mesh)?;
+    announcer.announce(previous, mesh.into())?;
 
     settle();
     let seen = searcher.lookup(current)?;
-    assert!(seen.contains(&mesh), "current key tuple missing: {seen:?}");
+    assert!(seen.contains(&mesh.into()), "current key tuple missing: {seen:?}");
     assert!(seen.iter().all(|peer| peer.port() != announcer.local_addr().port()));
     settle();
     let seen = searcher.lookup(previous)?;
-    assert!(seen.contains(&mesh), "previous key tuple missing: {seen:?}");
+    assert!(seen.contains(&mesh.into()), "previous key tuple missing: {seen:?}");
     settle();
     let seen = searcher.lookup(foreign_key)?;
-    assert!(!seen.contains(&mesh), "a foreign network key reached this tuple");
+    assert!(!seen.contains(&mesh.into()), "a foreign network key reached this tuple");
 
     // A key is not an identity: the announced tuple still needs a trusted member.
     let stranger = Identity::generate()?;

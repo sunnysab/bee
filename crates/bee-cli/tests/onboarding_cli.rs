@@ -633,13 +633,14 @@ fn profiles_without_a_trusted_dht_bootstrap_keep_the_previous_member_configurati
 }
 
 #[test]
-fn dht_bootstrap_must_be_a_literal_ipv4_inside_the_profile_scope() {
+fn dht_bootstrap_must_be_a_literal_inside_the_profile_scope() {
     let lab = Lab::new("dht-address");
-    // 公开地址落在 loopback scope 之外，域名和 IPv6 都不是字面 IPv4，端口 0 不可用。
+    // 两族都必须使用范围内的单播字面地址，禁止域名、映射地址和零端口。
     for dht in [
         json!(["1.1.1.1:6881"]),
         json!(["example.invalid:6881"]),
-        json!(["[::1]:6881"]),
+        json!(["[2001:db8::1]:6881"]),
+        json!(["[::ffff:127.0.0.1]:6881"]),
         json!(["127.0.0.1:0"]),
         json!(["0.0.0.0:6881"]),
         json!([]),
@@ -662,6 +663,14 @@ fn dht_bootstrap_must_be_a_literal_ipv4_inside_the_profile_scope() {
             assert!(!lab.device.join("discovery.seeds").exists());
         }
     }
+    let profile = lab.discovery_profile(json!(["[::1]:6881"]));
+    let error = rejected(lab.join(&profile, &[]));
+    let expected = if cfg!(feature = "connectivity-dht") {
+        "The discovery materials are required"
+    } else {
+        "Connectivity support is not enabled"
+    };
+    assert!(error.ends_with(expected), "{error}");
 }
 
 #[cfg(feature = "connectivity")]

@@ -157,6 +157,12 @@ pub struct ReachablePeerStatus {
     #[serde(with = "id")]
     pub peer: NodeId,
     pub active_paths: usize,
+    pub helper: Option<Hex<32>>,
+    pub punch_stage: String,
+    pub punch_reason: String,
+    pub authentication: String,
+    pub path_reason: String,
+    pub business_next_hops: Vec<Hex<32>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -636,7 +642,7 @@ impl MemberStatus {
     ) -> Result<Self> {
         let peers = crate::status::peer_status(node);
         let governance_dns = crate::status::governance_dns(node, &peers, wall, now);
-        let diagnostics = crate::status::diagnostics(node, now, paths)?;
+        let diagnostics = crate::status::diagnostics(node, wall, now, paths)?;
         Ok(Self {
             governance_dns,
             alias: node.alias.clone(),

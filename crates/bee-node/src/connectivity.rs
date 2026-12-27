@@ -46,6 +46,8 @@ mod discovery_tests;
 mod join_tests;
 #[cfg(all(test, feature = "connectivity-dht"))]
 mod rotation_tests;
+#[cfg(feature = "connectivity-dht")]
+pub(crate) mod runtime;
 #[cfg(all(test, feature = "connectivity", feature = "connectivity-dht"))]
 mod test_fixtures;
 #[cfg(all(test, feature = "connectivity-dht", feature = "isolated-kernel-fixture"))]

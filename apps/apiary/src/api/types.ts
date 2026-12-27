@@ -102,22 +102,37 @@ export interface PeeringPurposeStatus {
   rules: number
 }
 
+export interface PeeringDhtFamilyStatus {
+  socket?: number | null
+  source?: string | null
+  local?: string | null
+  state: string
+  effective_mode: string
+  blocked_reason?: string | null
+  bootstrap_ready: boolean
+  has_announce_proof: boolean
+  retry_in_ms?: number | null
+  last_lookup_error?: string | null
+  last_lookup_age_ms?: number | null
+  lookup_results: number
+  last_announce_error?: string | null
+  last_announce_age_ms?: number | null
+  announced_external?: string | null
+  announce_renewals: number
+}
+
 export interface PeeringDhtStatus {
   configured_mode: string
   local_mode: string
   effective_mode: string
   blocked_reason?: string | null
-  bootstrap_ready: boolean
-  has_announce_proof: boolean
+  ipv4: PeeringDhtFamilyStatus
+  ipv6: PeeringDhtFamilyStatus
+  partial: boolean
   fixed_endpoints: number
   dht_candidates: number
   service_candidates: number
   confirmed_candidates: number
-  last_lookup_error?: string | null
-  last_lookup_age_ms?: Decimal | null
-  last_announce_error?: string | null
-  announced_external?: string | null
-  announce_renewals: number
 }
 
 export interface PeeringRelationStatus {
@@ -176,12 +191,31 @@ export interface NodeStatus {
   connectivity_summary: ConnectivitySummary
 }
 
+export interface DhtFamilyStatus {
+  source: string | null
+  local: string | null
+  generation: number
+  state: string
+  retry_ms: number | null
+  sequence: number
+  hints_count: number
+  error: string | null
+  announce_error: string | null
+  last_attempt: string | null
+  last_published: string | null
+  querying: boolean
+  announce_retry_ms: number | null
+  permit_ms: number | null
+}
+
 export interface DiscoveryView {
   enabled: boolean
   feature_available?: boolean
-  read_only?: boolean
+  read_only?: boolean | null
   cleanup_pending?: boolean
-  local?: string | null
+  ipv4?: DhtFamilyStatus | null
+  ipv6?: DhtFamilyStatus | null
+  partial?: boolean
   announce_enabled?: boolean
   sequence?: number | null
   generation?: number | null

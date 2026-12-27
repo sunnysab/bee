@@ -2,7 +2,7 @@ use mainline::{Dht, Id};
 use serde_json::json;
 use std::{
     error::Error,
-    net::{Ipv4Addr, SocketAddrV4},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     time::{Duration, Instant},
 };
 
@@ -13,8 +13,8 @@ const BOOTSTRAP: [SocketAddrV4; 3] = [
     SocketAddrV4::new(Ipv4Addr::new(212, 129, 33, 59), 6881),
 ];
 
-fn permitted(address: SocketAddrV4) -> bool {
-    BOOTSTRAP.contains(&address)
+fn permitted(address: SocketAddr) -> bool {
+    matches!(address, SocketAddr::V4(v4) if BOOTSTRAP.contains(&v4))
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -87,7 +87,7 @@ mod tests {
 
     #[test]
     fn only_the_three_literal_bootstrap_tuples_are_permitted() {
-        assert!(BOOTSTRAP.iter().copied().all(permitted));
+        assert!(BOOTSTRAP.iter().copied().map(SocketAddr::V4).all(permitted));
         for address in [
             "127.0.0.1:6881",
             "10.0.0.1:6881",

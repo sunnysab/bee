@@ -69,12 +69,13 @@ pub use bee_node::member_control::{
 };
 #[cfg(any(target_os = "linux", windows))]
 pub use bee_node::status::{
-    ConnectivitySummary, DhtAvailable, DhtStatus, DhtUnsupported, DirectProbeEventStatus, HeadRef, KernelDataplaneMode,
-    KernelDataplaneStatus, KernelPolicyStatus, KernelPreference, ManagementCapacity, ManagementCondition,
-    ManagementExhaustion, ManagementStatus, MappingObservationStatus, MappingSampleStatus, MappingSummaryStatus,
-    MtuStatus, NodeStatus, NodeStatusResponse, PeerStatus, PeeringDhtStatus, PeeringPurposeStatus,
-    PeeringRelationStatus, PeeringStatus, PlatformStatus, PunchAnnouncementRejectionStatus, ResourceUsage,
-    StunObservationStatus, TransportStatusResponse, TransportWaitResponse, WindowsTunApplied, WindowsTunStatus,
+    ConnectivitySummary, DhtAvailable, DhtFamilyStatus, DhtStatus, DhtUnsupported, DirectProbeEventStatus, HeadRef,
+    KernelDataplaneMode, KernelDataplaneStatus, KernelPolicyStatus, KernelPreference, ManagementCapacity,
+    ManagementCondition, ManagementExhaustion, ManagementStatus, MappingObservationStatus, MappingSampleStatus,
+    MappingSummaryStatus, MtuStatus, NodeStatus, NodeStatusResponse, PeerStatus, PeeringDhtFamilyStatus,
+    PeeringDhtStatus, PeeringPurposeStatus, PeeringRelationStatus, PeeringStatus, PlatformStatus,
+    PunchAnnouncementRejectionStatus, ResourceUsage, StunObservationStatus, TransportStatusResponse,
+    TransportWaitResponse, WindowsTunApplied, WindowsTunStatus,
 };
 #[cfg(any(target_os = "linux", windows))]
 pub use client::{

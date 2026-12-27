@@ -350,7 +350,7 @@ fn silent_worker_requests(socket: Option<&UdpSocket>, node: &Node) -> Result<usi
     for _ in 0..32 {
         match socket.recv_from(&mut bytes) {
             Ok((size, actual)) => {
-                require(size > 0 && actual == SocketAddr::V4(source), "PERF_SILENT_SOURCE")?;
+                require(size > 0 && actual == source, "PERF_SILENT_SOURCE")?;
                 received += 1;
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -453,7 +453,8 @@ fn run_mode(unresponsive: bool) -> Result<()> {
                 return Err(error);
             }
             if !unresponsive {
-                let mut options = protected_seeds::config(&scratch, bootstrap.clone());
+                let mut options =
+                    protected_seeds::config(&scratch, bootstrap.iter().copied().map(Into::into).collect());
                 options.secret = input.join("discovery");
                 options.seeds = vec![b_id];
                 nodes[0].enable_discovery(options, runtime.handle())?;
@@ -528,7 +529,7 @@ fn run_mode(unresponsive: bool) -> Result<()> {
         }
         if unresponsive {
             // The healthy path and its warm-up DATA precede the live, non-answering service.
-            let mut options = protected_seeds::config(&scratch, bootstrap.clone());
+            let mut options = protected_seeds::config(&scratch, bootstrap.iter().copied().map(Into::into).collect());
             options.secret = input.join("discovery");
             options.seeds = vec![b_id];
             nodes[0].enable_discovery(options, runtime.handle())?;

@@ -174,7 +174,7 @@ pub(crate) fn reflected_observation_refused(ip: std::net::IpAddr, local: &[Socke
         return false;
     }
     match ip {
-        std::net::IpAddr::V4(ip) => !bee_core::native::public_dht_target(std::net::SocketAddrV4::new(ip, 1)),
+        std::net::IpAddr::V4(ip) => !bee_core::native::public_dht_target(std::net::SocketAddrV4::new(ip, 1).into()),
         std::net::IpAddr::V6(_) => true,
     }
 }

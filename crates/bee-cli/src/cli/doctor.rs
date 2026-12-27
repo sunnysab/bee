@@ -88,7 +88,7 @@ enum Section {
 /// 只读检查成员配置与运行状态
 #[derive(clap::Args)]
 #[command(
-    after_help = "请在成员运行账号下读取受保护的配置和材料。指定目标时只检查本机状态，不向目标发包。Windows 上除 version 外须用 --config 或 --instance 指定配置。"
+    after_help = "受保护的配置和材料只能由授权账号读取；无法读取时可通过授权的控制入口检查运行状态。指定目标时不向目标发包。"
 )]
 pub(super) struct Options {
     /// 目标 IP，须指定 TCP 或 UDP 端口
@@ -107,7 +107,7 @@ pub(super) struct Options {
     #[arg(long, conflicts_with_all = ["socket", "config"], value_name = "NAME")]
     instance: Option<bee::network_registry::Instance>,
     /// 覆盖配置中的本地控制入口
-    #[arg(long, requires = "config", value_name = "PATH")]
+    #[arg(long, conflicts_with = "instance", value_name = "PATH")]
     socket: Option<PathBuf>,
     /// 只检查指定项目，目标模式仅支持 connectivity
     #[arg(long, value_enum)]
@@ -552,6 +552,148 @@ fn dataplane(status: &Status) -> (Level, String) {
     }
 }
 
+fn diagnostic_target(options: &Options) -> Option<target::Target> {
+    use bee_core::management::PacketProto;
+    options.target.map(|ip| {
+        let (protocol, port) = match (options.tcp, options.udp) {
+            (Some(port), None) => (PacketProto::Tcp, port),
+            (None, Some(port)) => (PacketProto::Udp, port),
+            _ => unreachable!("Clap 要求目标恰好指定一个端口"),
+        };
+        target::Target { ip, protocol, port }
+    })
+}
+
+/// 配置不可用时只使用授权的控制入口，不推断配置或读取材料。
+fn member_paths(report: &mut Report, view: &bee::member_status::MemberStatus) {
+    for peer in &view.diagnostics.reachable {
+        report.add(
+            "member_path",
+            if peer.active_paths == 0 {
+                Level::Warning
+            } else {
+                Level::Ok
+            },
+            format!(
+                "本机成员 {}，{}",
+                hex_bytes(&peer.peer),
+                crate::inspect::member_diagnostic(peer)
+            ),
+        );
+    }
+    for path in &view.scheduler.paths {
+        if let Some(record) = view
+            .path_metrics
+            .iter()
+            .find(|r| r.path == path.path && r.metrics.generation == path.generation)
+        {
+            let metrics = &record.metrics;
+            let sent = metrics.udp_sent_frames.saturating_add(metrics.tcp_sent_frames);
+            report.add(
+                "path_traffic",
+                Level::Ok,
+                format!(
+                    "路径 {} 经 {} 至 {}，累计 DATA 发送={} 接收={}，应用探测发送={} 收到={}；不代表当前流量",
+                    hex_bytes(&path.path),
+                    hex_bytes(&path.next_hop),
+                    hex_bytes(&path.peer),
+                    sent,
+                    metrics.rx_verified_frames,
+                    metrics.probe_sent,
+                    metrics.probe_received
+                ),
+            );
+        }
+    }
+}
+
+fn runtime_only(options: &Options, report: &mut Report, socket: &Path) {
+    let target = diagnostic_target(options);
+    let status = node_status(socket, target.as_ref());
+    if let Some(target) = &target {
+        target.inspect(report, None, status, Some(socket));
+        return;
+    }
+    if selected(options, Section::Ports) {
+        match &status {
+            Ok(status) => report.add(
+                "ports",
+                Level::Warning,
+                format!("运行监听 {:?}；配置不可读，无法比较", status.response.bind),
+            ),
+            Err(error) => report.add("ports", Level::Error, format!("{error:#}")),
+        }
+    }
+    if selected(options, Section::Governance) {
+        match &status {
+            Ok(status) => report.add(
+                "governance",
+                Level::Warning,
+                format!(
+                    "运行治理视图 {:?}；未检查受保护材料或治理链",
+                    status.response.management
+                ),
+            ),
+            Err(error) => report.add("governance", Level::Error, format!("{error:#}")),
+        }
+    }
+    if selected(options, Section::Dataplane) {
+        let (level, detail) = match &status {
+            Ok(status) => dataplane(status),
+            Err(error) => (Level::Error, format!("{error:#}")),
+        };
+        report.add("dataplane", level, detail);
+    }
+    if selected(options, Section::Connectivity) {
+        match local_status(socket) {
+            Ok(view) => {
+                member_paths(report, &view);
+                let peers = &view.diagnostics.reachable;
+                let reachable = peers.iter().filter(|peer| peer.active_paths > 0).count();
+                let unavailable = peers
+                    .iter()
+                    .filter(|peer| peer.active_paths == 0)
+                    .map(|peer| hex_bytes(&peer.peer))
+                    .collect::<Vec<_>>();
+                report.add(
+                    "peers",
+                    if unavailable.is_empty() {
+                        Level::Ok
+                    } else {
+                        Level::Warning
+                    },
+                    format!(
+                        "本机已有活动路径 {reachable}/{}；无活动路径 {unavailable:?}",
+                        peers.len()
+                    ),
+                );
+            }
+            Err(error) => report.add("peers", Level::Error, format!("无法读取 peer 路径: {error:#}")),
+        }
+    }
+    if selected(options, Section::Firewall) {
+        report.add("firewall", Level::Warning, "未检查宿主防火墙或外层网络规则");
+    }
+}
+
+fn inspect_without_config(options: &Options, report: &mut Report, reason: String) {
+    // 显式传入的路径不一定是默认实例；不能把另一节点的状态当作该配置的诊断结果。
+    if options.only != Some(Section::Config)
+        && (options.config.is_none() || options.socket.is_some())
+        && let Ok(socket) =
+            bee::network_registry::control_socket(options.socket.clone(), options.instance.as_ref(), false)
+    {
+        report.add(
+            "config",
+            Level::Warning,
+            format!("{}；仅检查运行状态", reason.trim_end_matches('。')),
+        );
+        runtime_only(options, report, &socket);
+    } else {
+        report.add("config", Level::Error, reason);
+    }
+}
+
 fn inspect(options: &Options) -> Report {
     let mut report = Report::new();
     if options.target.is_none() && selected(options, Section::Version) {
@@ -560,14 +702,25 @@ fn inspect(options: &Options) -> Report {
     if options.only == Some(Section::Version) {
         return report;
     }
+    if options.config.is_none()
+        && let Some(socket) = options.socket.as_deref()
+    {
+        if options.only == Some(Section::Config) {
+            report.add("config", Level::Error, "仅指定控制入口时无法检查配置，请指定 --config");
+            return report;
+        }
+        report.add("config", Level::Warning, "未指定配置；仅检查该控制入口的运行状态");
+        runtime_only(options, &mut report, socket);
+        return report;
+    }
     let path = match &options.config {
         Some(path) => path.clone(),
         None => match bee::network_registry::resolve(options.instance.as_ref()) {
             Ok(network) => network.member_config,
             Err(error) => {
-                report.add(
-                    "config",
-                    Level::Error,
+                inspect_without_config(
+                    options,
+                    &mut report,
                     format!("{error}。也可用 --config 指定成员配置文件。"),
                 );
                 return report;
@@ -577,7 +730,16 @@ fn inspect(options: &Options) -> Report {
     let (config, owner) = match load_config(&path) {
         Ok(config) => config,
         Err(error) => {
-            report.add("config", Level::Error, format!("{error:#}"));
+            let denied = error.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+            });
+            if denied {
+                inspect_without_config(options, &mut report, format!("{error:#}"));
+            } else {
+                report.add("config", Level::Error, format!("{error:#}"));
+            }
             return report;
         }
     };
@@ -595,20 +757,12 @@ fn inspect(options: &Options) -> Report {
         .socket
         .as_deref()
         .or_else(|| config.get("control_socket").and_then(Value::as_str).map(Path::new));
-    use bee_core::management::PacketProto;
-    let target = options.target.map(|ip| {
-        let (protocol, port) = match (options.tcp, options.udp) {
-            (Some(port), None) => (PacketProto::Tcp, port),
-            (None, Some(port)) => (PacketProto::Udp, port),
-            _ => unreachable!("Clap 要求目标恰好指定一个端口"),
-        };
-        target::Target { ip, protocol, port }
-    });
+    let target = diagnostic_target(options);
     let status = socket
         .context("缺少 control_socket；可用 --socket 指定")
         .and_then(|socket| node_status(socket, target.as_ref()));
     if let Some(target) = &target {
-        target.inspect(&mut report, &config, status, socket);
+        target.inspect(&mut report, Some(&config), status, socket);
         return report;
     }
     if selected(options, Section::Ports) {
@@ -732,14 +886,32 @@ fn inspect(options: &Options) -> Report {
                 let summary = response.connectivity_summary.as_ref();
                 let dht = summary.map(|summary| &summary.dht);
                 match dht {
-                    Some(bee::DhtStatus::Available(dht)) if dht.enabled => report.add(
-                        "dht",
-                        Level::Warning,
-                        format!(
-                            "已启用，最近错误 {}；运行状态不报告 bootstrap 是否成功",
-                            dht.last_error.as_deref().unwrap_or("null")
-                        ),
-                    ),
+                    Some(bee::DhtStatus::Available(dht)) if dht.enabled => {
+                        let describe = |family: &Option<bee::DhtFamilyStatus>| {
+                            family.as_ref().map_or_else(
+                                || "未报告".to_owned(),
+                                |f| {
+                                    format!(
+                                        "{} 查询错误={} 公告错误={}",
+                                        f.state,
+                                        f.error.as_deref().unwrap_or("-"),
+                                        f.announce_error.as_deref().unwrap_or("-")
+                                    )
+                                },
+                            )
+                        };
+                        report.add(
+                            "dht",
+                            Level::Warning,
+                            format!(
+                                "{}，IPv4={}，IPv6={}，最近错误 {}；运行状态不报告 bootstrap 是否成功",
+                                if dht.partial { "部分可用" } else { "已启用" },
+                                describe(&dht.ipv4),
+                                describe(&dht.ipv6),
+                                dht.last_error.as_deref().unwrap_or("null")
+                            ),
+                        );
+                    }
                     Some(_) => report.add("dht", Level::Warning, "未启用或状态不可用；无法验证 DHT bootstrap"),
                     None => report.add("dht", Level::Warning, "运行状态未报告 DHT 状态；无法验证 DHT bootstrap"),
                 }
@@ -763,6 +935,7 @@ fn inspect(options: &Options) -> Report {
                 }
                 match socket.map(local_status).transpose() {
                     Ok(Some(view)) => {
+                        member_paths(&mut report, &view);
                         let peers = &view.diagnostics.reachable;
                         let reachable = peers.iter().filter(|peer| peer.active_paths > 0).count();
                         let unavailable = peers

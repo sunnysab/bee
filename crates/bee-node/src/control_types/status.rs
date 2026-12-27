@@ -485,6 +485,52 @@ impl Wire<status::PeeringPurposeStatus> for p::PeeringPurposeStatus {
     }
 }
 
+impl Wire<p::PeeringDhtFamilyStatus> for status::PeeringDhtFamilyStatus {
+    fn wire(self) -> Result<p::PeeringDhtFamilyStatus> {
+        Ok(p::PeeringDhtFamilyStatus {
+            socket: self.socket,
+            source: self.source,
+            local: self.local,
+            state: Some(self.state),
+            effective_mode: Some(self.effective_mode),
+            blocked_reason: self.blocked_reason,
+            bootstrap_ready: Some(self.bootstrap_ready),
+            has_announce_proof: Some(self.has_announce_proof),
+            retry_in_ms: self.retry_in_ms,
+            last_lookup_error: self.last_lookup_error,
+            last_lookup_age_ms: self.last_lookup_age_ms,
+            lookup_results: Some(self.lookup_results),
+            last_announce_error: self.last_announce_error,
+            last_announce_age_ms: self.last_announce_age_ms,
+            announced_external: self.announced_external,
+            announce_renewals: Some(self.announce_renewals),
+        })
+    }
+}
+
+impl Wire<status::PeeringDhtFamilyStatus> for p::PeeringDhtFamilyStatus {
+    fn wire(self) -> Result<status::PeeringDhtFamilyStatus> {
+        Ok(status::PeeringDhtFamilyStatus {
+            socket: self.socket,
+            source: self.source,
+            local: self.local,
+            state: self.state.ok_or(BAD)?,
+            effective_mode: self.effective_mode.ok_or(BAD)?,
+            blocked_reason: self.blocked_reason,
+            bootstrap_ready: self.bootstrap_ready.ok_or(BAD)?,
+            has_announce_proof: self.has_announce_proof.ok_or(BAD)?,
+            retry_in_ms: self.retry_in_ms,
+            last_lookup_error: self.last_lookup_error,
+            last_lookup_age_ms: self.last_lookup_age_ms,
+            lookup_results: self.lookup_results.ok_or(BAD)?,
+            last_announce_error: self.last_announce_error,
+            last_announce_age_ms: self.last_announce_age_ms,
+            announced_external: self.announced_external,
+            announce_renewals: self.announce_renewals.ok_or(BAD)?,
+        })
+    }
+}
+
 impl Wire<p::PeeringDhtStatus> for status::PeeringDhtStatus {
     fn wire(self) -> Result<p::PeeringDhtStatus> {
         Ok(p::PeeringDhtStatus {
@@ -492,17 +538,13 @@ impl Wire<p::PeeringDhtStatus> for status::PeeringDhtStatus {
             local_mode: Some(self.local_mode),
             effective_mode: Some(self.effective_mode),
             blocked_reason: self.blocked_reason,
-            bootstrap_ready: Some(self.bootstrap_ready),
-            has_announce_proof: Some(self.has_announce_proof),
             fixed_endpoints: Some(self.fixed_endpoints),
             dht_candidates: Some(self.dht_candidates),
             service_candidates: Some(self.service_candidates),
             confirmed_candidates: Some(self.confirmed_candidates),
-            last_lookup_error: self.last_lookup_error,
-            last_lookup_age_ms: self.last_lookup_age_ms,
-            last_announce_error: self.last_announce_error,
-            announced_external: self.announced_external,
-            announce_renewals: Some(self.announce_renewals),
+            ipv4: Some(self.ipv4.wire()?),
+            ipv6: Some(self.ipv6.wire()?),
+            partial: Some(self.partial),
         })
     }
 }
@@ -514,17 +556,13 @@ impl Wire<status::PeeringDhtStatus> for p::PeeringDhtStatus {
             local_mode: self.local_mode.ok_or(BAD)?,
             effective_mode: self.effective_mode.ok_or(BAD)?,
             blocked_reason: self.blocked_reason,
-            bootstrap_ready: self.bootstrap_ready.ok_or(BAD)?,
-            has_announce_proof: self.has_announce_proof.ok_or(BAD)?,
             fixed_endpoints: self.fixed_endpoints.ok_or(BAD)?,
             dht_candidates: self.dht_candidates.ok_or(BAD)?,
             service_candidates: self.service_candidates.ok_or(BAD)?,
             confirmed_candidates: self.confirmed_candidates.ok_or(BAD)?,
-            last_lookup_error: self.last_lookup_error,
-            last_lookup_age_ms: self.last_lookup_age_ms,
-            last_announce_error: self.last_announce_error,
-            announced_external: self.announced_external,
-            announce_renewals: self.announce_renewals.ok_or(BAD)?,
+            ipv4: self.ipv4.ok_or(BAD)?.wire()?,
+            ipv6: self.ipv6.ok_or(BAD)?.wire()?,
+            partial: self.partial.ok_or(BAD)?,
         })
     }
 }
@@ -735,13 +773,57 @@ impl Wire<status::DhtUnsupported> for p::DhtUnsupported {
     }
 }
 
+impl Wire<p::DhtFamilyStatus> for status::DhtFamilyStatus {
+    fn wire(self) -> Result<p::DhtFamilyStatus> {
+        Ok(p::DhtFamilyStatus {
+            source: self.source.map(|v| v.to_string()),
+            local: self.local.map(|v| v.to_string()),
+            generation: Some(self.generation),
+            state: Some(self.state),
+            retry_ms: self.retry_ms,
+            sequence: Some(self.sequence),
+            hints_count: Some(u64::try_from(self.hints_count).map_err(|_| BAD)?),
+            error: self.error,
+            announce_error: self.announce_error,
+            last_attempt: self.last_attempt.map(|v| v.to_string()),
+            last_published: self.last_published.map(|v| v.to_string()),
+            querying: Some(self.querying),
+            announce_retry_ms: self.announce_retry_ms,
+            permit_ms: self.permit_ms,
+        })
+    }
+}
+
+impl Wire<status::DhtFamilyStatus> for p::DhtFamilyStatus {
+    fn wire(self) -> Result<status::DhtFamilyStatus> {
+        Ok(status::DhtFamilyStatus {
+            source: self.source.map(|v| v.parse().map_err(|_| BAD)).transpose()?,
+            local: self.local.map(|v| v.parse().map_err(|_| BAD)).transpose()?,
+            generation: self.generation.ok_or(BAD)?,
+            state: self.state.ok_or(BAD)?,
+            retry_ms: self.retry_ms,
+            sequence: self.sequence.ok_or(BAD)?,
+            hints_count: usize::try_from(self.hints_count.ok_or(BAD)?).map_err(|_| BAD)?,
+            error: self.error,
+            announce_error: self.announce_error,
+            last_attempt: self.last_attempt.map(|v| v.parse().map_err(|_| BAD)).transpose()?,
+            last_published: self.last_published.map(|v| v.parse().map_err(|_| BAD)).transpose()?,
+            querying: self.querying.ok_or(BAD)?,
+            announce_retry_ms: self.announce_retry_ms,
+            permit_ms: self.permit_ms,
+        })
+    }
+}
+
 impl Wire<p::DhtAvailable> for status::DhtAvailable {
     fn wire(self) -> Result<p::DhtAvailable> {
         Ok(p::DhtAvailable {
+            ipv4: self.ipv4.map(wire).transpose()?,
+            ipv6: self.ipv6.map(wire).transpose()?,
+            partial: Some(self.partial),
             enabled: Some(self.enabled),
             read_only: self.read_only,
             cleanup_pending: Some(self.cleanup_pending),
-            local: self.local.map(|v| -> Result<_> { Ok(v.to_string()) }).transpose()?,
             announce_enabled: Some(self.announce_enabled),
             sequence: self.sequence,
             generation: self.generation,
@@ -758,13 +840,12 @@ impl Wire<p::DhtAvailable> for status::DhtAvailable {
 impl Wire<status::DhtAvailable> for p::DhtAvailable {
     fn wire(self) -> Result<status::DhtAvailable> {
         Ok(status::DhtAvailable {
+            ipv4: self.ipv4.map(wire).transpose()?,
+            ipv6: self.ipv6.map(wire).transpose()?,
+            partial: self.partial.ok_or(BAD)?,
             enabled: self.enabled.ok_or(BAD)?,
             read_only: self.read_only,
             cleanup_pending: self.cleanup_pending.ok_or(BAD)?,
-            local: self
-                .local
-                .map(|v| -> Result<_> { v.parse().map_err(|_| BAD) })
-                .transpose()?,
             announce_enabled: self.announce_enabled.ok_or(BAD)?,
             sequence: self.sequence,
             generation: self.generation,
@@ -1245,6 +1326,16 @@ impl Wire<p::ReachablePeerStatus> for member_status::ReachablePeerStatus {
         Ok(p::ReachablePeerStatus {
             peer: Some(wire(self.peer)?),
             active_paths: Some(u64::try_from(self.active_paths).map_err(|_| BAD)?),
+            helper: self.helper.map(wire).transpose()?,
+            punch_stage: Some(self.punch_stage),
+            punch_reason: Some(self.punch_reason),
+            authentication: Some(self.authentication),
+            path_reason: Some(self.path_reason),
+            business_next_hops: self
+                .business_next_hops
+                .into_iter()
+                .map(wire)
+                .collect::<Result<Vec<_>>>()?,
         })
     }
 }
@@ -1254,6 +1345,16 @@ impl Wire<member_status::ReachablePeerStatus> for p::ReachablePeerStatus {
         Ok(member_status::ReachablePeerStatus {
             peer: wire(self.peer.ok_or(BAD)?)?,
             active_paths: usize::try_from(self.active_paths.ok_or(BAD)?).map_err(|_| BAD)?,
+            helper: self.helper.map(wire).transpose()?,
+            punch_stage: self.punch_stage.ok_or(BAD)?,
+            punch_reason: self.punch_reason.ok_or(BAD)?,
+            authentication: self.authentication.ok_or(BAD)?,
+            path_reason: self.path_reason.ok_or(BAD)?,
+            business_next_hops: self
+                .business_next_hops
+                .into_iter()
+                .map(wire)
+                .collect::<Result<Vec<_>>>()?,
         })
     }
 }
@@ -3224,7 +3325,7 @@ impl Wire<p::DhtStatus> for status::DhtStatus {
         Ok(p::DhtStatus {
             kind: Some(match self {
                 Self::Unsupported(v) => p::dht_status::Kind::Unsupported(wire(v)?),
-                Self::Available(v) => p::dht_status::Kind::Available(wire(v)?),
+                Self::Available(v) => p::dht_status::Kind::Available(wire(*v)?),
             }),
         })
     }
@@ -3233,7 +3334,7 @@ impl Wire<status::DhtStatus> for p::DhtStatus {
     fn wire(self) -> Result<status::DhtStatus> {
         Ok(match self.kind.ok_or(BAD)? {
             p::dht_status::Kind::Unsupported(v) => status::DhtStatus::Unsupported(wire(v)?),
-            p::dht_status::Kind::Available(v) => status::DhtStatus::Available(wire(v)?),
+            p::dht_status::Kind::Available(v) => status::DhtStatus::Available(Box::new(wire(v)?)),
         })
     }
 }

@@ -5,6 +5,9 @@ use bee_core::RpcFailure;
 use bee_core::control::{Candidate, Envelope};
 use bee_wire::control::PUNCH_FINAL_REQUEST;
 
+mod coordination;
+pub use coordination::PunchDiagnostic;
+
 const MAX_PEERS: usize = 128;
 const WINDOW: u64 = 24_000;
 const REPEAT_SYNC_WAIT_MS: u64 = 2000;
@@ -89,6 +92,7 @@ struct Round {
     announcement: Option<u64>,
     deadline: u64,
     requests: u8,
+    control: coordination::Control,
     acknowledged: bool,
     pending_probe: Option<PendingProbe>,
     // Rotate the starting binding across rounds so addressing more remotes in a later round
@@ -556,39 +560,6 @@ impl Node {
         })
     }
 
-    pub(super) fn punch_relays(&self, peer: NodeId, now: u64) -> Vec<NodeId> {
-        let Some(enrollment) = self.enrollment.as_ref() else {
-            return Vec::new();
-        };
-        let live = self.live(now);
-        let mut relays = Vec::new();
-        let mut add = |candidate| {
-            if relays.len() < 8 && !relays.contains(&candidate) {
-                relays.push(candidate);
-            }
-        };
-        if let Some(next) = self.path_runtime.routes.get(&peer).copied()
-            && next != peer
-            && live.contains(&next)
-        {
-            add(next);
-        }
-        for next in enrollment.autonomy.seeds.keys().copied() {
-            if next != peer && live.contains(&next) && self.trust.member(&next).is_ok_and(|m| m.relay) {
-                add(next);
-            }
-        }
-        if live.contains(&peer) {
-            add(peer);
-        }
-        // 动态跨网会话待会话登记接入后填充。
-        relays
-    }
-
-    pub(super) fn punch_relay(&self, peer: NodeId, now: u64) -> Option<NodeId> {
-        self.punch_relays(peer, now).first().copied()
-    }
-
     fn punch_entries(&self, wall: u64, now: u64) -> Option<(u64, Vec<Candidate>)> {
         self.current_local_publication(now)?;
         let record = self
@@ -820,7 +791,7 @@ impl Node {
         {
             return Ok(false);
         }
-        let Some(relay) = self.punch_relay(peer, now) else {
+        let Some(relay) = self.next_punch_helper(peer, now)? else {
             return Ok(false);
         };
         self.check_discovery_management(peer, wall, now)?;
@@ -847,6 +818,7 @@ impl Node {
                     announcement: None,
                     deadline: now.saturating_add(WINDOW),
                     requests: 0,
+                    control: Default::default(),
                     acknowledged: false,
                     pending_probe: None,
                     first_socket: p
@@ -866,7 +838,7 @@ impl Node {
             );
         }
         // STUN 只决定公网候选先走哪个出口，仍由签名应答和 NeighborAuth 验证路径。
-        let public_v4 = matches!(address, SocketAddr::V4(v4) if bee_core::native::public_dht_target(v4));
+        let public_v4 = matches!(address, SocketAddr::V4(v4) if bee_core::native::public_dht_target(v4.into()));
         let p = &self.enrollment.as_ref().expect("enabled").autonomy.punch;
         let pair = p
             .active_pair(&p.rounds[&peer], address, |pair| {
@@ -905,9 +877,7 @@ impl Node {
         if request {
             let phase = if synchronize { PUNCH_FINAL_REQUEST } else { 0 };
             let payload = self.punch_payload(peer, phase, id, None, (wall, now), 4)?;
-            if self.send_new(relay, peer, &payload, wall, now).is_ok() {
-                self.punch_count(peer, true);
-            }
+            self.submit_punch_request(relay, peer, &payload, wall, now)?;
         }
         #[cfg(test)]
         let wait = wait && !self.enrollment.as_ref().unwrap().autonomy.punch.immediate_last_probe;
@@ -1107,10 +1077,12 @@ impl Node {
                         )
                     })
             });
-            if started.as_ref().is_some_and(Result::is_ok) {
+            if let Some(Ok(handshake)) = started {
+                self.punch_auth_started(retry.peer, handshake);
                 continue;
             }
-            if started.is_some() {
+            if let Some(Err(error)) = &started {
+                self.note_punch_auth_error(retry.peer, error);
                 self.stats.control_errors += 1;
             }
             let due = now.saturating_add(EGRESS_RETRY_MS);
@@ -1139,6 +1111,11 @@ impl Node {
                 .all(|member| self.trust.member(member).is_ok_and(|m| m.data))
             || self.check_discovery_management(peer, wall, now).is_err()
             || !self.autonomy_udp_permitted(peer, pair.remote_address)
+            || !self.transports.udp_available(pair.local_socket)
+            || self
+                .path_runtime
+                .check_policy_family(peer, pair.remote_address.is_ipv6())
+                .is_err()
             || self.punch_pair(pair.endpoint()) != Some(pair)
         {
             return false;
@@ -1247,7 +1224,7 @@ impl Node {
             if !self.trust.member(&self.id())?.relay || !self.management_relay_allowed(now) {
                 return Err(Error::Access(bee_core::AccessError::RelayDenied));
             }
-            let next = self.route_next(e.recipient)?;
+            let next = self.punch_control_next(e.recipient, now)?;
             if next == ingress {
                 return Err(Error::Invalid("CONTROL_LOOP"));
             }
@@ -1337,6 +1314,7 @@ impl Node {
                     announcement: None,
                     deadline: now.saturating_add(expires.saturating_sub(wall).saturating_mul(1000)),
                     requests: 0,
+                    control: Default::default(),
                     acknowledged: false,
                     pending_probe: None,
                     first_socket: p
@@ -1359,11 +1337,13 @@ impl Node {
         if r.deadline <= now {
             return Err(Error::Punch(bee_core::PunchError::Expired));
         }
+        r.control.check_generation(*generation)?;
         if *phase == 1 {
-            if r.id != *id {
+            if r.id != *id || r.requests == 0 || r.remote.is_some_and(|(_, g)| g != *generation) {
                 return Err(Error::Punch(bee_core::PunchError::Unsolicited));
             }
             r.acknowledged = true;
+            r.control.ack(ingress, *generation);
         } else {
             let remote = Some((*id, *generation));
             if *phase == PUNCH_FINAL_REQUEST && r.remote != remote {
@@ -1501,7 +1481,7 @@ impl Node {
         if !self.trust.member(&self.id())?.relay || !self.management_relay_allowed(now) {
             return Err(Error::Access(bee_core::AccessError::RelayDenied));
         }
-        if self.route_next(recipient)? != expected {
+        if self.punch_control_next(recipient, now)? != expected {
             return Err(Error::Invalid("NO_CONTROL_ROUTE"));
         }
         let bytes = Envelope::forward(raw)?;
@@ -1764,16 +1744,23 @@ impl Node {
             *stage = "transaction";
             return Err(Error::Punch(bee_core::PunchError::Unsolicited));
         }
+        r.control.check_generation(*generation)?;
+        if *phase == 3 && r.remote.is_some_and(|(_, g)| g != *generation) {
+            return Err(Error::Punch(bee_core::PunchError::Unsolicited));
+        }
         *stage = "binding";
         let binding_ok = pair.is_some_and(|pair| {
             self.transports.sockets.get(pair.local_socket).is_some_and(|socket| {
-                socket.generation() == pair.generation
+                !endpoint.tcp
+                    && self.transports.udp_available(pair.local_socket)
+                    && socket.generation() == pair.generation
                     && socket.local_addr().is_ok_and(|address| {
-                        p.bindings.get(&pair.local_socket)
-                            == Some(&LocalBinding {
-                                generation: pair.generation,
-                                address,
-                            })
+                        address.is_ipv6() == pair.remote_address.is_ipv6()
+                            && p.bindings.get(&pair.local_socket)
+                                == Some(&LocalBinding {
+                                    generation: pair.generation,
+                                    address,
+                                })
                     })
             })
         });
@@ -1800,9 +1787,16 @@ impl Node {
             .ok_or(Error::Punch(bee_core::PunchError::NoAnnouncement))?;
         // 对称 NAT 的端口可能随目的地变化，实际地址仍需经过回程挑战验证。
         if !hints.iter().any(|hint| hint.address.ip() == endpoint.address.ip())
+            || self
+                .path_runtime
+                .check_policy_family(peer, endpoint.address.is_ipv6())
+                .is_err()
             || self.local_binding(endpoint.address)
             || !self.autonomy_udp_permitted(peer, endpoint.address)
         {
+            return Err(Error::Punch(bee_core::PunchError::UnannouncedEndpoint));
+        }
+        if *phase == 3 && !hints.iter().any(|hint| hint.address == endpoint.address) && !r.drift_sent.contains(&pair) {
             return Err(Error::Punch(bee_core::PunchError::UnannouncedEndpoint));
         }
         *stage = "resource";
@@ -1908,7 +1902,8 @@ impl Node {
                 .drift
                 .get(&peer)
                 .filter(|o| {
-                    o.round == id
+                    o.expires_at_ms > now
+                        && o.round == id
                         && o.remote == pair.remote_address
                         && o.socket == pair.local_socket
                         && o.generation == pair.generation
@@ -1949,6 +1944,11 @@ impl Node {
                     Some(pair.local_socket),
                 )
             });
+            if let Ok(handshake) = started {
+                self.punch_auth_started(peer, handshake);
+            } else if let Err(error) = &started {
+                self.note_punch_auth_error(peer, error);
+            }
             if started.is_err()
                 && let Some(e) = self.enrollment.as_mut()
             {
@@ -2011,7 +2011,7 @@ impl Node {
                 let SocketAddr::V4(bound) = hint.address else {
                     continue;
                 };
-                if hint.transport != TransportKind::Udp4 || !bee_core::native::public_dht_target(bound) {
+                if hint.transport != TransportKind::Udp4 || !bee_core::native::public_dht_target(bound.into()) {
                     continue;
                 }
                 let Some(socket) = self
@@ -2291,8 +2291,10 @@ impl Node {
                         "authorization_expired".into()
                     } else if direct || auth {
                         "none".into()
+                    } else if let Some(reason) = r.control.reason() {
+                        reason.into()
                     } else if r.deadline <= now {
-                        "no_response".into()
+                        "timeout".into()
                     } else {
                         "none".into()
                     },

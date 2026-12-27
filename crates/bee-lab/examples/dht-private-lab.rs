@@ -34,7 +34,7 @@ mod lab {
     use serde_json::{Map, Value, json};
     use std::{
         io::{self, BufRead, Read, Write},
-        net::{Ipv4Addr, SocketAddrV4},
+        net::{Ipv4Addr, SocketAddr},
         path::{Path, PathBuf},
         process::ExitCode,
         time::Duration,
@@ -93,7 +93,7 @@ mod lab {
         };
         let mut bootstrap = Vec::with_capacity(testnet.bootstrap.len());
         for address in &testnet.bootstrap {
-            match address.parse::<SocketAddrV4>() {
+            match address.parse::<SocketAddr>() {
                 Ok(address) => bootstrap.push(address),
                 Err(_) => return fatal("DHT_PRIVATE_LAB_BOOTSTRAP_INVALID"),
             }
@@ -141,7 +141,7 @@ mod lab {
     }
 
     /// 处理一行命令，返回要发出的事件以及这次发布是否成功。
-    fn handle(bootstrap: &[SocketAddrV4], line: &str) -> (Value, bool) {
+    fn handle(bootstrap: &[SocketAddr], line: &str) -> (Value, bool) {
         let command = match parse(line) {
             Ok(command) => command,
             Err(reason) => return (failed(false, reason), false),
@@ -157,7 +157,7 @@ mod lab {
         json!({"event": "published", "verified": false, "compliant": compliant, "reason": reason})
     }
 
-    fn publish(bootstrap: &[SocketAddrV4], command: &Publish) -> Result<Value> {
+    fn publish(bootstrap: &[SocketAddr], command: &Publish) -> Result<Value> {
         let key = command.key()?;
         let publisher = open(bootstrap)?;
         let announced = announce(&publisher, key, &command.ports);
@@ -179,8 +179,8 @@ mod lab {
         }))
     }
 
-    fn open(bootstrap: &[SocketAddrV4]) -> Result<DhtBackend> {
-        DhtBackend::open(Ipv4Addr::LOCALHOST, bootstrap).map_err(error_code)
+    fn open(bootstrap: &[SocketAddr]) -> Result<DhtBackend> {
+        DhtBackend::open(Ipv4Addr::LOCALHOST.into(), bootstrap).map_err(error_code)
     }
 
     /// 先等 1 秒，再做一次 lookup 让 actor 确认自己的地址，随后逐端口公告。
@@ -188,7 +188,7 @@ mod lab {
         settle();
         backend.lookup(key).map_err(error_code)?;
         for port in ports {
-            let target = SocketAddrV4::new(Ipv4Addr::LOCALHOST, *port);
+            let target = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), *port);
             backend.announce(key, target).map_err(error_code)?;
         }
         Ok(())
@@ -200,7 +200,7 @@ mod lab {
         let peers = backend.lookup(key).map_err(error_code)?;
         let visible = ports
             .iter()
-            .all(|port| peers.contains(&SocketAddrV4::new(Ipv4Addr::LOCALHOST, *port)));
+            .all(|port| peers.contains(&SocketAddr::new(Ipv4Addr::LOCALHOST.into(), *port)));
         Ok((visible, peers.len()))
     }
 
@@ -212,7 +212,7 @@ mod lab {
     fn targets(ports: &[u16]) -> Vec<String> {
         ports
             .iter()
-            .map(|port| SocketAddrV4::new(Ipv4Addr::LOCALHOST, *port).to_string())
+            .map(|port| SocketAddr::new(Ipv4Addr::LOCALHOST.into(), *port).to_string())
             .collect()
     }
 

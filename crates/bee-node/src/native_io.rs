@@ -542,7 +542,6 @@ impl NativeIo {
                         .is_ok();
             }
             return permit.core().discovery_peers()
-                && address.is_ipv4()
                 && permit
                     .core()
                     .check_discovery_peer(bee_core::native::Protocol::Udp, peer, address)
@@ -780,15 +779,15 @@ impl NativeIo {
         known: Option<NodeId>,
         transport: Option<TransportKind>,
     ) -> Result<bool> {
-        let dynamic_udp4 = self
+        let dynamic_udp = self
             .native
             .as_ref()
-            .is_some_and(|permit| native::discovery_udp4(permit.core().discovery_peers(), local, address, transport));
+            .is_some_and(|permit| native::discovery_udp(permit.core().discovery_peers(), local, address, transport));
         if let Some(permit) = &self.native {
             permit
                 .core()
                 .check_accept(bee_core::native::Protocol::Udp, local, address)?;
-            if dynamic_udp4 {
+            if dynamic_udp {
                 permit
                     .core()
                     .check_discovery_endpoint(bee_core::native::Protocol::Udp, address)?;
@@ -808,7 +807,7 @@ impl NativeIo {
         {
             return Err(Error::Transport(bee_core::TransportError::PolicyDatagramDenied));
         }
-        Ok(dynamic_udp4)
+        Ok(dynamic_udp)
     }
 }
 

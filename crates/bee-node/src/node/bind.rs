@@ -318,7 +318,7 @@ impl Node {
             #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
             discovery_cleanup: None,
             #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
-            discovery_announcement_window: None,
+            discovery_announcement_windows: [None, None],
             identity,
             trust,
             admission: Admission::new(&limits),

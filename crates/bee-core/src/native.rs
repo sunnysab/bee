@@ -212,20 +212,30 @@ pub struct Spec {
     pub cleanup_id: Option<[u8; 16]>,
     /// Independently authorized public DHT target metadata; not a socket permission.
     pub public_dht: bool,
-    /// Independently authorized dynamic public IPv4 UDP peer metadata.
+    /// Independently authorized dynamic public UDP peer metadata.
     pub discovery_peers: bool,
     /// Independent gateway mapping metadata; not an I/O capability.
     pub gateway_mapping: Option<GatewayMapping>,
 }
 
 /// Conservative public DHT target classification, not permission or a reachability guarantee.
-pub fn public_dht_target(address: SocketAddrV4) -> bool {
-    if address.port() == 0 {
+pub fn public_dht_target(address: SocketAddr) -> bool {
+    if !usable_socket(address) {
         return false;
     }
+    let IpAddr::V4(ip) = address.ip() else {
+        let IpAddr::V6(ip) = address.ip() else { unreachable!() };
+        let segments = ip.segments();
+        // 仅允许全球单播空间，并保守排除特殊用途、文档及 6to4 地址。
+        return (segments[0] & 0xe000) == 0x2000
+            && !(segments[0] == 0x2001 && (segments[1] <= 0x01ff || segments[1] == 0x0db8))
+            && segments[0] != 0x2002
+            && !(segments[0] == 0x2620 && segments[1] == 0x004f && segments[2] == 0x8000)
+            && !(segments[0] == 0x3fff && segments[1] < 0x1000);
+    };
     // https://www.iana.org/assignments/iana-ipv4-special-registry/
     // Conservatively reject entire special-use blocks, including globally reachable exceptions.
-    let [a, b, c, _] = address.ip().octets();
+    let [a, b, c, _] = ip.octets();
     !matches!(
         (a, b, c),
         (0 | 10 | 127 | 224..=255, _, _)
@@ -348,8 +358,8 @@ impl Topology {
         true
     }
     /// Whether a public DHT target is reachable from this topology.
-    fn dht_target(self, address: SocketAddrV4) -> bool {
-        if !public_dht_target(address) || !usable_socket(SocketAddr::V4(address)) {
+    fn dht_target(self, address: SocketAddr) -> bool {
+        if !public_dht_target(address) {
             return false;
         }
         match self {
@@ -357,12 +367,14 @@ impl Topology {
             #[cfg(feature = "isolated-kernel-fixture")]
             Self::Isolated | Self::IsolatedMapping { discovery: false } => false,
             #[cfg(feature = "isolated-kernel-fixture")]
-            Self::IsolatedDiscovery | Self::IsolatedMapping { discovery: true } => fixture::dht_target(address),
+            Self::IsolatedDiscovery | Self::IsolatedMapping { discovery: true } => {
+                matches!(address, SocketAddr::V4(v4) if fixture::dht_target(v4))
+            }
         }
     }
     /// Whether a dynamic discovery peer target is reachable from this topology.
-    fn peer_target(self, address: SocketAddrV4) -> bool {
-        if !public_dht_target(address) || !usable_socket(SocketAddr::V4(address)) {
+    fn peer_target(self, address: SocketAddr) -> bool {
+        if !public_dht_target(address) {
             return false;
         }
         match self {
@@ -370,7 +382,9 @@ impl Topology {
             #[cfg(feature = "isolated-kernel-fixture")]
             Self::Isolated | Self::IsolatedMapping { discovery: false } => false,
             #[cfg(feature = "isolated-kernel-fixture")]
-            Self::IsolatedDiscovery | Self::IsolatedMapping { discovery: true } => fixture::peer_target(address),
+            Self::IsolatedDiscovery | Self::IsolatedMapping { discovery: true } => {
+                matches!(address, SocketAddr::V4(v4) if fixture::peer_target(v4))
+            }
         }
     }
     /// Whether a target named without an allowlist entry is admissible. The production
@@ -899,7 +913,7 @@ impl NativePermit {
             let build = isolated_dht.iter().copied().collect::<BTreeSet<_>>();
             require(
                 build.len() == isolated_dht.len()
-                    && build.iter().all(|address| topology.dht_target(*address))
+                    && build.iter().all(|address| topology.dht_target((*address).into()))
                     && declared.iter().all(|address| allowed.contains(address))
                     && allowed.iter().all(|address| build.contains(address))
                     && declared.iter().all(|address| build.contains(address)),
@@ -1024,23 +1038,23 @@ impl NativePermit {
     }
     /// One isolated DHT target, including every node an iterative query returns.
     /// Dispatch by mode: the public rules stay untouched, and the isolated role never widens them.
-    pub fn check_dht_endpoint(&self, remote: SocketAddrV4) -> Result<()> {
+    pub fn check_dht_endpoint(&self, remote: SocketAddr) -> Result<()> {
         if self.isolated_dht_role() {
             self.check_isolated_dht_endpoint(remote)
         } else {
             self.check_public_dht_endpoint(remote)
         }
     }
-    pub fn check_isolated_dht_endpoint(&self, remote: SocketAddrV4) -> Result<()> {
+    pub fn check_isolated_dht_endpoint(&self, remote: SocketAddr) -> Result<()> {
         self.check()?;
         require(
             self.isolated_dht_role()
                 && self.inner.topology.dht_target(remote)
-                && self.inner.isolated_dht.contains(&remote),
+                && matches!(remote, SocketAddr::V4(v4) if self.inner.isolated_dht.contains(&v4)),
             Error::Rpc(crate::RpcFailure::PermissionDenied),
         )
     }
-    pub fn check_public_dht_endpoint(&self, remote: SocketAddrV4) -> Result<()> {
+    pub fn check_public_dht_endpoint(&self, remote: SocketAddr) -> Result<()> {
         self.check()?;
         require(
             self.inner.spec.public_dht && self.inner.topology.dht_target(remote),
@@ -1139,7 +1153,7 @@ impl NativePermit {
     /// Select a separate DHT listener on the exact mesh IP, not just on its interface.
     /// Other mesh IPs on the same device may each declare their own source (and self-endpoint)
     /// without introducing ambiguity. This only selects metadata; the caller checks the mesh FD.
-    pub fn dht_source_for_mesh(&self, mesh: SocketAddrV4) -> Result<SocketAddrV4> {
+    pub fn dht_source_for_mesh(&self, mesh: SocketAddr) -> Result<SocketAddr> {
         self.check()?;
         require(
             self.inner.spec.public_dht || !self.inner.isolated_dht.is_empty(),
@@ -1154,9 +1168,7 @@ impl NativePermit {
             .ok_or(Error::Path(crate::PathError::UnknownEndpoint))?
             .host;
         let mut candidates = spec.allowed_endpoints.iter().filter_map(|endpoint| {
-            let SocketAddr::V4(address) = endpoint.address else {
-                return None;
-            };
+            let address = endpoint.address;
             (endpoint.protocol == Protocol::Udp
                 && address.ip() == mesh.ip()
                 && address != mesh
@@ -1171,8 +1183,8 @@ impl NativePermit {
             .next()
             .ok_or(Error::Path(crate::PathError::UnknownEndpoint))?;
         require(candidates.next().is_none(), Error::Rpc(crate::RpcFailure::Conflict))?;
-        self.check_outbound_source(Protocol::Udp, SocketAddr::V4(source))?;
-        self.check_bind(Protocol::Udp, SocketAddr::V4(source))?;
+        self.check_outbound_source(Protocol::Udp, source)?;
+        self.check_bind(Protocol::Udp, source)?;
         Ok(source)
     }
     pub fn check_bind(&self, protocol: Protocol, address: SocketAddr) -> Result<u32> {
@@ -1304,7 +1316,7 @@ impl NativePermit {
     fn dynamic_discovery_target(&self, protocol: Protocol, remote: SocketAddr) -> bool {
         self.inner.spec.discovery_peers
             && protocol == Protocol::Udp
-            && matches!(remote, SocketAddr::V4(address) if self.inner.topology.peer_target(address))
+            && self.inner.topology.peer_target(remote)
             && !self
                 .inner
                 .authority_endpoints
@@ -1707,6 +1719,17 @@ mod tests {
         assert!(!public_dht_target("127.0.0.1:6881".parse().unwrap()));
         assert!(!public_dht_target("100.64.1.3:6881".parse().unwrap()));
         assert!(public_dht_target("8.8.8.8:6881".parse().unwrap()));
+        assert!(public_dht_target("[2606:4700:4700::1111]:6881".parse().unwrap()));
+        for denied in [
+            "[::1]:6881",
+            "[fc00::1]:6881",
+            "[fe80::1]:6881",
+            "[2001:db8::1]:6881",
+            "[3fff::1]:6881",
+            "[::ffff:8.8.8.8]:6881",
+        ] {
+            assert!(!public_dht_target(denied.parse().unwrap()), "{denied}");
+        }
         for (flow, scope) in [(1, 0), (0, 2)] {
             let a = std::net::SocketAddrV6::new("2001:db8::1".parse().unwrap(), 4000, flow, scope);
             assert!(!usable_socket(SocketAddr::V6(a)));
@@ -1971,6 +1994,16 @@ mod tests {
         assert!(permit.check_public_dht_endpoint("8.8.8.8:0".parse().unwrap()).is_err());
         assert!(
             permit
+                .check_public_dht_endpoint("[2606:4700:4700::1111]:6881".parse().unwrap())
+                .is_ok()
+        );
+        assert!(
+            permit
+                .check_public_dht_endpoint("[fc00::1]:6881".parse().unwrap())
+                .is_err()
+        );
+        assert!(
+            permit
                 .check_public_dht_endpoint("8.8.8.8:47818".parse().unwrap())
                 .is_ok()
         );
@@ -1993,18 +2026,18 @@ mod tests {
         spec.created_at = Some(now);
         spec.expires_at = Some(now + 100);
         spec.public_dht = true;
-        let mesh: SocketAddrV4 = "100.64.1.2:4000".parse().unwrap();
-        let source: SocketAddrV4 = "100.64.1.2:4001".parse().unwrap();
+        let mesh: SocketAddr = "100.64.1.2:4000".parse().unwrap();
+        let source: SocketAddr = "100.64.1.2:4001".parse().unwrap();
         let permit = |s: &Spec| NativePermit::authorize(s.clone(), s).unwrap();
         assert!(permit(&spec).dht_source_for_mesh(mesh).is_err());
         spec.allowed_endpoints.push(Endpoint {
             host: LOCAL,
             protocol: Protocol::Udp,
-            address: SocketAddr::V4(source),
+            address: source,
         });
         assert!(permit(&spec).dht_source_for_mesh(mesh).is_err());
         let mut listener = spec.listeners[0].clone();
-        listener.address = SocketAddr::V4(source);
+        listener.address = source;
         spec.listeners.push(listener.clone());
         assert_eq!(permit(&spec).dht_source_for_mesh(mesh).unwrap(), source);
         assert!(permit(&spec).dht_source_for_mesh(source).is_err());
@@ -2042,6 +2075,28 @@ mod tests {
         let closed = permit(&spec);
         closed.close();
         assert!(closed.dht_source_for_mesh(mesh).is_err());
+
+        let mut dual = fixture();
+        dual.created_at = Some(now);
+        dual.expires_at = Some(now + 100);
+        dual.public_dht = true;
+        let mesh6: SocketAddr = "[2001:db8::2]:4000".parse().unwrap();
+        let source6: SocketAddr = "[2001:db8::2]:4001".parse().unwrap();
+        dual.interfaces[0].addresses.push(mesh6.ip());
+        dual.allowed_endpoints.push(Endpoint {
+            host: LOCAL,
+            protocol: Protocol::Udp,
+            address: source6,
+        });
+        dual.listeners.push(Listener {
+            protocol: Protocol::Udp,
+            address: source6,
+            sources: vec![Source {
+                network: "2001:db8::".parse().unwrap(),
+                prefix: 32,
+            }],
+        });
+        assert_eq!(permit(&dual).dht_source_for_mesh(mesh6).unwrap(), source6);
     }
 
     #[test]
@@ -2087,9 +2142,9 @@ mod tests {
             }
             let permit = NativePermit::authorize(spec.clone(), &spec).unwrap();
             for (mesh, index) in [(first, 2), (second, if second_interface { 3 } else { 2 })] {
-                let source = permit.dht_source_for_mesh(mesh).unwrap();
-                assert_eq!(source, SocketAddrV4::new(*mesh.ip(), 4001));
-                assert_eq!(permit.check_bind(Protocol::Udp, SocketAddr::V4(source)).unwrap(), index);
+                let source = permit.dht_source_for_mesh(mesh.into()).unwrap();
+                assert_eq!(source, SocketAddr::V4(SocketAddrV4::new(*mesh.ip(), 4001)));
+                assert_eq!(permit.check_bind(Protocol::Udp, source).unwrap(), index);
             }
         }
     }
@@ -2502,6 +2557,13 @@ mod tests {
             ));
             assert_eq!(permit.check_discovery_endpoint(Protocol::Udp, public).is_ok(), peers);
             assert_eq!(permit.check_discovery_peer(Protocol::Udp, peer, public).is_ok(), peers);
+            let public6: SocketAddr = "[2001:4860:4860::8888]:6881".parse().unwrap();
+            assert!(permit.check_endpoint(Protocol::Udp, public6).is_err());
+            assert!(permit.check_peer(Protocol::Udp, peer, public6).is_err());
+            assert_eq!(permit.check_discovery_endpoint(Protocol::Udp, public6).is_ok(), peers);
+            assert_eq!(permit.check_discovery_peer(Protocol::Udp, peer, public6).is_ok(), peers);
+            assert!(permit.check_discovery_peer(Protocol::Udp, [99; 32], public6).is_err());
+            assert!(permit.check_discovery_peer(Protocol::Tcp, peer, public6).is_err());
             assert!(permit.check_discovery_peer(Protocol::Udp, [99; 32], public).is_err());
             assert!(permit.check_discovery_peer(Protocol::Udp, peer, assigned).is_ok());
             assert!(
@@ -2517,7 +2579,8 @@ mod tests {
                 "127.0.0.1:6881",
                 "192.0.2.1:6881",
                 "8.8.8.8:0",
-                "[2001:4860:4860::8888]:6881",
+                "[fc00::1]:6881",
+                "[2001:db8::1]:6881",
             ] {
                 let address: SocketAddr = text.parse().unwrap();
                 assert!(permit.check_endpoint(Protocol::Udp, address).is_err());
@@ -2525,7 +2588,7 @@ mod tests {
                 assert!(permit.check_discovery_endpoint(Protocol::Udp, address).is_err());
                 assert!(permit.check_discovery_peer(Protocol::Udp, peer, address).is_err());
                 if let SocketAddr::V4(address) = address {
-                    assert!(permit.check_public_dht_endpoint(address).is_err());
+                    assert!(permit.check_public_dht_endpoint(address.into()).is_err());
                 }
             }
             // Metadata checks never spend or reset the shared credits.
@@ -2799,16 +2862,17 @@ mod tests {
         let base = live(&isolated());
         for ip in ["11.0.0.1", "11.0.0.2", "11.0.0.3"] {
             for port in [6881, 6882, 6883] {
-                let address = format!("{ip}:{port}").parse().unwrap();
-                assert!(Topology::IsolatedDiscovery.dht_target(address));
-                assert!(!Topology::IsolatedDiscovery.peer_target(address));
+                let address: SocketAddrV4 = format!("{ip}:{port}").parse().unwrap();
+                assert!(Topology::IsolatedDiscovery.dht_target(address.into()));
+                assert!(!Topology::IsolatedDiscovery.peer_target(address.into()));
             }
             for port in [47817, 47819, 47821, 47900, 47915] {
-                let address = format!("{ip}:{port}").parse().unwrap();
-                assert!(Topology::IsolatedDiscovery.peer_target(address));
-                assert!(!Topology::IsolatedDiscovery.dht_target(address));
+                let address: SocketAddrV4 = format!("{ip}:{port}").parse().unwrap();
+                assert!(Topology::IsolatedDiscovery.peer_target(address.into()));
+                assert!(!Topology::IsolatedDiscovery.dht_target(address.into()));
             }
         }
+        assert!(!Topology::IsolatedDiscovery.peer_target("[2606:4700:4700::1111]:47900".parse().unwrap()));
         let peer = node_id(&[6; 32]);
         let reserved: SocketAddr = "11.0.0.1:47900".parse().unwrap();
         let dynamic: SocketAddr = "11.0.0.2:47915".parse().unwrap();

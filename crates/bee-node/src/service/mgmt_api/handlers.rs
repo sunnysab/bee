@@ -249,13 +249,15 @@ impl Dispatcher {
                 let relation = bee_core::peering::authorization::PeeringRelationId::from_bytes(
                     p.relation.ok_or(BAD)?.try_into().map_err(|_| BAD)?,
                 )?;
-                let socket = usize::try_from(p.socket.ok_or(BAD)?).map_err(|_| BAD)?;
+                let ipv4_socket = p.ipv4_socket.map(usize::try_from).transpose().map_err(|_| BAD)?;
+                let ipv6_socket = p.ipv6_socket.map(usize::try_from).transpose().map_err(|_| BAD)?;
                 let mode: bee_core::management::DhtMode =
                     wire::<crate::management_rpc::DhtModeName>(p.mode.ok_or(BAD)?)?.into();
                 let key_file = p.key_file.map(std::path::PathBuf::from);
                 let changed = node.peering_set_dht_binding(
                     relation,
-                    socket,
+                    ipv4_socket,
+                    ipv6_socket,
                     mode,
                     key_file,
                     p.key_generation,

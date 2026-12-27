@@ -135,7 +135,7 @@ pub(super) fn isolated_remote_candidates(spec: &Spec, topology: Topology) -> Res
         let SocketAddr::V4(address) = endpoint.address else {
             continue;
         };
-        if endpoint.protocol != Protocol::Udp || !topology.dht_target(address) {
+        if endpoint.protocol != Protocol::Udp || !topology.dht_target(address.into()) {
             continue;
         }
         if by_address.insert(address, endpoint.host).is_some() {

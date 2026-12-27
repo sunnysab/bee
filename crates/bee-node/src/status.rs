@@ -185,6 +185,36 @@ pub struct PeeringPurposeStatus {
     pub rules: u64,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeeringDhtFamilyStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<String>,
+    pub state: String,
+    pub effective_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
+    pub bootstrap_ready: bool,
+    pub has_announce_proof: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_in_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_lookup_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_lookup_age_ms: Option<u64>,
+    pub lookup_results: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_announce_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_announce_age_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub announced_external: Option<String>,
+    pub announce_renewals: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeeringDhtStatus {
     pub configured_mode: String,
@@ -192,21 +222,13 @@ pub struct PeeringDhtStatus {
     pub effective_mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_reason: Option<String>,
-    pub bootstrap_ready: bool,
-    pub has_announce_proof: bool,
     pub fixed_endpoints: u64,
     pub dht_candidates: u64,
     pub service_candidates: u64,
     pub confirmed_candidates: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_lookup_error: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_lookup_age_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_announce_error: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub announced_external: Option<String>,
-    pub announce_renewals: u64,
+    pub ipv4: PeeringDhtFamilyStatus,
+    pub ipv6: PeeringDhtFamilyStatus,
+    pub partial: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -274,7 +296,7 @@ pub struct ConnectivitySummary {
 #[serde(untagged)]
 pub enum DhtStatus {
     Unsupported(DhtUnsupported),
-    Available(DhtAvailable),
+    Available(Box<DhtAvailable>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -286,11 +308,32 @@ pub struct DhtUnsupported {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct DhtFamilyStatus {
+    pub source: Option<SocketAddr>,
+    pub local: Option<SocketAddr>,
+    pub generation: u64,
+    pub state: String,
+    pub retry_ms: Option<u64>,
+    pub sequence: u64,
+    pub hints_count: usize,
+    pub error: Option<String>,
+    pub announce_error: Option<String>,
+    pub last_attempt: Option<SocketAddr>,
+    pub last_published: Option<SocketAddr>,
+    pub querying: bool,
+    pub announce_retry_ms: Option<u64>,
+    pub permit_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DhtAvailable {
     pub enabled: bool,
     pub read_only: Option<bool>,
     pub cleanup_pending: bool,
-    pub local: Option<SocketAddrV4>,
+    pub ipv4: Option<DhtFamilyStatus>,
+    pub ipv6: Option<DhtFamilyStatus>,
+    pub partial: bool,
     pub announce_enabled: bool,
     pub sequence: Option<u64>,
     pub generation: Option<u64>,
@@ -790,7 +833,12 @@ pub(crate) fn path_metrics(node: &Node) -> Vec<PathMetricsRecord> {
         .collect()
 }
 
-pub(crate) fn diagnostics(node: &Node, now: u64, paths: &[ReadyTransport]) -> bee_core::Result<DiagnosticsStatus> {
+pub(crate) fn diagnostics(
+    node: &Node,
+    wall: u64,
+    now: u64,
+    paths: &[ReadyTransport],
+) -> bee_core::Result<DiagnosticsStatus> {
     let neighbors = node
         .transports
         .neighbors
@@ -858,18 +906,66 @@ pub(crate) fn diagnostics(node: &Node, now: u64, paths: &[ReadyTransport]) -> be
             }
         })
         .collect::<Vec<_>>();
-    let mut counts = BTreeMap::new();
+    // 用完整流绑定关联就绪路径，不能从截断后的列表或控制路由推断业务下一跳。
+    let bound: std::collections::BTreeSet<_> = node.mesh_flow_bindings().into_iter().map(|(_, path)| path).collect();
+    let mut by_peer = BTreeMap::new();
     for path in paths {
-        *counts.entry(path.peer).or_insert(0usize) += 1;
+        by_peer.entry(path.peer).or_insert_with(Vec::new).push(path);
     }
+    let (_, _, blocked, _, _) = node.policy_status();
     let reachable = node
         .trust
         .members
         .keys()
         .filter(|peer| **peer != node.id())
-        .map(|peer| ReachablePeerStatus {
-            peer: *peer,
-            active_paths: counts.get(peer).copied().unwrap_or_default(),
+        .map(|peer| {
+            let diagnostic = node.punch_diagnostic(*peer, wall, now);
+            let ready = by_peer.get(peer).map(Vec::as_slice).unwrap_or_default();
+            let mut hops: Vec<_> = ready
+                .iter()
+                .filter(|p| bound.contains(&p.path))
+                .map(|p| p.next_hop)
+                .collect();
+            hops.sort_unstable();
+            hops.dedup();
+            let direct = ready.iter().any(|p| p.next_hop == *peer);
+            let relay = ready.iter().any(|p| p.next_hop != *peer);
+            let path_reason = if blocked.contains(peer) {
+                "policy_blocked"
+            } else if hops.len() > 1 {
+                "multiple_flow_bindings"
+            } else if let Some(hop) = hops.first() {
+                let selected = ready
+                    .iter()
+                    .find(|p| bound.contains(&p.path))
+                    .expect("流绑定对应就绪路径");
+                let (_, route, _, fallback) = node.path_policy_status(selected, now);
+                fallback.unwrap_or(match (route, hop == peer, direct) {
+                    (Some("relay_only"), _, _) => "relay_only",
+                    (Some("direct_only"), _, _) => "direct_only",
+                    (Some("prefer_relay"), false, _) => "prefer_relay",
+                    (_, true, _) => "direct_flow_binding",
+                    (_, false, true) => "relay_flow_binding",
+                    (_, false, false) => "direct_unavailable",
+                })
+            } else {
+                match (direct, relay) {
+                    (false, false) => "no_ready_path",
+                    (true, false) => "direct_ready_unbound",
+                    (false, true) => "relay_ready_unbound",
+                    (true, true) => "multiple_ready_unbound",
+                }
+            };
+            ReachablePeerStatus {
+                peer: *peer,
+                active_paths: ready.len(),
+                helper: diagnostic.helper.map(Hex),
+                punch_stage: diagnostic.stage.into(),
+                punch_reason: diagnostic.reason.into(),
+                authentication: diagnostic.authentication.into(),
+                business_next_hops: hops.into_iter().map(Hex).collect(),
+                path_reason: path_reason.into(),
+            }
         })
         .collect::<Vec<_>>();
     Ok(DiagnosticsStatus {

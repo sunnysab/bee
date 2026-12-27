@@ -4,7 +4,7 @@ use bee_core::native::{ConnectionLease, Protocol};
 use bee_core::{Error, Result};
 use std::fmt;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::sync::{
     Arc,
@@ -51,7 +51,7 @@ impl IoStatus {
 pub(crate) struct NativeDhtIo {
     socket: UdpSocket,
     permit: HostPermit,
-    local: SocketAddrV4,
+    local: SocketAddr,
     _lease: ConnectionLease,
     status: Arc<IoStatus>,
 }
@@ -88,25 +88,41 @@ fn denied(_: Error) -> io::Error {
 }
 
 fn datagram_address(
-    address: &libc::sockaddr_in,
+    address: &libc::sockaddr_storage,
     length: libc::socklen_t,
     received: usize,
     capacity: usize,
-) -> io::Result<SocketAddrV4> {
-    if received > capacity
-        || length as usize != std::mem::size_of_val(address)
-        || address.sin_family as i32 != libc::AF_INET
-    {
+) -> io::Result<SocketAddr> {
+    if received > capacity {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "NATIVE_DHT_DATAGRAM"));
     }
-    Ok(SocketAddrV4::new(
-        Ipv4Addr::from(address.sin_addr.s_addr.to_ne_bytes()),
-        u16::from_be(address.sin_port),
-    ))
+    match address.ss_family as i32 {
+        libc::AF_INET if length as usize == std::mem::size_of::<libc::sockaddr_in>() => {
+            // SAFETY: sockaddr_storage has sufficient size and alignment for sockaddr_in.
+            let v4 = unsafe { &*(address as *const _ as *const libc::sockaddr_in) };
+            Ok(SocketAddrV4::new(
+                Ipv4Addr::from(v4.sin_addr.s_addr.to_ne_bytes()),
+                u16::from_be(v4.sin_port),
+            )
+            .into())
+        }
+        libc::AF_INET6 if length as usize == std::mem::size_of::<libc::sockaddr_in6>() => {
+            // SAFETY: sockaddr_storage has sufficient size and alignment for sockaddr_in6.
+            let v6 = unsafe { &*(address as *const _ as *const libc::sockaddr_in6) };
+            Ok(SocketAddrV6::new(
+                Ipv6Addr::from(v6.sin6_addr.s6_addr),
+                u16::from_be(v6.sin6_port),
+                u32::from_be(v6.sin6_flowinfo),
+                v6.sin6_scope_id,
+            )
+            .into())
+        }
+        _ => Err(io::Error::new(io::ErrorKind::InvalidData, "NATIVE_DHT_DATAGRAM")),
+    }
 }
 
 impl NativeDhtIo {
-    pub(crate) fn new(permit: HostPermit, local: SocketAddrV4, status: Arc<IoStatus>) -> Result<Self> {
+    pub(crate) fn new(permit: HostPermit, local: SocketAddr, status: Arc<IoStatus>) -> Result<Self> {
         permit.check()?;
         if !(permit.core().public_dht() || permit.core().isolated_dht_role())
             || local.port() == 0
@@ -114,10 +130,10 @@ impl NativeDhtIo {
         {
             return Err(Error::Invalid("NATIVE_DHT_SOURCE_DENIED"));
         }
-        permit.core().check_outbound_source(Protocol::Udp, local.into())?;
-        permit.core().check_bind(Protocol::Udp, local.into())?;
+        permit.core().check_outbound_source(Protocol::Udp, local)?;
+        permit.core().check_bind(Protocol::Udp, local)?;
         let lease = permit.core().acquire_connection()?;
-        let socket = super::bind_udp(&permit, local.into())?;
+        let socket = super::bind_udp(&permit, local)?;
         Ok(Self {
             socket,
             permit,
@@ -156,7 +172,7 @@ impl NativeDhtIo {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "NATIVE_DHT_FAILED"));
         }
         let actual = super::check_udp_socket(&self.permit, &self.socket).map_err(|e| self.fatal(e))?;
-        if actual != SocketAddr::V4(self.local) {
+        if actual != self.local {
             self.permit.close();
             self.status.fatal.store(true, Ordering::Release);
             return Err(io::Error::new(
@@ -177,8 +193,11 @@ impl mainline::DatagramIo for NativeDhtIo {
         self.check_local()
     }
 
-    fn check_target(&self, target: SocketAddrV4) -> io::Result<()> {
+    fn check_target(&self, target: SocketAddr) -> io::Result<()> {
         self.check_local()?;
+        if target.is_ipv4() != self.local.is_ipv4() {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "NATIVE_DHT_FAMILY"));
+        }
         self.permit.core().check_dht_endpoint(target).map_err(|e| {
             if classify_core(&e) == FailureKind::Target {
                 denied(e)
@@ -188,7 +207,7 @@ impl mainline::DatagramIo for NativeDhtIo {
         })
     }
 
-    fn send_to(&mut self, bytes: &[u8], target: SocketAddrV4) -> io::Result<usize> {
+    fn send_to(&mut self, bytes: &[u8], target: SocketAddr) -> io::Result<usize> {
         self.check_target(target)?;
         // Failed sends still spend attempt budget; this is not a physical-byte metric.
         self.permit
@@ -207,8 +226,8 @@ impl mainline::DatagramIo for NativeDhtIo {
 
     fn recv_from(&mut self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         let local = self.check_local()?;
-        // SAFETY: zero is a valid initial sockaddr_in; recvfrom fills the advertised bytes.
-        let mut address: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        // SAFETY: zero is a valid initial sockaddr_storage; recvfrom fills the advertised bytes.
+        let mut address: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
         let mut length = std::mem::size_of_val(&address) as libc::socklen_t;
         // SAFETY: the socket is live and nonblocking, and buffer, address and length are writable
         // for the lengths supplied; recvfrom does not retain their pointers.
@@ -218,7 +237,7 @@ impl mainline::DatagramIo for NativeDhtIo {
                 buffer.as_mut_ptr().cast(),
                 buffer.len(),
                 libc::MSG_TRUNC,
-                (&mut address as *mut libc::sockaddr_in).cast(),
+                (&mut address as *mut libc::sockaddr_storage).cast(),
                 &mut length,
             )
         };
@@ -239,9 +258,12 @@ impl mainline::DatagramIo for NativeDhtIo {
             .charge_control(1)
             .map_err(|e| self.charge_failure(e))?;
         let remote = datagram_address(&address, length, received, buffer.len())?;
+        if remote.is_ipv4() != local.is_ipv4() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "NATIVE_DHT_FAMILY"));
+        }
         self.permit
             .core()
-            .check_accept(Protocol::Udp, local, remote.into())
+            .check_accept(Protocol::Udp, local, remote)
             .map_err(|e| {
                 if classify_core(&e) == FailureKind::Target {
                     denied(e)
@@ -256,7 +278,7 @@ impl mainline::DatagramIo for NativeDhtIo {
                 self.fatal(e)
             }
         })?;
-        Ok((received, remote.into()))
+        Ok((received, remote))
     }
 }
 
@@ -321,8 +343,9 @@ mod tests {
     }
 
     #[test]
-    fn received_address_requires_ipv4_full_length_and_no_truncation() {
-        let address = libc::sockaddr_in {
+    fn received_address_requires_full_length_and_no_truncation() {
+        let mut address: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let v4 = libc::sockaddr_in {
             sin_family: libc::AF_INET as libc::sa_family_t,
             sin_port: 6881u16.to_be(),
             sin_addr: libc::in_addr {
@@ -330,7 +353,14 @@ mod tests {
             },
             sin_zero: [0; 8],
         };
-        let len = std::mem::size_of_val(&address) as libc::socklen_t;
+        // SAFETY: storage is sufficiently large and aligned.
+        unsafe {
+            std::ptr::write(
+                (&mut address as *mut libc::sockaddr_storage).cast::<libc::sockaddr_in>(),
+                v4,
+            )
+        };
+        let len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
         assert_eq!(
             datagram_address(&address, len, 8, 8).unwrap(),
             "11.0.0.1:6881".parse().unwrap()
@@ -338,7 +368,30 @@ mod tests {
         assert!(datagram_address(&address, len, 9, 8).is_err());
         assert!(datagram_address(&address, len - 1, 8, 8).is_err());
         let mut wrong = address;
-        wrong.sin_family = libc::AF_INET6 as libc::sa_family_t;
+        wrong.ss_family = libc::AF_INET6 as libc::sa_family_t;
         assert!(datagram_address(&wrong, len, 8, 8).is_err());
+        let v6 = libc::sockaddr_in6 {
+            sin6_family: libc::AF_INET6 as libc::sa_family_t,
+            sin6_port: 6882u16.to_be(),
+            sin6_flowinfo: 0,
+            sin6_addr: libc::in6_addr {
+                s6_addr: Ipv6Addr::LOCALHOST.octets(),
+            },
+            sin6_scope_id: 0,
+        };
+        // SAFETY: storage is sufficiently large and aligned.
+        unsafe {
+            std::ptr::write(
+                (&mut address as *mut libc::sockaddr_storage).cast::<libc::sockaddr_in6>(),
+                v6,
+            )
+        };
+        let len6 = std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
+        assert_eq!(
+            datagram_address(&address, len6, 8, 8).unwrap(),
+            "[::1]:6882".parse().unwrap()
+        );
+        assert!(datagram_address(&address, len6 - 1, 8, 8).is_err());
+        assert!(datagram_address(&address, len6, 9, 8).is_err());
     }
 }

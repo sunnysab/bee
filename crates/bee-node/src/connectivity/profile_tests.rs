@@ -74,7 +74,7 @@ impl Fixture {
             initialize: false,
         }
     }
-    fn profile(&self, alias: &str, bootstrap: Vec<SocketAddrV4>) -> NetworkProfile {
+    fn profile(&self, alias: &str, bootstrap: Vec<SocketAddr>) -> NetworkProfile {
         let (dir, host) = if alias == "a" { (&self.a, 2) } else { (&self.b, 3) };
         NetworkProfile {
             alias: alias.into(),
@@ -97,7 +97,7 @@ impl Fixture {
             seeds_file: dir.0.join("seeds"),
         }
     }
-    fn profiles(&self, bootstrap: Vec<SocketAddrV4>) -> Vec<NetworkProfile> {
+    fn profiles(&self, bootstrap: Vec<SocketAddr>) -> Vec<NetworkProfile> {
         vec![self.profile("a", bootstrap.clone()), self.profile("b", bootstrap)]
     }
 }
@@ -144,10 +144,10 @@ fn profiles_start_real_workers_and_authenticate_data() -> Result<()> {
     )?;
     assert_eq!(b.id(), f.b_id);
     let mesh = mesh_addr(&b)?;
-    let announcer = DhtBackend::open(*mesh.ip(), &bootstrap)?;
+    let announcer = DhtBackend::open((*mesh.ip()).into(), &bootstrap)?;
     settle();
     let _wan = announcer.lookup(f.key)?;
-    announcer.announce(f.key, mesh)?;
+    announcer.announce(f.key, mesh.into())?;
     announcer.close()?;
     let a = NetworkProfile::select("a", f.profiles(bootstrap))?.start(runtime.handle(), f.management("a"), WALL, 0)?;
     assert_eq!(a.id(), f.a_id);

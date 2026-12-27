@@ -25,7 +25,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{ErrorKind, Write},
-    net::{IpAddr, SocketAddr, SocketAddrV4, ToSocketAddrs},
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
@@ -252,10 +252,8 @@ impl Profile {
                 }
                 let mut parsed = Vec::with_capacity(values.len());
                 for value in values {
-                    if let Ok(endpoint) = value.parse::<SocketAddrV4>() {
-                        if !is_unicast_target(SocketAddr::V4(endpoint))
-                            || (loopback_only && !endpoint.ip().is_loopback())
-                        {
+                    if let Ok(endpoint) = value.parse::<SocketAddr>() {
+                        if !is_unicast_target(endpoint) || (loopback_only && !endpoint.ip().is_loopback()) {
                             return Err(Error::Rpc(RpcFailure::BadNetworkProfileDht));
                         }
                     } else if loopback_only || !valid_dht_name(value) {

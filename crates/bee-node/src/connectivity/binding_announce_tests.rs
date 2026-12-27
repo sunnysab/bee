@@ -162,14 +162,16 @@ fn owned_kernel_rule_invalidation_fences_frozen_node_announcements() -> Result<(
     let seed = b.id();
     let mut nodes = pair(a, b)?;
     let node = &mut nodes[0];
-    let own = mesh_addr(node)?;
+    let std::net::SocketAddr::V4(own) = mesh_addr(node)? else {
+        unreachable!("IPv4 映射")
+    };
     let mut rule = OwnedRule { installed: false };
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
         let answer = crate::connectivity::mapping::injected_discovery_watch(node, &runtime)?;
         crate::connectivity::mapping::tests::announced(&answer, own, own, Some(Duration::from_secs(120)));
         node.poll(crate::experiment::WALL, 0)?;
         node.enable_discovery(
-            announcing_config(&scratch, seed, vec![router.address()?]),
+            announcing_config(&scratch, seed, vec![router.address()?.into()]),
             runtime.handle(),
         )?;
         cycle_live(&runtime, &mut router, node)?;
@@ -204,10 +206,7 @@ fn owned_kernel_rule_invalidation_fences_frozen_node_announcements() -> Result<(
             policy: None,
         };
         assert!(old.current());
-        let permit_epoch = node
-            .discovery
-            .as_ref()
-            .expect("worker")
+        let permit_epoch = node.discovery.as_ref().expect("worker").families[0]
             .permit_epoch
             .load(std::sync::atomic::Ordering::Acquire);
         node.discovery.as_ref().expect("worker").test_cycle();
@@ -225,9 +224,7 @@ fn owned_kernel_rule_invalidation_fences_frozen_node_announcements() -> Result<(
             "live getter rejects without a Node tick"
         );
         assert_eq!(
-            node.discovery
-                .as_ref()
-                .expect("worker")
+            node.discovery.as_ref().expect("worker").families[0]
                 .permit_epoch
                 .load(std::sync::atomic::Ordering::Acquire),
             permit_epoch,
@@ -247,8 +244,8 @@ fn owned_kernel_rule_invalidation_fences_frozen_node_announcements() -> Result<(
         );
         // An independent real read proves loopback DHT still works; no fixture code sends a PUT.
         let found = runtime.block_on(async {
-            tokio::task::spawn_blocking(move || -> Result<Vec<SocketAddrV4>> {
-                let healthy = dht_client(&[server])?;
+            tokio::task::spawn_blocking(move || -> Result<Vec<SocketAddr>> {
+                let healthy = dht_client(&[server.into()])?;
                 let found = healthy.lookup(key);
                 let closed = healthy.close();
                 let found = found?;
@@ -258,7 +255,10 @@ fn owned_kernel_rule_invalidation_fences_frozen_node_announcements() -> Result<(
             .await
             .map_err(|_| Error::Invalid("BINDING_FIXTURE_HEALTH_JOIN"))?
         })?;
-        assert!(found.contains(&own), "the pre-event DHT record remains reachable");
+        assert!(
+            found.contains(&own.into()),
+            "the pre-event DHT record remains reachable"
+        );
         rule.remove()?;
         // The unsupported rule dump may have latched MAX. Neither deletion nor fresh validation
         // may revive this reader/approval; recovery explicitly replaces the stopped SDK owner.

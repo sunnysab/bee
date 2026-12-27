@@ -19,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const CONTROL_VERSION: u8 = 2;
+const CONTROL_VERSION: u8 = 3;
 const CONTROL_MAX_BYTES: usize = 1024 * 1024;
 
 #[derive(Default, Serialize, Deserialize)]
@@ -45,9 +45,11 @@ struct BootstrapEntry {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DhtBindingEntry {
     relation: String,
-    socket: u64,
+    ipv4_socket: Option<usize>,
+    ipv6_socket: Option<usize>,
     mode: String,
     key_file: PathBuf,
     key_generation: u64,
@@ -107,10 +109,7 @@ impl Node {
                 let relation = PeeringRelationId::from_bytes(
                     encoding::decode::<32>(&entry.relation).ok_or(Error::Invalid("PEERING_CONTROL_RELATION"))?,
                 )?;
-                let socket = usize::try_from(entry.socket).map_err(|_| Error::Invalid("PEERING_CONTROL_SOCKET"))?;
-                if socket >= crate::MAX_BIND_ADDRESSES {
-                    return Err(Error::Invalid("PEERING_CONTROL_SOCKET"));
-                }
+                super::endpoints::validate_dht_sockets(entry.ipv4_socket, entry.ipv6_socket)?;
                 let mode = match entry.mode.as_str() {
                     "off" => DhtMode::Off,
                     "lookup" => DhtMode::Lookup,
@@ -125,7 +124,8 @@ impl Node {
                 }
                 super::endpoints::validate_dht_bootstrap(&entry.bootstrap)?;
                 let binding = super::endpoints::RelationDhtBinding {
-                    socket,
+                    ipv4_socket: entry.ipv4_socket,
+                    ipv6_socket: entry.ipv6_socket,
                     mode,
                     key_file: entry.key_file.clone(),
                     key_generation: entry.key_generation,
@@ -227,7 +227,8 @@ impl Node {
         for (relation, binding) in &enforcement.relation_dht_bindings {
             store.dht.push(DhtBindingEntry {
                 relation: encoding::hex(&relation.bytes()),
-                socket: u64::try_from(binding.socket).map_err(|_| Error::Invalid("PEERING_CONTROL_SOCKET"))?,
+                ipv4_socket: binding.ipv4_socket,
+                ipv6_socket: binding.ipv6_socket,
                 mode: match binding.mode {
                     DhtMode::Off => "off",
                     DhtMode::Lookup => "lookup",
@@ -407,7 +408,8 @@ mod tests {
         assert!(
             node.peering_set_dht_binding(
                 relation,
-                0,
+                Some(0),
+                Some(1),
                 DhtMode::Lookup,
                 Some(key_file.clone()),
                 Some(7),
@@ -469,7 +471,8 @@ mod tests {
         assert_eq!(
             node.peering.enforcement.relation_dht_bindings.get(&relation),
             Some(&super::super::endpoints::RelationDhtBinding {
-                socket: 0,
+                ipv4_socket: Some(0),
+                ipv6_socket: Some(1),
                 mode: DhtMode::Lookup,
                 key_file,
                 key_generation: 7,

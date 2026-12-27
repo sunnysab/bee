@@ -51,7 +51,7 @@ struct Dht {
     secret_file: std::path::PathBuf,
     seeds_file: Option<std::path::PathBuf>,
     seed_ids: Option<Vec<crate::NodeId>>,
-    bootstrap: Vec<std::net::SocketAddrV4>,
+    bootstrap: Vec<std::net::SocketAddr>,
     bootstrap_names: Vec<String>,
     options: crate::connectivity::discovery::DhtOptions,
     announce: bool,
@@ -236,15 +236,12 @@ impl Config {
                     .map(|v| {
                         v.as_str()
                             .ok_or_else(bad)?
-                            .parse::<std::net::Ipv4Addr>()
+                            .parse::<std::net::IpAddr>()
                             .map_err(|_| bad())
                     })
                     .transpose()?;
-                if public_ip.is_some_and(|ip| {
-                    !bee_core::transport::is_unicast_target(std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
-                        ip, 1,
-                    )))
-                }) {
+                if public_ip.is_some_and(|ip| !bee_core::transport::is_unicast_target(std::net::SocketAddr::new(ip, 1)))
+                {
                     return Err(bad());
                 }
                 let public_endpoint = dht
@@ -253,9 +250,9 @@ impl Config {
                         let endpoint = value
                             .as_str()
                             .ok_or_else(bad)?
-                            .parse::<std::net::SocketAddrV4>()
+                            .parse::<std::net::SocketAddr>()
                             .map_err(|_| bad())?;
-                        if !bee_core::transport::is_unicast_target(endpoint.into()) {
+                        if !bee_core::transport::is_unicast_target(endpoint) {
                             return Err(bad());
                         }
                         Ok(endpoint)
@@ -278,8 +275,8 @@ impl Config {
                 let mut names = Vec::new();
                 for entry in bootstrap {
                     let entry = entry.as_str().ok_or_else(bad)?;
-                    if let Ok(address) = entry.parse::<std::net::SocketAddrV4>() {
-                        if !bee_core::transport::is_unicast_target(address.into()) {
+                    if let Ok(address) = entry.parse::<std::net::SocketAddr>() {
+                        if !bee_core::transport::is_unicast_target(address) {
                             return Err(bad());
                         }
                         literals.push(address);
@@ -588,18 +585,47 @@ pub(super) fn status(node: &mut Node, now: u64) -> ConnectivitySummary {
     #[cfg(feature = "connectivity-dht")]
     let dht = {
         let snapshot = node.discovery_diagnostics();
-        DhtStatus::Available(DhtAvailable {
+        let family = |ipv6| {
+            node.discovery_family_diagnostics(ipv6)
+                .map(|d| crate::status::DhtFamilyStatus {
+                    source: d.source,
+                    local: d.local,
+                    generation: d.generation,
+                    state: d.state.to_owned(),
+                    retry_ms: d.retry_ms,
+                    sequence: d.sequence,
+                    hints_count: d.hints_count,
+                    error: d.error.map(str::to_owned),
+                    announce_error: d.announce_error.map(str::to_owned),
+                    last_attempt: d.last_attempt,
+                    last_published: d.last_published,
+                    querying: d.querying,
+                    announce_retry_ms: d.announce_retry_ms,
+                    permit_ms: d.permit_ms,
+                })
+        };
+        let ipv4 = family(false);
+        let ipv6 = family(true);
+        let partial = ipv4.as_ref().zip(ipv6.as_ref()).is_some_and(|(v4, v6)| {
+            let ready = |f: &crate::status::DhtFamilyStatus| {
+                f.state == "running" && f.local.is_some() && f.error.is_none() && f.announce_error.is_none()
+            };
+            v4.state != "not_configured" && v6.state != "not_configured" && ready(v4) != ready(v6)
+        });
+        DhtStatus::Available(Box::new(DhtAvailable {
             enabled: node.discovery_enabled(),
             read_only: node.discovery_read_only(),
             cleanup_pending: node.discovery_cleanup_pending(),
-            local: node.discovery_local_addr(),
+            ipv4,
+            ipv6,
+            partial,
             announce_enabled: node.discovery_announce_enabled(),
             sequence: snapshot.as_ref().map(|s| s.sequence),
             generation: snapshot.as_ref().map(|s| s.generation),
             hints_count: snapshot.as_ref().map(|s| s.hints_count),
             last_error: snapshot.as_ref().and_then(|s| s.error).map(str::to_owned),
             last_announce_error: snapshot.as_ref().and_then(|s| s.announce_error).map(str::to_owned),
-        })
+        }))
     };
     #[cfg(not(feature = "connectivity-dht"))]
     let dht = DhtStatus::Unsupported(crate::status::DhtUnsupported {
@@ -842,7 +868,7 @@ mod tests {
         let dht = Config::parse(Some(&value))?.dht.unwrap();
         assert_eq!(
             dht.bootstrap,
-            routers.map(|addr| addr.parse::<std::net::SocketAddrV4>().unwrap())
+            routers.map(|addr| addr.parse::<std::net::SocketAddr>().unwrap())
         );
         assert!(dht.bootstrap_names.is_empty());
         assert!(dht.announce);
@@ -868,7 +894,7 @@ mod tests {
         assert!(parsed.bootstrap.is_empty());
         assert_eq!(parsed.options.read_only, Some(false));
         assert_eq!(parsed.options.listen_port, Some(6881));
-        assert_eq!(parsed.options.public_ip, Some(std::net::Ipv4Addr::LOCALHOST));
+        assert_eq!(parsed.options.public_ip, Some(std::net::Ipv4Addr::LOCALHOST.into()));
         for (key, bad_value) in [
             ("role", json!("client")),
             ("role", json!("server")),
@@ -905,15 +931,15 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
         crate::connectivity::DiscoverySecret::create(&secret, node.trust.network)?;
         let witness = std::net::UdpSocket::bind("127.0.0.1:0")?;
-        let SocketAddr::V4(witness_addr) = witness.local_addr()? else {
-            unreachable!("bound an IPv4 socket");
-        };
+        let witness_addr = witness.local_addr()?;
         let sample = |node: &mut Node, expected: Option<bool>| {
             let status = status(node, 0);
             let crate::status::DhtStatus::Available(dht) = &status.dht else {
                 panic!("DHT feature must be available in this test")
             };
             assert_eq!(dht.read_only, expected);
+            assert_eq!(dht.ipv4.is_some(), expected.is_some());
+            assert_eq!(dht.ipv6.is_some(), expected.is_some());
             let dht = serde_json::to_value(&status.dht).unwrap();
             assert!(dht.get("role").is_none());
             assert_eq!(node.discovery_read_only(), expected);
@@ -966,7 +992,7 @@ mod tests {
             Config::parse(Some(&named)).unwrap().dht.unwrap().bootstrap_names,
             ["example.invalid:6881"]
         );
-        for entry in ["example.invalid:0", ":6881", "example.invalid", "[::1]:6881"] {
+        for entry in ["example.invalid:0", ":6881", "example.invalid", "[::]:6881"] {
             named["dht"]["bootstrap"] = json!([entry]);
             assert!(Config::parse(Some(&named)).is_err(), "{entry}");
         }
@@ -983,7 +1009,7 @@ mod tests {
                 .to_string(),
             "8.8.8.8:4000"
         );
-        for invalid in ["0.0.0.0:4000", "8.8.8.8:0", "[::1]:4000", "invalid"] {
+        for invalid in ["0.0.0.0:4000", "8.8.8.8:0", "[::]:4000", "invalid"] {
             endpoint["dht"]["public_endpoint"] = json!(invalid);
             assert!(Config::parse(Some(&endpoint)).is_err(), "{invalid}");
         }

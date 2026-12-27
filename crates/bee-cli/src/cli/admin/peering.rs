@@ -72,7 +72,11 @@ pub(super) fn remove_bootstrap_endpoint(
 pub(super) fn set_dht(connection: crate::cli::endpoint::Connection, args: &mut Args<'_>) -> anyhow::Result<()> {
     let relation =
         crate::cli::decode(args.get("--relation")?).map_err(|error| CliError::invalid_input(super::BAD, error))?;
-    let socket = super::number::<u64>(args.get("--bind-socket")?)?;
+    let ipv4_socket = args.take("--ipv4-socket").map(super::number::<u64>).transpose()?;
+    let ipv6_socket = args.take("--ipv6-socket").map(super::number::<u64>).transpose()?;
+    if ipv4_socket == ipv6_socket {
+        return Err(bad().into());
+    }
     let mode = match args.get("--mode")? {
         "off" => bee::DhtMode::Off,
         "lookup" => bee::DhtMode::Lookup,
@@ -92,20 +96,31 @@ pub(super) fn set_dht(connection: crate::cli::endpoint::Connection, args: &mut A
     let key = args.take("--key");
     args.finish()?;
     let mut client = Client::connect(connection)?;
-    let result = client
-        .rpc
-        .peering()
-        .set_dht(relation, socket, mode, key_file, key_generation, &bootstrap, key)?;
+    let result = client.rpc.peering().set_dht(
+        relation,
+        ipv4_socket,
+        ipv6_socket,
+        mode,
+        key_file,
+        key_generation,
+        &bootstrap,
+        key,
+    )?;
     client.json = true;
     client.output_mutation(&Client::value(&result)?)
 }
 
 fn dht_bootstrap(entry: &str) -> bool {
+    if let Ok(addr) = entry.parse::<std::net::SocketAddrV6>() {
+        return addr.port() != 0 && addr.scope_id() == 0 && addr.ip().to_ipv4_mapped().is_none();
+    }
     let Some((host, port)) = entry.split_once(':') else {
         return false;
     };
     !host.is_empty()
-        && !host.chars().any(|c| c.is_whitespace() || c == ':' || c == '\0')
+        && !host
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, ':' | '\0' | '[' | ']'))
         && !port.is_empty()
         && !port.contains(':')
         && port.chars().all(|c| c.is_ascii_digit())
@@ -211,39 +226,9 @@ pub(super) fn status(connection: crate::cli::endpoint::Connection, args: &mut Ar
             number("remote_members"),
             number("peer_candidates"),
         )?;
-        let dht = get("dht");
-        let dht_text = |key: &str| {
-            dht.and_then(|value| value.get(key))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("-")
-        };
-        let dht_number = |key: &str| {
-            dht.and_then(|value| value.get(key))
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0)
-        };
-        let dht_flag = |key: &str| {
-            dht.and_then(|value| value.get(key))
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false)
-        };
-        writeln!(
-            out,
-            "  DHT  配置={} 本地={} 生效={} 固定入口={} DHT候选={} 已确认={} 服务候选={} 公告证明={}",
-            dht_text("configured_mode"),
-            dht_text("local_mode"),
-            dht_text("effective_mode"),
-            dht_number("fixed_endpoints"),
-            dht_number("dht_candidates"),
-            dht_number("confirmed_candidates"),
-            dht_number("service_candidates"),
-            if dht_flag("has_announce_proof") { "有" } else { "无" },
-        )?;
-        if let Some(reason) = dht
-            .and_then(|value| value.get("blocked_reason"))
-            .and_then(serde_json::Value::as_str)
-        {
-            writeln!(out, "    DHT 阻塞  {reason}")?;
+        if let Some(dht) = get("dht") {
+            let dht = serde_json::from_value(dht.clone()).map_err(|_| CliError::bad_response())?;
+            crate::inspect::show_relation_dht(&dht, "  ", &mut out)?;
         }
         writeln!(
             out,

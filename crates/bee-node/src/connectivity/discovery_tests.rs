@@ -24,7 +24,7 @@ use bee_core::{
 use mainline::Testnet;
 use std::{
     collections::BTreeSet,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{Ipv4Addr, SocketAddr},
     os::unix::fs::PermissionsExt,
     path::PathBuf,
     time::{Duration, Instant},
@@ -61,12 +61,12 @@ pub(super) fn protected_key(scratch: &Scratch, network: NetworkId) -> Result<[u8
 }
 
 /// One private three-node testnet; its bootstrap entries are literal loopback DHT routers.
-pub(super) fn testnet() -> (Testnet, Vec<SocketAddrV4>) {
+pub(super) fn testnet() -> (Testnet, Vec<SocketAddr>) {
     let testnet = Testnet::builder(3).build().expect("private testnet");
     let bootstrap = testnet
         .bootstrap
         .iter()
-        .map(|address| address.parse::<SocketAddrV4>().expect("literal bootstrap"))
+        .map(|address| address.parse::<SocketAddr>().expect("literal bootstrap"))
         .collect();
     (testnet, bootstrap)
 }
@@ -81,9 +81,9 @@ pub(super) fn pair(a: Identity, b: Identity) -> Result<Vec<Node>> {
         .collect()
 }
 
-pub(super) fn mesh_addr(node: &Node) -> Result<SocketAddrV4> {
+pub(super) fn mesh_addr(node: &Node) -> Result<SocketAddr> {
     match node.addresses()?.as_slice() {
-        [SocketAddr::V4(address)] => Ok(*address),
+        [address] => Ok(*address),
         _ => Err(Error::Invalid("DISCOVERY_FIXTURE_NOT_IPV4")),
     }
 }
@@ -228,7 +228,7 @@ fn sixty_four_duplicate_hints_keep_the_candidate_container_bounded() -> Result<(
     // replayed batch can neither grow the container past its existing bounds nor buy extra tries.
     let seed: [u8; 32] = [4; 32];
     let seeds = [seed];
-    let address: SocketAddrV4 = "127.0.0.9:4000".parse().expect("literal v4");
+    let address: SocketAddr = "127.0.0.9:4000".parse().expect("literal v4");
     let batch = Snapshot {
         sequence: 1,
         generation: 1,
@@ -264,13 +264,11 @@ fn sixty_four_duplicate_hints_keep_the_candidate_container_bounded() -> Result<(
     trust.add(own.public(), true, true);
     trust.add(forged.public(), true, true);
     let silent = std::net::UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))?;
-    let SocketAddr::V4(silent_address) = silent.local_addr()? else {
-        return Err(Error::Invalid("DISCOVERY_TEST_NOT_IPV4"));
-    };
+    let silent_address = silent.local_addr()?;
     let mut nodes = vec![Node::bind(own, trust, &[SocketAddr::from(([127, 0, 0, 1], 0))])?];
     let (mut started, mut refused) = (0, 0);
     for _ in 0..64 {
-        let attempt = nodes[0].begin_discovered_neighbor(forged_id, SocketAddr::V4(silent_address), WALL, 0);
+        let attempt = nodes[0].begin_discovered_neighbor(forged_id, silent_address, WALL, 0);
         match attempt {
             Ok(_) => started += 1,
             Err(Error::Invalid("HOP_HANDSHAKE_BUSY")) => refused += 1,
@@ -284,7 +282,7 @@ fn sixty_four_duplicate_hints_keep_the_candidate_container_bounded() -> Result<(
         "one placeholder, not one Neighbor"
     );
     let neighbor = &nodes[0].transports.neighbors[&forged_id];
-    assert!(neighbor.endpoints.contains(&SocketAddr::V4(silent_address)));
+    assert!(neighbor.endpoints.contains(&silent_address));
     assert!(neighbor.endpoints.len() <= REBIND_MAX_ENDPOINTS);
     assert!(neighbor.configured.is_empty() && neighbor.validated.is_empty());
     assert_eq!(nodes[0].session_engine.handshakes.len(), 1);
@@ -306,10 +304,10 @@ fn sixty_four_distinct_unknown_candidates_stay_bounded_and_unauthorized() -> Res
     // identity axis is the seed set, which production caps at `MAX_POLL_SEEDS`.
     let seeds: Vec<[u8; 32]> = (0..MAX_POLL_SEEDS as u8).map(|index| [0x40 + index; 32]).collect();
     // Four addresses per /24 across `MAX_PREFIXES` private /24s, all with distinct ports.
-    let candidates: Vec<SocketAddrV4> = (0..64u8)
+    let candidates: Vec<SocketAddr> = (0..64u8)
         .map(|index| {
-            SocketAddrV4::new(
-                Ipv4Addr::new(10, 20, index % MAX_PREFIXES as u8, 1),
+            SocketAddr::new(
+                Ipv4Addr::new(10, 20, index % MAX_PREFIXES as u8, 1).into(),
                 4_000 + u16::from(index),
             )
         })
@@ -416,7 +414,7 @@ fn a_full_container_and_a_full_prefix_table_refuse_new_entries_only() {
     let seeds = [[8u8; 32]];
     let mut admission = Admission::new();
     for index in 0..MAX_CONTAINER {
-        let address: SocketAddrV4 = format!("10.0.0.{}:1", index + 1).parse().expect("v4");
+        let address: SocketAddr = format!("10.0.0.{}:1", index + 1).parse().expect("v4");
         admission.attempts.insert(
             (seeds[0], address),
             Attempt {
@@ -436,7 +434,9 @@ fn a_full_container_and_a_full_prefix_table_refuse_new_entries_only() {
     // The prefix table is the only remaining bound for this half of the case.
     admission.attempts.clear();
     for index in 0..MAX_PREFIXES as u8 {
-        admission.prefixes.insert([198, 51, index], Prefix::new(0));
+        admission
+            .prefixes
+            .insert([0, 198, 51, index, 0, 0, 0, 0, 0], Prefix::new(0));
     }
     // A prefix the table never saw is refused instead of evicting a live bucket.
     let fresh = snapshot(2, 4, &["203.0.113.1:1"]);
@@ -450,11 +450,11 @@ fn a_full_container_and_a_full_prefix_table_refuse_new_entries_only() {
 fn stale_attempts_and_prefixes_are_swept_but_active_pairs_survive() {
     let seed = [0x51u8; 32];
     let mut admission = Admission::new();
-    let stale: SocketAddrV4 = "10.10.0.1:4000".parse().expect("v4");
-    let inflight: SocketAddrV4 = "10.11.0.1:4000".parse().expect("v4");
-    let authenticated: SocketAddrV4 = "10.12.0.1:4000".parse().expect("v4");
-    let backoff: SocketAddrV4 = "10.13.0.1:4000".parse().expect("v4");
-    let idle_prefix = [10, 14, 0];
+    let stale: SocketAddr = "10.10.0.1:4000".parse().expect("v4");
+    let inflight: SocketAddr = "10.11.0.1:4000".parse().expect("v4");
+    let authenticated: SocketAddr = "10.12.0.1:4000".parse().expect("v4");
+    let backoff: SocketAddr = "10.13.0.1:4000".parse().expect("v4");
+    let idle_prefix = [0, 10, 14, 0, 0, 0, 0, 0, 0];
     admission.attempts.insert(
         (seed, stale),
         Attempt {
@@ -487,24 +487,22 @@ fn stale_attempts_and_prefixes_are_swept_but_active_pairs_survive() {
         },
     );
     for address in [stale, inflight, authenticated, backoff] {
-        let octets = address.ip().octets();
         admission
             .prefixes
-            .insert([octets[0], octets[1], octets[2]], Prefix::new(0));
+            .insert(super::discovery::prefix_of(address), Prefix::new(0));
     }
     admission.prefixes.insert(idle_prefix, Prefix::new(0));
 
     let now = ATTEMPT_RETENTION_MS.max(PREFIX_RETENTION_MS) + 1;
     admission.sweep(now);
     assert!(!admission.attempts.contains_key(&(seed, stale)));
-    assert!(!admission.prefixes.contains_key(&[10, 10, 0]));
+    assert!(!admission.prefixes.contains_key(&[0, 10, 10, 0, 0, 0, 0, 0, 0]));
     assert!(!admission.prefixes.contains_key(&idle_prefix));
     // A live dial, an unexpired authentication and a pending backoff are not age-swept, and a
     // prefix with a retained attempt is kept even when its own last-use stamp is old.
     for address in [inflight, authenticated, backoff] {
-        let octets = address.ip().octets();
         assert!(admission.attempts.contains_key(&(seed, address)));
-        assert!(admission.prefixes.contains_key(&[octets[0], octets[1], octets[2]]));
+        assert!(admission.prefixes.contains_key(&super::discovery::prefix_of(address)));
     }
     assert_eq!(admission.attempts.len(), 3);
     assert_eq!(admission.prefixes.len(), 3);
@@ -526,7 +524,7 @@ fn stale_attempts_and_prefixes_are_swept_but_active_pairs_survive() {
 fn a_regressed_clock_cannot_shorten_or_refresh_a_record() {
     let first_seed = [0x52u8; 32];
     let second_seed = [0x53u8; 32];
-    let address: SocketAddrV4 = "10.20.0.1:4000".parse().expect("v4");
+    let address: SocketAddr = "10.20.0.1:4000".parse().expect("v4");
     let batch = snapshot(1, 1, &["10.20.0.1:4000"]);
     let mut admission = Admission::new();
     assert_eq!(admission.poll(&batch, &[first_seed], 1, 50_000).len(), 1);
@@ -555,8 +553,8 @@ fn a_regressed_clock_cannot_shorten_or_refresh_a_record() {
 #[test]
 fn a_transient_local_refusal_refunds_its_reserved_attempt_and_slot() {
     let seed = [0x54u8; 32];
-    let address: SocketAddrV4 = "10.30.0.1:4000".parse().expect("v4");
-    let prefix = [10, 30, 0];
+    let address: SocketAddr = "10.30.0.1:4000".parse().expect("v4");
+    let prefix = [0, 10, 30, 0, 0, 0, 0, 0, 0];
     let mut admission = Admission::new();
     let batch = snapshot(1, 1, &["10.30.0.1:4000"]);
     assert_eq!(admission.poll(&batch, &[seed], 1, 0), vec![(seed, address)]);
@@ -598,7 +596,7 @@ fn stale_tables_sweep_back_to_their_hard_capacity_and_live_records_hold_the_cap(
     let mut admission = Admission::new();
     let mut addresses = Vec::new();
     for index in 0..MAX_CONTAINER {
-        let address: SocketAddrV4 = format!(
+        let address: SocketAddr = format!(
             "10.{}.1.{}:1",
             40 + (index % MAX_PREFIXES) as u8,
             index / MAX_PREFIXES + 1
@@ -620,11 +618,10 @@ fn stale_tables_sweep_back_to_their_hard_capacity_and_live_records_hold_the_cap(
         };
         admission.attempts.insert((seed, address), attempt);
     }
-    for address in &addresses {
-        let octets = address.ip().octets();
+    for &address in &addresses {
         admission
             .prefixes
-            .insert([octets[0], octets[1], octets[2]], Prefix::new(0));
+            .insert(super::discovery::prefix_of(address), Prefix::new(0));
     }
     assert_eq!(admission.attempts.len(), MAX_CONTAINER);
     assert_eq!(admission.prefixes.len(), MAX_PREFIXES);
@@ -750,8 +747,13 @@ fn poll_until(timeout: Duration, mut ready: impl FnMut() -> Result<bool>) -> Res
     Ok(false)
 }
 
-fn announce_fixture(bootstrap: &[SocketAddrV4], key: [u8; 20], mesh: SocketAddrV4) -> Result<()> {
-    let announcer = DhtBackend::open(Ipv4Addr::LOCALHOST, bootstrap)?;
+fn announce_fixture(bootstrap: &[SocketAddr], key: [u8; 20], mesh: SocketAddr) -> Result<()> {
+    let local = if mesh.is_ipv6() {
+        std::net::Ipv6Addr::LOCALHOST.into()
+    } else {
+        Ipv4Addr::LOCALHOST.into()
+    };
+    let announcer = DhtBackend::open(local, bootstrap)?;
     // A completed lookup can still lack a WAN vote. Retry only that readiness refusal;
     // the backend must verify the mesh tuple before sending any announcement.
     let announced = poll_until(Duration::from_secs(10), || {
@@ -769,106 +771,140 @@ fn announce_fixture(bootstrap: &[SocketAddrV4], key: [u8; 20], mesh: SocketAddrV
 
 #[test]
 fn a_background_lookup_authenticates_the_seed_and_releases_its_port() -> Result<()> {
-    let scratch = Scratch::new()?;
-    let (_testnet, bootstrap) = testnet();
-    let (a, b) = (Identity::generate()?, Identity::generate()?);
-    let network = network_id(&a.public());
-    let b_id = b.id();
-    let key = protected_key(&scratch, network)?;
-    let mut nodes = pair(a, b)?;
-    let mesh = mesh_addr(&nodes[1])?;
-    assert!(nodes[0].transports.neighbors.is_empty() && nodes[0].path_runtime.routes.is_empty());
+    for (ipv6, dual) in [(false, false), (true, false), (true, true)] {
+        let scratch = Scratch::new()?;
+        let ip: std::net::IpAddr = if ipv6 {
+            std::net::Ipv6Addr::LOCALHOST.into()
+        } else {
+            Ipv4Addr::LOCALHOST.into()
+        };
+        let routers = Testnet::builder(3).bind_address(ip).build()?;
+        let mut bootstrap: Vec<SocketAddr> = routers.bootstrap.iter().map(|a| a.parse().unwrap()).collect();
+        let (a, b) = (Identity::generate()?, Identity::generate()?);
+        let network = network_id(&a.public());
+        let b_id = b.id();
+        let key = protected_key(&scratch, network)?;
+        let mut trust = Trust::new(network);
+        trust.add(a.public(), true, true);
+        trust.add(b.public(), true, true);
+        let mut binds = vec![SocketAddr::new(ip, 0)];
+        if dual {
+            binds.insert(0, SocketAddr::from(([127, 0, 0, 1], 0)));
+        }
+        let mut nodes = vec![
+            Node::bind(a, trust.clone(), &binds)?,
+            Node::bind(b, trust, &[SocketAddr::new(ip, 0)])?,
+        ];
+        let mesh = mesh_addr(&nodes[1])?;
+        assert!(nodes[0].transports.neighbors.is_empty() && nodes[0].path_runtime.routes.is_empty());
 
-    // The feature never announces; this fixture publishes B's real mesh tuple itself.
-    announce_fixture(&bootstrap, key, mesh)?;
+        // The feature never announces; this fixture publishes B's real mesh tuple itself.
+        announce_fixture(&bootstrap, key, mesh)?;
+        // 双栈时首选族没有目标记录，只有另一族能发现并认证该成员。
+        let extra = dual.then(testnet);
+        if let Some((_, addresses)) = &extra {
+            bootstrap.extend_from_slice(addresses);
+        }
 
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
-    let handle = runtime.handle().clone();
-    nodes[0].enable_discovery(
-        Config {
-            secret: scratch.record(),
-            seeds: vec![b_id],
-            bootstrap,
-            bootstrap_names: Vec::new(),
-            options: Default::default(),
-            source_socket: None,
-            announce: false,
-        },
-        &handle,
-    )?;
-    assert!(nodes[0].discovery_enabled());
-    // A holds the seed identity only: the address has to arrive from the worker.
-    assert!(nodes[0].transports.neighbors.is_empty());
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
+        let handle = runtime.handle().clone();
+        nodes[0].enable_discovery(
+            Config {
+                secret: scratch.record(),
+                seeds: vec![b_id],
+                bootstrap,
+                bootstrap_names: Vec::new(),
+                options: Default::default(),
+                source_socket: None,
+                announce: false,
+            },
+            &handle,
+        )?;
+        assert!(nodes[0].discovery_enabled());
+        // A holds the seed identity only: the address has to arrive from the worker.
+        assert!(nodes[0].transports.neighbors.is_empty());
 
-    let authenticated = poll_until(Duration::from_secs(25), || {
+        let authenticated = poll_until(Duration::from_secs(25), || {
+            pump(&mut nodes, 0)?;
+            Ok(nodes[0].neighbor_epoch(b_id).is_some())
+        })?;
+        assert!(
+            authenticated,
+            "the worker lookup never authenticated the seed: {:?}",
+            nodes[0].stats.last_drop
+        );
+        if dual {
+            assert!(nodes[0].discovery_local_addr().is_some_and(|a| a.is_ipv4()));
+            assert!(
+                nodes[0]
+                    .discovery_family_diagnostics(true)
+                    .and_then(|d| d.local)
+                    .is_some_and(|a| a.is_ipv6())
+            );
+        }
+        // The worker's real query is counted, and the answer that carried the peer lands in one of the
+        // fixed non-empty size buckets.
+        let counters = nodes[0].statistics_snapshot(WALL, 0);
+        assert!(
+            counters.counters[crate::telemetry::Counter::DhtLookupAttempts as usize] >= 1,
+            "a real lookup attempt is never invisible"
+        );
+        assert!(
+            counters.lookup_results[crate::telemetry::LookupSize::UpTo8 as usize..]
+                .iter()
+                .sum::<u64>()
+                >= 1,
+            "a lookup that returned the announced peer is counted in a non-empty bucket"
+        );
+        // Authentication never configures the discovered tuple.
+        assert!(nodes[0].transports.neighbors[&b_id].configured.is_empty());
+
+        session(&mut nodes, 0, 1, 0)?;
+        let route = path(&mut nodes, &[0, 1], 0)?;
+        let packet = ipv4(b"one background lookup, one authenticated neighbor");
+        nodes[0].send_ip(route, &packet, 8, None, 0)?;
         pump(&mut nodes, 0)?;
-        Ok(nodes[0].neighbor_epoch(b_id).is_some())
-    })?;
-    assert!(
-        authenticated,
-        "the worker lookup never authenticated the seed: {:?}",
-        nodes[0].stats.last_drop
-    );
-    // The worker's real query is counted, and the answer that carried the peer lands in one of the
-    // fixed non-empty size buckets.
-    let counters = nodes[0].statistics_snapshot(WALL, 0);
-    assert!(
-        counters.counters[crate::telemetry::Counter::DhtLookupAttempts as usize] >= 1,
-        "a real lookup attempt is never invisible"
-    );
-    assert!(
-        counters.lookup_results[crate::telemetry::LookupSize::UpTo8 as usize..]
-            .iter()
-            .sum::<u64>()
-            >= 1,
-        "a lookup that returned the announced peer is counted in a non-empty bucket"
-    );
-    // Authentication never configures the discovered tuple.
-    assert!(nodes[0].transports.neighbors[&b_id].configured.is_empty());
+        assert_eq!(nodes[1].receive_ip().map(|received| received.packet), Some(packet));
 
-    session(&mut nodes, 0, 1, 0)?;
-    let route = path(&mut nodes, &[0, 1], 0)?;
-    let packet = ipv4(b"one background lookup, one authenticated neighbor");
-    nodes[0].send_ip(route, &packet, 8, None, 0)?;
-    pump(&mut nodes, 0)?;
-    assert_eq!(nodes[1].receive_ip().map(|received| received.packet), Some(packet));
-
-    let socket = nodes[0]
-        .discovery_local_addr()
-        .ok_or(Error::Invalid("DISCOVERY_NO_SOCKET"))?;
-    // 更换 Mesh 源地址后，原 DHT 端口应在新后端开始查询前释放。
-    let next = std::net::UdpSocket::bind("127.0.0.2:0")?;
-    let local = next.local_addr()?.ip();
-    let attempts = counters.counters[crate::telemetry::Counter::DhtLookupAttempts as usize];
-    nodes[0].replace_direct_socket(0, next.into())?;
-    nodes[0].refresh_discovery_source();
-    nodes[0].discovery_tick(WALL, 0)?;
-    assert!(poll_until(Duration::from_secs(5), || {
-        let current = nodes[0].statistics_snapshot(WALL, 0);
-        Ok(nodes[0].discovery_local_addr().is_some_and(|addr| *addr.ip() == local)
-            && current.counters[crate::telemetry::Counter::DhtLookupAttempts as usize] > attempts)
-    })?);
-    assert!(std::net::UdpSocket::bind(SocketAddr::V4(socket)).is_ok());
-    let socket = nodes[0]
-        .discovery_local_addr()
-        .ok_or(Error::Invalid("DISCOVERY_NO_SOCKET"))?;
-    // The stop itself is synchronous: hints and the generation are withdrawn before the caller
-    // gets the ticket back, and the ticket borrows no Node, so business polling keeps running.
-    let cleanup = nodes[0].stop_discovery();
-    assert!(!nodes[0].discovery_enabled());
-    let before = nodes[0].stats.control_errors;
-    pump(&mut nodes, 0)?;
-    assert_eq!(
-        nodes[0].stats.control_errors, before,
-        "an ordinary close must not be reported as a failed one"
-    );
-    runtime.block_on(cleanup.wait())?;
-    assert!(!nodes[0].discovery_cleanup_pending());
-    assert!(nodes[0].discovery_local_addr().is_none());
-    // A confirmed close released the actor thread and its UDP port.
-    assert!(std::net::UdpSocket::bind(SocketAddr::V4(socket)).is_ok());
-    // Disabling twice is a no-op, never a second join.
-    assert!(runtime.block_on(nodes[0].disable_discovery()).is_ok());
+        let socket = nodes[0]
+            .discovery_local_addr()
+            .ok_or(Error::Invalid("DISCOVERY_NO_SOCKET"))?;
+        // 更换 Mesh 源地址后，原 DHT 端口应在新后端开始查询前释放。
+        if !ipv6 {
+            let next = std::net::UdpSocket::bind("127.0.0.2:0")?;
+            let local = next.local_addr()?.ip();
+            let attempts = counters.counters[crate::telemetry::Counter::DhtLookupAttempts as usize];
+            nodes[0].replace_direct_socket(0, next.into())?;
+            nodes[0].refresh_discovery_source();
+            nodes[0].discovery_tick(WALL, 0)?;
+            assert!(poll_until(Duration::from_secs(5), || {
+                let current = nodes[0].statistics_snapshot(WALL, 0);
+                Ok(nodes[0].discovery_local_addr().is_some_and(|addr| addr.ip() == local)
+                    && current.counters[crate::telemetry::Counter::DhtLookupAttempts as usize] > attempts)
+            })?);
+            assert!(std::net::UdpSocket::bind(socket).is_ok());
+        }
+        let socket = nodes[0]
+            .discovery_local_addr()
+            .ok_or(Error::Invalid("DISCOVERY_NO_SOCKET"))?;
+        // The stop itself is synchronous: hints and the generation are withdrawn before the caller
+        // gets the ticket back, and the ticket borrows no Node, so business polling keeps running.
+        let cleanup = nodes[0].stop_discovery();
+        assert!(!nodes[0].discovery_enabled());
+        let before = nodes[0].stats.control_errors;
+        pump(&mut nodes, 0)?;
+        assert_eq!(
+            nodes[0].stats.control_errors, before,
+            "an ordinary close must not be reported as a failed one"
+        );
+        runtime.block_on(cleanup.wait())?;
+        assert!(!nodes[0].discovery_cleanup_pending());
+        assert!(nodes[0].discovery_local_addr().is_none());
+        // A confirmed close released the actor thread and its UDP port.
+        assert!(std::net::UdpSocket::bind(socket).is_ok());
+        // Disabling twice is a no-op, never a second join.
+        assert!(runtime.block_on(nodes[0].disable_discovery()).is_ok());
+    }
     Ok(())
 }
 
@@ -1011,7 +1047,7 @@ fn an_unsupported_scope_and_a_bad_config_are_refused() -> Result<()> {
     let (a_id, b_id) = (a.id(), b.id());
     let _key = protected_key(&scratch, network)?;
     let mut nodes = pair(a, b)?;
-    let config = |seeds: Vec<[u8; 32]>, bootstrap: Vec<SocketAddrV4>| Config {
+    let config = |seeds: Vec<[u8; 32]>, bootstrap: Vec<SocketAddr>| Config {
         secret: scratch.record(),
         seeds,
         bootstrap,
@@ -1071,9 +1107,9 @@ fn unresolvable_bootstrap_name_is_explicit_and_leaves_a_known_peer_intact() -> R
     let _key = protected_key(&scratch, network_id(&a.public()))?;
     let mut nodes = pair(a, b)?;
     let (a_mesh, b_mesh) = (mesh_addr(&nodes[0])?, mesh_addr(&nodes[1])?);
-    nodes[0].add_peer(b_id, vec![SocketAddr::from(b_mesh)])?;
-    nodes[1].add_peer(a_id, vec![SocketAddr::from(a_mesh)])?;
-    nodes[0].begin_neighbor_at(b_id, SocketAddr::from(b_mesh), WALL, 0)?;
+    nodes[0].add_peer(b_id, vec![b_mesh])?;
+    nodes[1].add_peer(a_id, vec![a_mesh])?;
+    nodes[0].begin_neighbor_at(b_id, b_mesh, WALL, 0)?;
     pump(&mut nodes, 0)?;
     require_neighbor(&nodes, a_id, b_id)?;
     session(&mut nodes, 0, 1, 0)?;
@@ -1112,7 +1148,7 @@ fn unresolvable_bootstrap_name_is_explicit_and_leaves_a_known_peer_intact() -> R
     assert!(
         nodes[0].transports.neighbors[&b_id]
             .validated
-            .contains_key(&(0, SocketAddr::from(b_mesh)))
+            .contains_key(&(0, b_mesh))
     );
     runtime.block_on(nodes[0].disable_discovery())?;
     Ok(())

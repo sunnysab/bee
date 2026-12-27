@@ -119,12 +119,12 @@ fn owned_native_dht_socket_rejects_targets_then_sends_locally() -> Result<()> {
     receiver.set_read_timeout(Some(Duration::from_secs(2)))?;
     let source: SocketAddrV4 = "11.0.0.1:47821".parse().unwrap();
     let status = Arc::new(IoStatus::default());
-    let mut io = NativeDhtIo::new(permit.clone(), source, status.clone())?;
+    let mut io = NativeDhtIo::new(permit.clone(), source.into(), status.clone())?;
     assert!(io.check_target("11.0.0.2:47820".parse().unwrap()).is_err());
     assert!(io.check_target("192.0.2.1:6882".parse().unwrap()).is_err());
-    assert!(io.check_target(router).is_ok());
+    assert!(io.check_target(router.into()).is_ok());
     let payload = b"owned fixture transport";
-    assert_eq!(io.send_to(payload, router)?, payload.len());
+    assert_eq!(io.send_to(payload, router.into())?, payload.len());
     let mut buffer = [0; 64];
     let (received, actual) = receiver.recv_from(&mut buffer)?;
     assert_eq!(actual, SocketAddr::V4(source));
@@ -144,14 +144,14 @@ fn owned_native_dht_budget_recovers_after_refill() -> Result<()> {
     receiver.set_read_timeout(Some(Duration::from_secs(2)))?;
     let source: SocketAddrV4 = "11.0.0.1:47821".parse().unwrap();
     let status = Arc::new(IoStatus::default());
-    let mut io = NativeDhtIo::new(permit.clone(), source, status.clone())?;
+    let mut io = NativeDhtIo::new(permit.clone(), source.into(), status.clone())?;
     let clone = permit.clone();
     clone.core().charge_control(1)?;
     let depleted_at = Instant::now();
     let before = status.sample()?;
     let payload = b"owned refill transport";
     let error = io
-        .send_to(payload, router)
+        .send_to(payload, router.into())
         .expect_err("control budget must be exhausted");
     assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
     assert!(depleted_at.elapsed() < Duration::from_secs(1));
@@ -164,7 +164,7 @@ fn owned_native_dht_budget_recovers_after_refill() -> Result<()> {
     let bytes_depleted_at = Instant::now();
     let recovered_epoch = status.sample()?;
     std::thread::sleep(Duration::from_secs(1).saturating_sub(bytes_depleted_at.elapsed()));
-    assert_eq!(io.send_to(payload, router)?, payload.len());
+    assert_eq!(io.send_to(payload, router.into())?, payload.len());
     status.finish(recovered_epoch)?;
     let mut buffer = [0; 64];
     let (received, actual) = receiver.recv_from(&mut buffer)?;
@@ -221,7 +221,8 @@ fn owned_native_dht_lookup_filters_poison_and_releases_socket() -> Result<()> {
         .try_announce_peer(Id::from(key), Some(47819))
         .map_err(|_| Error::Invalid("NATIVE_TEST_POISON_ANNOUNCE"))?;
     let source: SocketAddrV4 = "11.0.0.1:47821".parse().unwrap();
-    let backend = super::DhtBackend::open_native_guarded(permit.clone(), source, &bootstrap, Arc::new(|| true))?;
+    let targets = bootstrap.map(Into::into);
+    let backend = super::DhtBackend::open_native_guarded(permit.clone(), source.into(), &targets, Arc::new(|| true))?;
     let found = backend.lookup(key)?;
     let (raw, zero, private, accepted) = backend
         .test_lookup_observation()
@@ -229,7 +230,11 @@ fn owned_native_dht_lookup_filters_poison_and_releases_socket() -> Result<()> {
     println!("native lookup raw={raw} zero={zero} private={private} accepted={accepted}");
     assert!(raw > 0 && private > 0 && accepted > 0);
     assert!(found.contains(&"11.0.0.3:47900".parse().unwrap()));
-    assert!(!found.iter().any(|address| address.ip().is_private()));
+    assert!(
+        !found
+            .iter()
+            .any(|address| matches!(address.ip(), std::net::IpAddr::V4(ip) if ip.is_private()))
+    );
     permit.close();
     assert!(backend.lookup(key).is_err());
     backend.close()?;
@@ -363,7 +368,7 @@ fn owned_native_node_worker_uses_healthy_management_and_cleans_up() -> Result<()
         .try_announce_peer(Id::from(key), Some(mesh.port()))
         .map_err(|_| Error::Invalid("NATIVE_TEST_ANNOUNCE"))?;
     let loaded = DiscoverySeeds::load(&file, spec.network_id, own_id)?;
-    let options = protected_seeds::config(&scratch, bootstrap.to_vec());
+    let options = protected_seeds::config(&scratch, bootstrap.iter().copied().map(Into::into).collect());
     let now = started.elapsed().as_millis() as u64;
     node.enable_discovery_with_seeds(loaded, options, runtime.handle(), WALL + now / 1000, now)?;
     assert_eq!(node.discovery_read_only(), Some(true));
@@ -382,7 +387,7 @@ fn owned_native_node_worker_uses_healthy_management_and_cleans_up() -> Result<()
     };
     assert_eq!(snapshot.error, None);
     assert_eq!(snapshot.announce_error, None);
-    assert!(snapshot.hints.contains(&mesh));
+    assert!(snapshot.hints.contains(&mesh.into()));
     let now = started.elapsed().as_millis() as u64;
     node.poll(WALL + now / 1000, now)?;
     let (generation, observed) = node
@@ -392,7 +397,7 @@ fn owned_native_node_worker_uses_healthy_management_and_cleans_up() -> Result<()
         .ok_or(Error::Invalid("NATIVE_TEST_NO_OBSERVATION"))?;
     assert!(observed.generation == generation && observed.sequence == snapshot.sequence);
     assert!(observed.observed.is_some());
-    assert!(node.discovery_local_addr() == Some(source));
+    assert!(node.discovery_local_addr() == Some(source.into()));
     assert!(
         node.transports.neighbors.is_empty()
             && node.path_runtime.routes.is_empty()

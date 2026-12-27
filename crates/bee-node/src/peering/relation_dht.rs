@@ -3,17 +3,19 @@
 //! 每条关系拥有独立的 DHT 后端实例和引导绑定；节点线程只提交配置与读取状态，
 //! 所有引导解析、查询、公告与关闭都在工作线程完成。密钥不进入 Debug、错误或状态。
 
-use crate::connectivity::dht::{DhtBackend, MAX_BOOTSTRAP};
+use crate::connectivity::{
+    dht::DhtBackend,
+    runtime::{self, close_backend},
+};
 use bee_core::{
-    DecodeError, DhtError, Error, NetworkId, Result, RpcFailure, management::DhtMode,
-    peering::authorization::PeeringRelationId, transport::is_unicast_target,
+    DecodeError, DhtError, Error, NetworkId, Result, management::DhtMode, peering::authorization::PeeringRelationId,
 };
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use std::{
     collections::{BTreeMap, VecDeque},
     io::Read,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs},
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
@@ -37,7 +39,6 @@ const RELATION_DHT_ANNOUNCE_BACKOFF_MS: u64 = 5_000;
 const RELATION_DHT_ANNOUNCE_BACKOFF_MAX_MS: u64 = 60_000;
 const RELATION_DHT_REFRESH_COALESCE_MS: u64 = 5_000;
 const RELATION_DHT_RESULTS_LIMIT: usize = 64;
-const RELATION_DHT_RETIRED_LIMIT: usize = 8;
 const RELATION_DHT_WORKER_LIMIT: usize = 16;
 
 const ENTRY_KEY_DOMAIN: &[u8] = b"bee-peering-entry-v1\0";
@@ -56,14 +57,14 @@ pub(crate) struct RelationDhtBindingConfig {
     pub(crate) relation: PeeringRelationId,
     pub(crate) socket: usize,
     pub(crate) socket_generation: u64,
-    pub(crate) local_ip: Ipv4Addr,
+    pub(crate) local_ip: IpAddr,
     pub(crate) local_network: NetworkId,
     pub(crate) remote_network: NetworkId,
     pub(crate) key: [u8; 32],
     pub(crate) key_generation: u64,
     pub(crate) lookup: bool,
     pub(crate) announce: bool,
-    pub(crate) announce_external: Option<SocketAddrV4>,
+    pub(crate) announce_external: Option<SocketAddr>,
     /// 节点采样时换算的证明绝对截止时刻；不参与绑定身份比较，随心跳更新。
     pub(crate) announce_deadline: Option<Instant>,
     pub(crate) bootstrap: Vec<String>,
@@ -72,7 +73,13 @@ pub(crate) struct RelationDhtBindingConfig {
     pub(crate) input_generation: u64,
 }
 
+pub(crate) type FamilyKey = (PeeringRelationId, bool);
+
 impl RelationDhtBindingConfig {
+    pub(crate) fn family_key(&self) -> FamilyKey {
+        (self.relation, self.local_ip.is_ipv6())
+    }
+
     /// 比较除公告证明截止时刻和输入代次外的绑定输入。
     pub(crate) fn same_identity(&self, other: &Self) -> bool {
         self.relation == other.relation
@@ -99,11 +106,11 @@ impl RelationDhtBindingConfig {
 /// 一次查询的结果；输入代次变化后不会被投递。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RelationLookupResult {
-    pub(crate) relation: PeeringRelationId,
+    pub(crate) relation: FamilyKey,
     pub(crate) input_generation: u64,
     pub(crate) key_generation: u64,
     pub(crate) socket_generation: u64,
-    pub(crate) addresses: Vec<SocketAddrV4>,
+    pub(crate) addresses: Vec<SocketAddr>,
     pub(crate) error: Option<&'static str>,
 }
 
@@ -136,8 +143,17 @@ pub(crate) struct RelationDhtEffective {
     pub(crate) announce_ready: bool,
     pub(crate) relation_generation: u64,
     pub(crate) policy_version: u64,
-    pub(crate) socket_generation: Option<u64>,
+    pub(crate) families: [Option<EffectiveFamily>; 2],
     pub(crate) input_generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EffectiveFamily {
+    pub(crate) socket: usize,
+    pub(crate) socket_generation: Option<u64>,
+    pub(crate) effective: DhtMode,
+    pub(crate) blocked_reason: Option<&'static str>,
+    pub(crate) generation: u64,
 }
 
 /// 一条待确认的 DHT 入口探测；`expires_at` 为 wall 秒。
@@ -154,6 +170,9 @@ pub(crate) struct EntryConfirmation {
 /// 状态快照；不包含密钥或完整发现索引。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RelationDhtStatus {
+    pub(crate) generation: u64,
+    pub(crate) local: Option<SocketAddr>,
+    pub(crate) retry_in_ms: Option<u64>,
     pub(crate) relation: PeeringRelationId,
     pub(crate) bootstrap_ready: bool,
     pub(crate) last_lookup_age_ms: Option<u64>,
@@ -161,7 +180,7 @@ pub(crate) struct RelationDhtStatus {
     pub(crate) lookup_results: u32,
     pub(crate) last_announce_age_ms: Option<u64>,
     pub(crate) last_announce_error: Option<&'static str>,
-    pub(crate) announced_external: Option<SocketAddrV4>,
+    pub(crate) announced_external: Option<SocketAddr>,
     pub(crate) announce_renewals: u32,
 }
 
@@ -220,7 +239,7 @@ struct ManagerShared {
 
 #[derive(Default)]
 struct ManagerState {
-    tasks: BTreeMap<PeeringRelationId, TaskHandle>,
+    tasks: BTreeMap<FamilyKey, TaskHandle>,
     retired: Vec<JoinHandle<()>>,
 }
 
@@ -230,7 +249,7 @@ struct TaskHandle {
 }
 
 struct TaskShared {
-    relation: PeeringRelationId,
+    relation: FamilyKey,
     instance: u64,
     epoch: Arc<AtomicU64>,
     stopping: Arc<AtomicBool>,
@@ -254,20 +273,23 @@ struct Report {
 
 #[derive(Default)]
 struct ReportState {
-    owners: BTreeMap<PeeringRelationId, u64>,
+    owners: BTreeMap<FamilyKey, u64>,
     results: VecDeque<RelationLookupResult>,
-    statuses: BTreeMap<PeeringRelationId, LiveStatus>,
+    statuses: BTreeMap<FamilyKey, LiveStatus>,
 }
 
 #[derive(Clone, Default)]
 struct LiveStatus {
+    generation: u64,
+    local: Option<SocketAddr>,
+    retry_at: Option<Instant>,
     bootstrap_ready: bool,
     last_lookup: Option<Instant>,
     last_lookup_error: Option<&'static str>,
     lookup_results: u32,
     last_announce: Option<Instant>,
     last_announce_error: Option<&'static str>,
-    announced_external: Option<SocketAddrV4>,
+    announced_external: Option<SocketAddr>,
     announce_renewals: u32,
 }
 
@@ -275,7 +297,7 @@ struct TaskSlot {
     config: RelationDhtBindingConfig,
     epoch: u64,
     backend: Option<Arc<DhtBackend>>,
-    bootstrap: Option<Vec<SocketAddrV4>>,
+    bootstrap: Option<Vec<SocketAddr>>,
     prepare_attempt: Option<Instant>,
     prepare_error: Option<&'static str>,
     next_lookup: Instant,
@@ -285,7 +307,7 @@ struct TaskSlot {
     next_announce: Option<Instant>,
     last_announce: Option<Instant>,
     last_announce_error: Option<&'static str>,
-    announced_external: Option<SocketAddrV4>,
+    announced_external: Option<SocketAddr>,
     announce_renewals: u32,
     announce_failures: u32,
     announce_permit: Arc<AtomicBool>,
@@ -384,15 +406,16 @@ impl RelationDht {
     }
 
     /// 提交当前绑定集合；返回因全节点工作线程配额而暂未启动的关系。
-    pub(crate) fn update(&self, configs: Vec<RelationDhtBindingConfig>) -> Result<Vec<PeeringRelationId>> {
+    pub(crate) fn update(&self, configs: Vec<RelationDhtBindingConfig>) -> Result<Vec<FamilyKey>> {
         if self.shared.stopping.load(Ordering::Acquire) {
             return Ok(Vec::new());
         }
-        let desired: BTreeMap<PeeringRelationId, RelationDhtBindingConfig> =
-            configs.into_iter().map(|config| (config.relation, config)).collect();
+        let desired: BTreeMap<FamilyKey, RelationDhtBindingConfig> = configs
+            .into_iter()
+            .map(|config| (config.family_key(), config))
+            .collect();
         let mut state = lock(&self.shared.tasks);
         let mut removed = Vec::new();
-        let mut changed = Vec::new();
         let mut blocked = Vec::new();
         let removed_keys: Vec<_> = state
             .tasks
@@ -414,7 +437,7 @@ impl RelationDht {
                 };
                 handle.task.wake.notify_all();
                 if let Some(backend) = backend {
-                    let _ = backend.request_stop();
+                    runtime::request_stop(&backend);
                 }
                 if let Some(thread) = handle.thread {
                     state.retired.push(thread);
@@ -427,7 +450,6 @@ impl RelationDht {
             match state.tasks.entry(relation) {
                 std::collections::btree_map::Entry::Occupied(mut occupied) => {
                     let handle = occupied.get_mut();
-                    let mut inputs_changed = false;
                     let mut updated = false;
                     let backend = {
                         let mut control = lock(&handle.task.state);
@@ -435,11 +457,7 @@ impl RelationDht {
                             None
                         } else {
                             updated = true;
-                            let next_identity_changed = control
-                                .config
-                                .as_ref()
-                                .is_none_or(|previous| !previous.same_identity(&config));
-                            inputs_changed = control
+                            let inputs_changed = control
                                 .config
                                 .as_ref()
                                 .is_none_or(|previous| !previous.same_inputs(&config));
@@ -452,24 +470,21 @@ impl RelationDht {
                                     handle.task.epoch.store(1, Ordering::Release);
                                 }
                                 control.refresh = false;
-                                if next_identity_changed {
-                                    control.backend.take()
-                                } else {
-                                    None
-                                }
+                                // 仍持有任务锁，新代次尚不能发布首批结果。
+                                let mut report = lock(&self.shared.report.state);
+                                report.results.retain(|result| result.relation != relation);
+                                report.statuses.remove(&relation);
+                                control.backend.take()
                             } else {
                                 None
                             }
                         }
                     };
                     if let Some(backend) = backend {
-                        let _ = backend.request_stop();
+                        runtime::request_stop(&backend);
                     }
                     if updated {
                         handle.task.wake.notify_all();
-                    }
-                    if inputs_changed {
-                        changed.push(relation);
                     }
                 }
                 std::collections::btree_map::Entry::Vacant(vacant) => {
@@ -531,16 +546,12 @@ impl RelationDht {
         }
         reap_finished(&mut state);
         drop(state);
-        if !removed.is_empty() || !changed.is_empty() {
+        if !removed.is_empty() {
             let mut report = lock(&self.shared.report.state);
             for relation in removed {
                 if report.owners.contains_key(&relation) {
                     report.owners.remove(&relation);
                 }
-                report.results.retain(|result| result.relation != relation);
-                report.statuses.remove(&relation);
-            }
-            for relation in changed {
                 report.results.retain(|result| result.relation != relation);
                 report.statuses.remove(&relation);
             }
@@ -553,7 +564,7 @@ impl RelationDht {
         report.results.drain(..).collect()
     }
 
-    pub(crate) fn statuses(&self) -> BTreeMap<PeeringRelationId, RelationDhtStatus> {
+    pub(crate) fn statuses(&self) -> BTreeMap<FamilyKey, RelationDhtStatus> {
         let report = lock(&self.shared.report.state);
         let now = Instant::now();
         let mut out = BTreeMap::new();
@@ -564,7 +575,10 @@ impl RelationDht {
             out.insert(
                 relation,
                 RelationDhtStatus {
-                    relation,
+                    relation: relation.0,
+                    generation: live.generation,
+                    local: live.local,
+                    retry_in_ms: live.retry_at.map(|at| age_ms(at, now)),
                     bootstrap_ready: live.bootstrap_ready,
                     last_lookup_age_ms: live.last_lookup.map(|at| age_ms(now, at)),
                     last_lookup_error: live.last_lookup_error,
@@ -584,11 +598,13 @@ impl RelationDht {
         if self.shared.stopping.load(Ordering::Acquire) {
             return;
         }
-        let task = lock(&self.shared.tasks)
+        let tasks: Vec<_> = lock(&self.shared.tasks)
             .tasks
-            .get(&relation)
-            .map(|handle| Arc::clone(&handle.task));
-        if let Some(task) = task {
+            .iter()
+            .filter(|((id, _), _)| *id == relation)
+            .map(|(_, handle)| Arc::clone(&handle.task))
+            .collect();
+        for task in tasks {
             let changed = {
                 let mut state = lock(&task.state);
                 if !state.stop && state.config.is_some() && !state.refresh {
@@ -607,11 +623,12 @@ impl RelationDht {
 
     pub(crate) fn stop(&mut self) {
         self.shared.stopping.store(true, Ordering::Release);
-        let handles: Vec<_> = {
+        let (handles, mut threads) = {
             let mut state = lock(&self.shared.tasks);
-            let handles = std::mem::take(&mut state.tasks).into_values().collect();
-            state.retired.clear();
-            handles
+            (
+                std::mem::take(&mut state.tasks).into_values(),
+                std::mem::take(&mut state.retired),
+            )
         };
         for handle in handles {
             handle.task.epoch.fetch_add(1, Ordering::AcqRel);
@@ -626,9 +643,12 @@ impl RelationDht {
             };
             handle.task.wake.notify_all();
             if let Some(backend) = backend {
-                let _ = backend.request_stop();
+                runtime::request_stop(&backend);
             }
-            drop(handle.thread);
+            threads.extend(handle.thread);
+        }
+        for thread in threads {
+            let _ = thread.join();
         }
         let mut report = lock(&self.shared.report.state);
         report.owners.clear();
@@ -651,7 +671,7 @@ fn age_ms(now: Instant, then: Instant) -> u64 {
     u64::try_from(now.saturating_duration_since(then).as_millis()).unwrap_or(u64::MAX)
 }
 
-/// 仅回收已结束线程；超过上限的句柄被分离，但线程仍持有配额，直至真正退出才归还。
+/// 运行期间仅回收已退出的线程；未退出的线程继续占用全节点配额，停止时统一等待。
 fn reap_finished(state: &mut ManagerState) {
     let mut keep = Vec::with_capacity(state.retired.len());
     for handle in state.retired.drain(..) {
@@ -661,9 +681,6 @@ fn reap_finished(state: &mut ManagerState) {
             keep.push(handle);
         }
     }
-    while keep.len() > RELATION_DHT_RETIRED_LIMIT {
-        keep.remove(0);
-    }
     state.retired = keep;
 }
 
@@ -671,9 +688,9 @@ fn task_active_epoch(task: &TaskShared, epoch: u64) -> bool {
     !task.stopping.load(Ordering::Acquire) && task.epoch.load(Ordering::Acquire) == epoch
 }
 
-fn publish_result(task: &TaskShared, result: RelationLookupResult) {
+fn publish_result(task: &TaskShared, epoch: u64, result: RelationLookupResult) {
     let mut report = lock(&task.report.state);
-    if report.owners.get(&task.relation).copied() != Some(task.instance) {
+    if !task_active_epoch(task, epoch) || report.owners.get(&task.relation).copied() != Some(task.instance) {
         return;
     }
     if report.results.len() >= RELATION_DHT_RESULTS_LIMIT {
@@ -684,12 +701,24 @@ fn publish_result(task: &TaskShared, result: RelationLookupResult) {
 
 fn sync_status(task: &TaskShared, slot: &TaskSlot) {
     let mut report = lock(&task.report.state);
-    if report.owners.get(&task.relation).copied() != Some(task.instance) {
+    if !task_active_epoch(task, slot.epoch) || report.owners.get(&task.relation).copied() != Some(task.instance) {
         return;
     }
     report.statuses.insert(
         task.relation,
         LiveStatus {
+            generation: slot.config.input_generation,
+            local: slot.backend.as_ref().map(|backend| backend.local_addr()),
+            retry_at: if slot.backend.is_none() {
+                slot.prepare_attempt
+                    .map(|at| at + Duration::from_millis(RELATION_DHT_RETRY_MS))
+            } else {
+                slot.last_lookup_error
+                    .map(|_| slot.next_lookup)
+                    .into_iter()
+                    .chain(slot.last_announce_error.and(slot.next_announce))
+                    .min()
+            },
             bootstrap_ready: slot.backend.is_some(),
             last_lookup: slot.last_lookup,
             last_lookup_error: slot.last_lookup_error,
@@ -820,7 +849,7 @@ fn prepare_task(task: &TaskShared, slot: &mut TaskSlot, epoch: u64) {
         return;
     }
     if slot.bootstrap.is_none() {
-        match resolve_bootstrap(&slot.config.bootstrap) {
+        match resolve_bootstrap(&slot.config.bootstrap, slot.config.local_ip) {
             Ok(bootstrap) => slot.bootstrap = Some(bootstrap),
             Err(error) => {
                 if !task_active_epoch(task, epoch) {
@@ -844,9 +873,19 @@ fn prepare_task(task: &TaskShared, slot: &mut TaskSlot, epoch: u64) {
     let Some(bootstrap) = slot.bootstrap.clone() else {
         return;
     };
-    match DhtBackend::open(slot.config.local_ip, &bootstrap) {
+    let active = Arc::clone(&task.epoch);
+    let stopping = Arc::clone(&task.stopping);
+    let guard = Arc::new(move || !stopping.load(Ordering::Acquire) && active.load(Ordering::Acquire) == epoch);
+    match runtime::open_direct(
+        slot.config.local_ip,
+        &bootstrap,
+        Default::default(),
+        None,
+        guard,
+        #[cfg(test)]
+        None,
+    ) {
         Ok(backend) => {
-            let backend = Arc::new(backend);
             if !task_active_epoch(task, epoch) {
                 close_backend(&backend);
                 return;
@@ -893,15 +932,6 @@ fn prepare_task(task: &TaskShared, slot: &mut TaskSlot, epoch: u64) {
     }
 }
 
-/// 提前查询未跨过原常规档期时保留原截止；否则视为已覆盖常规档，统一按完成后 10 秒。
-fn next_lookup_deadline(early: bool, scheduled: Instant, now: Instant) -> Instant {
-    if early && scheduled > now {
-        scheduled
-    } else {
-        now + Duration::from_millis(RELATION_DHT_LOOKUP_MS)
-    }
-}
-
 fn lookup_task(task: &TaskShared, slot: &mut TaskSlot, epoch: u64, early: bool) {
     if !slot.config.lookup || !key_valid(&slot.config) {
         return;
@@ -921,8 +951,9 @@ fn lookup_task(task: &TaskShared, slot: &mut TaskSlot, epoch: u64, early: bool) 
         slot.next_lookup = now + Duration::from_millis(RELATION_DHT_LOOKUP_MS);
         publish_result(
             task,
+            epoch,
             RelationLookupResult {
-                relation,
+                relation: task.relation,
                 input_generation,
                 key_generation,
                 socket_generation,
@@ -942,7 +973,7 @@ fn lookup_task(task: &TaskShared, slot: &mut TaskSlot, epoch: u64, early: bool) 
         return;
     }
     let key = relation_dht_key(&slot.config.key, relation, slot.config.remote_network, key_generation);
-    let outcome = backend.lookup(key);
+    let outcome = runtime::lookup(&backend, key, || task_active_epoch(task, epoch));
     if !task_active_epoch(task, epoch) {
         return;
     }
@@ -956,11 +987,17 @@ fn lookup_task(task: &TaskShared, slot: &mut TaskSlot, epoch: u64, early: bool) 
     };
     slot.last_lookup = Some(now);
     slot.last_lookup_error = error;
-    slot.next_lookup = next_lookup_deadline(early, slot.next_lookup, now);
+    slot.next_lookup = runtime::next_lookup_deadline(
+        early,
+        slot.next_lookup,
+        now,
+        Duration::from_millis(RELATION_DHT_LOOKUP_MS),
+    );
     publish_result(
         task,
+        epoch,
         RelationLookupResult {
-            relation,
+            relation: task.relation,
             input_generation,
             key_generation,
             socket_generation,
@@ -1068,9 +1105,8 @@ fn run_task(task: Arc<TaskShared>) {
             continue;
         };
         let now = Instant::now();
-        let replaced = slot
-            .as_ref()
-            .is_none_or(|current| !current.config.same_identity(&config));
+        // 两次更新可能恢复成相同配置，但旧后端已被取消，不能跨代复用。
+        let replaced = slot.as_ref().is_none_or(|current| current.epoch != epoch);
         if replaced {
             let previous = slot.take();
             if let Some(previous) = previous.as_ref() {
@@ -1088,23 +1124,6 @@ fn run_task(task: Arc<TaskShared>) {
             }
             slot = Some(TaskSlot::new(previous.as_ref(), config, epoch, now));
         } else if let Some(current) = slot.as_mut() {
-            if current.epoch != epoch {
-                current.epoch = epoch;
-                current.next_lookup = now;
-                current.last_lookup_error = None;
-                current.prepare_error = None;
-                current.announced_external = None;
-                current.announce_renewals = 0;
-                current.announce_failures = 0;
-                current.last_announce_error = None;
-                current.next_announce = if announce_configured_at(&config, now) {
-                    config
-                        .announce_deadline
-                        .map(|deadline| coalesce_due(now, current.last_announce, deadline))
-                } else {
-                    None
-                };
-            }
             apply_runtime_update(current, config, now);
         }
         let slot = slot.as_mut().expect("task slot initialized");
@@ -1149,11 +1168,6 @@ fn run_task(task: Arc<TaskShared>) {
     }
 }
 
-fn close_backend(backend: &Arc<DhtBackend>) {
-    let _ = backend.request_stop();
-    let _ = backend.close();
-}
-
 fn key_valid(config: &RelationDhtBindingConfig) -> bool {
     config.key.iter().any(|byte| *byte != 0)
 }
@@ -1170,7 +1184,7 @@ fn task_active(config: &RelationDhtBindingConfig) -> bool {
             || (config.announce && config.announce_external.is_some() && config.announce_deadline.is_some()))
 }
 
-fn resolve_bootstrap(entries: &[String]) -> Result<Vec<SocketAddrV4>> {
+fn resolve_bootstrap(entries: &[String], local_ip: IpAddr) -> Result<Vec<SocketAddr>> {
     let defaults;
     let source = if entries.is_empty() {
         defaults = mainline::DEFAULT_BOOTSTRAP_NODES
@@ -1181,55 +1195,8 @@ fn resolve_bootstrap(entries: &[String]) -> Result<Vec<SocketAddrV4>> {
     } else {
         entries
     };
-    if source.len() > MAX_BOOTSTRAP {
-        return Err(Error::Invalid("DHT_BOOTSTRAP_LIMIT"));
-    }
-    let mut resolved = Vec::new();
-    for entry in source {
-        let (host, port) = entry
-            .rsplit_once(':')
-            .ok_or(Error::Dht(DhtError::BootstrapUnresolved))?;
-        let port: u16 = port.parse().map_err(|_| Error::Dht(DhtError::BootstrapUnresolved))?;
-        if port == 0
-            || host.is_empty()
-            || host
-                .bytes()
-                .any(|byte| byte.is_ascii_whitespace() || byte == b':' || byte == 0)
-        {
-            return Err(Error::Dht(DhtError::BootstrapUnresolved));
-        }
-        let mut ips = Vec::new();
-        if let Ok(ip) = host.parse::<Ipv4Addr>() {
-            ips.push(ip);
-        } else {
-            for address in (host, port)
-                .to_socket_addrs()
-                .map_err(|_| Error::Dht(DhtError::BootstrapUnresolved))?
-            {
-                if let SocketAddr::V4(address) = address
-                    && !ips.contains(address.ip())
-                {
-                    ips.push(*address.ip());
-                }
-            }
-            if ips.is_empty() {
-                return Err(Error::Dht(DhtError::BootstrapUnresolved));
-            }
-        }
-        for ip in ips {
-            let address = SocketAddrV4::new(ip, port);
-            if !is_unicast_target(SocketAddr::V4(address)) {
-                return Err(Error::Rpc(RpcFailure::DhtBootstrapNotPermitted));
-            }
-            if !resolved.contains(&address) {
-                if resolved.len() >= MAX_BOOTSTRAP {
-                    return Err(Error::Invalid("DHT_BOOTSTRAP_LIMIT"));
-                }
-                resolved.push(address);
-            }
-        }
-    }
-    Ok(resolved)
+    let all = runtime::resolve_bootstrap(&[], source)?;
+    runtime::family_bootstrap(&all, local_ip)
 }
 
 fn error_code(error: &Error) -> &'static str {

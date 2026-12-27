@@ -14,7 +14,7 @@ use bee_core::{
 };
 use std::{
     collections::BTreeSet,
-    net::{Ipv4Addr, SocketAddr, UdpSocket},
+    net::{Ipv4Addr, UdpSocket},
     sync::atomic::Ordering,
     time::{Duration, Instant},
 };
@@ -58,14 +58,11 @@ fn private_dht_batch_stays_bounded_and_unauthorized() -> Result<()> {
         .collect::<std::io::Result<_>>()?;
     let candidates: BTreeSet<_> = sockets
         .iter()
-        .map(|socket| match socket.local_addr().expect("bound socket") {
-            SocketAddr::V4(address) => address,
-            SocketAddr::V6(_) => unreachable!("IPv4 bind"),
-        })
+        .map(|socket| socket.local_addr().expect("bound socket"))
         .collect();
     assert_eq!(candidates.len(), 16);
 
-    let announcer = DhtBackend::open(Ipv4Addr::LOCALHOST, &bootstrap)?;
+    let announcer = DhtBackend::open(Ipv4Addr::LOCALHOST.into(), &bootstrap)?;
     std::thread::sleep(Duration::from_secs(1));
     announcer.lookup(key)?;
     let mut announced = 0;
@@ -187,12 +184,12 @@ fn private_dht_batch_stays_bounded_and_unauthorized() -> Result<()> {
             .session_engine
             .handshakes
             .values()
-            .all(|handshake| handshake.address != Some(SocketAddr::V4(own)))
+            .all(|handshake| handshake.address != Some(own))
     );
     if let Some(neighbor) = nodes[0].transports.neighbors.get(&seed) {
         assert!(neighbor.configured.is_empty() && neighbor.validated.is_empty());
         assert!(neighbor.endpoints.len() <= REBIND_MAX_ENDPOINTS);
-        assert!(!neighbor.endpoints.contains(&SocketAddr::V4(own)));
+        assert!(!neighbor.endpoints.contains(&own));
     }
     assert!(nodes[0].neighbor_epoch(seed).is_none());
     assert!(nodes[0].session_epoch(seed).is_none());
@@ -235,7 +232,7 @@ fn private_dht_batch_stays_bounded_and_unauthorized() -> Result<()> {
     let own_scratch = Scratch::new()?;
     let own_key = protected_key(&own_scratch, network)?;
     assert!(own_key != key, "independent discovery keys");
-    let own_announcer = DhtBackend::open(Ipv4Addr::LOCALHOST, &bootstrap)?;
+    let own_announcer = DhtBackend::open(Ipv4Addr::LOCALHOST.into(), &bootstrap)?;
     std::thread::sleep(Duration::from_secs(1));
     own_announcer.lookup(own_key)?;
     std::thread::sleep(Duration::from_secs(1));
@@ -335,10 +332,8 @@ fn single_silent_hint_enforces_backoff_and_batch_ttl() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     let mut nodes = pair(a, b)?;
     let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
-    let SocketAddr::V4(address) = silent.local_addr()? else {
-        return Err(Error::Invalid("DISCOVERY_TEST_NOT_IPV4"));
-    };
-    let announcer = DhtBackend::open(Ipv4Addr::LOCALHOST, &bootstrap)?;
+    let address = silent.local_addr()?;
+    let announcer = DhtBackend::open(Ipv4Addr::LOCALHOST.into(), &bootstrap)?;
     std::thread::sleep(Duration::from_secs(1));
     announcer.lookup(key)?;
     std::thread::sleep(Duration::from_secs(1));
@@ -447,9 +442,7 @@ fn zero_port_is_filtered_from_actual_backend_lookup() -> Result<()> {
     let (testnet, bootstrap) = testnet();
     let key = bee_core::random::<20>()?;
     let target = mainline::Id::from(key);
-    testnet.nodes[0]
-        .try_announce_peer(target, Some(0))
-        .map_err(|_| Error::Invalid("ZERO_PORT_ANNOUNCE_FAILED"))?;
+    assert!(testnet.nodes[0].try_announce_peer(target, Some(0)).is_err());
     let raw = mainline::Dht::builder()
         .client_only()
         .bind_address(Ipv4Addr::LOCALHOST)
@@ -466,23 +459,24 @@ fn zero_port_is_filtered_from_actual_backend_lookup() -> Result<()> {
     status
         .recv()
         .map_err(|_| Error::Invalid("ZERO_PORT_RAW_STATUS_FAILED"))?;
-    assert!(raw_zero > 0, "raw SDK lookup did not receive loopback port zero");
+    assert_eq!(raw_zero, 0, "Mainline 不应返回端口为零的记录");
     raw.shutdown_timeout(Duration::from_secs(2))
         .map_err(|_| Error::Invalid("ZERO_PORT_RAW_CLOSE_FAILED"))?;
     // This fixture alone owns this loopback address. Other concurrent DHT fixtures prefer
     // 127.0.0.1:6881 and can take a released port before the immediate close assertion.
     let backend_ip = Ipv4Addr::new(127, 77, 0, 1);
-    let backend = DhtBackend::open(backend_ip, &bootstrap)?;
+    let backend = DhtBackend::open(backend_ip.into(), &bootstrap)?;
     std::thread::sleep(Duration::from_secs(1));
     assert!(backend.lookup(key)?.is_empty());
     let (raw_count, zero_count, _private_count, accepted) = backend
         .test_lookup_observation()
         .ok_or(Error::Invalid("ZERO_PORT_OBSERVATION_MISSING"))?;
-    assert!(raw_count >= zero_count && zero_count > 0);
+    assert_eq!(zero_count, 0);
+    assert_eq!(raw_count, 0);
     assert_eq!(accepted, 0);
     let local = backend.local_addr();
     backend.close()?;
-    assert_eq!(*local.ip(), backend_ip);
+    assert_eq!(local.ip(), backend_ip);
     let rebound =
         UdpSocket::bind(local).unwrap_or_else(|error| panic!("closed fixture DHT {local} cannot be rebound: {error}"));
     drop(rebound);
@@ -500,12 +494,10 @@ fn isolated_private_hint_is_filtered_by_loopback_backend() -> Result<()> {
     let private_ip = Ipv4Addr::new(10, 231, 0, 2);
     // The test never configures the host: binding fails if the owned alias is absent.
     let socket = UdpSocket::bind((private_ip, 0))?;
-    let SocketAddr::V4(address) = socket.local_addr()? else {
-        return Err(Error::Invalid("DISCOVERY_TEST_NOT_IPV4"));
-    };
+    let address = socket.local_addr()?;
     let (_testnet, bootstrap) = testnet();
     let key = bee_core::random::<20>()?;
-    let announcer = DhtBackend::open(private_ip, &bootstrap)?;
+    let announcer = DhtBackend::open(private_ip.into(), &bootstrap)?;
     std::thread::sleep(Duration::from_secs(1));
     announcer.lookup(key)?;
     std::thread::sleep(Duration::from_secs(1));
@@ -532,7 +524,7 @@ fn isolated_private_hint_is_filtered_by_loopback_backend() -> Result<()> {
     raw.shutdown_timeout(Duration::from_secs(2))
         .map_err(|_| Error::Invalid("PRIVATE_HINT_RAW_CLOSE_FAILED"))?;
 
-    let backend = DhtBackend::open(Ipv4Addr::LOCALHOST, &bootstrap)?;
+    let backend = DhtBackend::open(Ipv4Addr::LOCALHOST.into(), &bootstrap)?;
     std::thread::sleep(Duration::from_secs(1));
     assert!(backend.lookup(key)?.is_empty());
     let (raw_count, _zero_count, private_count, accepted) = backend

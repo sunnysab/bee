@@ -1323,7 +1323,7 @@ fn owned_tcp_dht_failure_preserves_and_restores_data() -> Result<()> {
                 DiscoveryConfig {
                     secret: scratch.record(),
                     seeds: vec![ids[1]],
-                    bootstrap,
+                    bootstrap: bootstrap.into_iter().map(std::net::SocketAddr::V4).collect(),
                     bootstrap_names: Vec::new(),
                     options: Default::default(),
                     source_socket: None,
@@ -1724,7 +1724,7 @@ fn owned_mapping_discovery_cycles_release_resources() -> Result<()> {
                 row["active_thread_details"] = json!(active_threads);
                 row["active_sockets"] = json!(active_sockets.len());
                 require(
-                    dht_local.ip() == &CLIENT && dht_local.port() != 0 && dht_local.port() != PORT_A,
+                    dht_local.ip() == CLIENT && dht_local.port() != 0 && dht_local.port() != PORT_A,
                     "LIFECYCLE_DHT_SOCKET_INVALID",
                 )?;
 
@@ -2131,7 +2131,8 @@ fn owned_second_egress_dht_wan_refuses_the_mapped_tuple_before_any_put() -> Resu
         )?;
         // The mesh socket keeps the single mesh default route; the DHT reaches WAN2 through the
         // per-destination route only, so the SDK's one-WAN rule is not weakened.
-        let backend = DhtBackend::open(CLIENT, &bootstrap)?;
+        let bootstrap = bootstrap.into_iter().map(SocketAddr::V4).collect::<Vec<_>>();
+        let backend = DhtBackend::open(CLIENT.into(), &bootstrap)?;
         super::super::settle();
         let mut nodes = vec![a];
         // Every fact is collected before the teardown, so a failed check can neither skip the
@@ -2197,7 +2198,7 @@ fn owned_second_egress_dht_wan_refuses_the_mapped_tuple_before_any_put() -> Resu
             facts["mapping_external"] = json!(observation.external.to_string());
             facts["mapping_reachability"] = json!("UNKNOWN");
             // `verify_announce` runs before the SDK PUT, so a refusal here is already the no-PUT path.
-            let refusal = match backend.announce(key, observation.external) {
+            let refusal = match backend.announce(key, observation.external.into()) {
                 Ok(()) => return Err(Error::Invalid("NETWORK_ANNOUNCE_ACCEPTED_WRONG_WAN")),
                 Err(Error::Invalid(code)) => code,
                 Err(error) => return Err(error),
@@ -2208,7 +2209,7 @@ fn owned_second_egress_dht_wan_refuses_the_mapped_tuple_before_any_put() -> Resu
             )?;
             facts["announce_refusal"] = json!(refusal);
             // A refused announce publishes nothing; this lookup is corroboration, not a wire capture.
-            let contains = backend.lookup(key)?.contains(&observation.external);
+            let contains = backend.lookup(key)?.contains(&observation.external.into());
             facts["lookup_contains_refused_tuple"] = json!(contains);
             // A tuple the lookup does not return is absence of evidence only: no wire capture exists,
             // so this field never claims that a PUT was seen or that none was sent.
@@ -2234,7 +2235,7 @@ fn owned_second_egress_dht_wan_refuses_the_mapped_tuple_before_any_put() -> Resu
                 require(Instant::now() < deadline, "NETWORK_DISCOVERY_NO_APPROVAL")?;
                 if let Some(approval) = nodes[0].discovery.as_ref().and_then(|d| d.test_approval()) {
                     require(
-                        approval.external == observation.external,
+                        approval.external == SocketAddr::V4(observation.external),
                         "NETWORK_DISCOVERY_WRONG_APPROVAL",
                     )?;
                     break approval;
@@ -2412,7 +2413,7 @@ fn owned_hard_nat_without_reachable_rendezvous_fails_explicitly() -> Result<()> 
         let seeds = DiscoverySeeds::load(&seeds_path, nodes[0].trust.network, a_id)?;
         // The one bootstrap entry is a client-LAN address no host of this run binds.
         let rendezvous = SocketAddrV4::new(RENDEZVOUS, PORT_RENDEZVOUS);
-        let mut options = super::super::protected_seeds::config(&scratch, vec![rendezvous]);
+        let mut options = super::super::protected_seeds::config(&scratch, vec![rendezvous.into()]);
         options.seeds = vec![b_id];
         let mut now = 0u64;
         let measured = (|| -> Result<()> {
@@ -2778,13 +2779,13 @@ fn owned_unauthenticated_ingress_to_the_bound_socket_is_rejected() -> Result<()>
 
 #[test]
 fn announce_gate_refuses_unknown_mismatched_and_unnumbered_wan_before_any_put() -> Result<()> {
-    let external = SocketAddrV4::new(WAN1, PORT_A);
+    let external = SocketAddr::new(WAN1.into(), PORT_A);
     let dht_port = 40000;
     // This fixture is a private testnet, so it is the lab backend (`private = true`) that may
     // announce its own private WAN. A production backend keeps the public-only rule below.
     let mesh = |ip| dht::ObservedWan {
         mesh: None,
-        public: Some(ip),
+        public: Some(std::net::IpAddr::V4(ip)),
     };
     assert!(matches!(
         verify_announce(dht::ObservedWan::default(), external, dht_port, true),
@@ -2803,12 +2804,7 @@ fn announce_gate_refuses_unknown_mismatched_and_unnumbered_wan_before_any_put() 
     // A CGNAT observation is a real answer, but it names a translated address no other node can
     // dial, so it is reported and never announced.
     assert!(matches!(
-        verify_announce(
-            mesh(WAN1),
-            SocketAddrV4::new(Ipv4Addr::new(100, 64, 0, 1), PORT_A),
-            dht_port,
-            true,
-        ),
+        verify_announce(mesh(WAN1), SocketAddr::from(([100, 64, 0, 1], PORT_A)), dht_port, true,),
         Err(Error::Dht(bee_core::DhtError::MeshAddressNotPermitted))
     ));
     // The DHT socket's own port is never borrowed, and an answer whose WAN differs is refused

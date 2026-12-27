@@ -350,7 +350,14 @@ impl Node {
                     (Some(endpoint), udp_arrival),
                     (peer_bench, peer_pmtu),
                     noise_precharged,
-                )?;
+                );
+                if neighbor_mode
+                    && let Payload::Signal { id, .. } | Payload::SessionReady { id, .. } = &e.payload
+                    && !self.session_engine.handshakes.contains_key(id)
+                {
+                    self.punch_auth_finished(e.origin, *id, Some(&result));
+                }
+                let result = result?;
                 #[cfg(target_os = "linux")]
                 if let Some((epoch, boot)) = capability {
                     self.multicast_neighbor(e.origin, epoch, boot);

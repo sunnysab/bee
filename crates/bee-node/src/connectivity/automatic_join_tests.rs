@@ -70,7 +70,7 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
     drop(DiscoverySecret::load(&b_files.record(), network)?);
     let (_testnet, bootstrap) = testnet();
     let mesh = mesh_addr(&nodes[1])?;
-    assert!(!bootstrap.contains(&mesh));
+    assert!(!bootstrap.contains(&mesh.into()));
     for node in &nodes {
         assert_eq!(node.member_count(), Some(1));
         assert!(node.authorized_config()?.member(&a_id, WALL).is_some());
@@ -117,7 +117,7 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
         let previous = discovery.test_batches().unwrap_or(0);
         discovery.test_cycle();
         wait_for_batch(&mut nodes, 1, previous, now)?;
-        if searcher.lookup(key)?.contains(&mesh) {
+        if searcher.lookup(key)?.contains(&mesh.into()) {
             published = true;
             break;
         }
@@ -142,7 +142,7 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
         .ok_or(Error::Invalid("AUTOMATIC_JOIN_NO_DHT_SOCKET"))?;
     assert_ne!(b_dht.port(), mesh.port());
     let seen = searcher.lookup(key)?;
-    assert!(seen.contains(&mesh));
+    assert!(seen.contains(&mesh.into()));
     assert!(!seen.contains(&b_dht));
 
     // No test code gives A the tuple just observed: its only input is a protected identity file
@@ -241,8 +241,8 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
     assert_eq!(nodes[1].member_count(), Some(2));
     let a_mesh = mesh_addr(&nodes[0])?;
     let seen = searcher.lookup(key)?;
-    assert!(seen.contains(&mesh));
-    assert!(!seen.contains(&a_mesh), "lookup-only A announced its socket");
+    assert!(seen.contains(&mesh.into()));
+    assert!(!seen.contains(&a_mesh.into()), "lookup-only A announced its socket");
     searcher.close()?;
 
     // Stop both real workers, join their actors, and release the real mapping owner on its runtime.

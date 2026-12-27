@@ -123,19 +123,22 @@ pub(super) fn command() -> Command {
                 required("--key-file", "FILE").help("32 字节原始会合密钥文件"),
                 option("--key", "KEY").allow_hyphen_values(true),
             ]),
-        connection(Command::new("set-dht").about("登记或更新跨网关系 DHT 本机绑定"))
-            .hide(true)
-            .args([
-                required("--relation", "HEX").help("关系 ID，64 位十六进制字符"),
-                required("--bind-socket", "N").help("socket：本机 UDP 绑定索引"),
-                required("--mode", "MODE").value_parser(["off", "lookup", "announce"]),
-                option("--key-file", "FILE").help("32 字节原始关系发现密钥文件"),
-                option("--key-generation", "N").help("关系发现密钥代次"),
-                option("--bootstrap", "ADDR")
-                    .action(clap::ArgAction::Append)
-                    .help("DHT 引导路由器 host:port，可重复"),
-                option("--key", "KEY").allow_hyphen_values(true),
-            ]),
+        connection(
+            Command::new("set-dht").about("替换关系 DHT 的完整绑定；至少指定一族，两族索引不能相同，off 也适用"),
+        )
+        .hide(true)
+        .args([
+            required("--relation", "HEX").help("关系 ID，64 位十六进制字符"),
+            option("--ipv4-socket", "N").help("本机 IPv4 UDP 绑定索引"),
+            option("--ipv6-socket", "N").help("本机 IPv6 UDP 绑定索引"),
+            required("--mode", "MODE").value_parser(["off", "lookup", "announce"]),
+            option("--key-file", "FILE").help("32 字节原始关系发现密钥文件"),
+            option("--key-generation", "N").help("关系发现密钥代次"),
+            option("--bootstrap", "ADDR")
+                .action(clap::ArgAction::Append)
+                .help("DHT 引导路由器 host:port，可重复"),
+            option("--key", "KEY").allow_hyphen_values(true),
+        ]),
         connection(Command::new("status").about("查看跨网关系、用途、材料、路径与缺失原因")).args([
             option("--relation", "HEX").help("只显示指定关系 ID"),
             option("--target", "IP").help("按目标地址投影首选路径"),

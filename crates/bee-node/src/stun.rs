@@ -208,7 +208,7 @@ impl Collector {
                 && fact.generation == generation
                 && fact.local_addr == local
                 && fact.expires_at > now.max(self.now)
-                && matches!(fact.external_addr, SocketAddr::V4(addr) if bee_core::native::public_dht_target(addr))
+                && matches!(fact.external_addr, SocketAddr::V4(addr) if bee_core::native::public_dht_target(addr.into()))
         })
     }
 

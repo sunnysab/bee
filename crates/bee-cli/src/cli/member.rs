@@ -22,9 +22,19 @@ use std::process::ExitCode;
 pub(super) struct Inspection {
     #[command(flatten)]
     control: Endpoint,
-    /// 输出单行 JSON。show 返回本地 status，stats 返回 bee.stats.v1
+    /// 输出单行 JSON。show 默认返回 status，指定成员时返回 member；stats 返回 bee.stats.v1
     #[arg(long)]
     json: bool,
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[derive(clap::Args)]
+pub(super) struct ShowInspection {
+    #[command(flatten)]
+    inspection: Inspection,
+    /// 成员名称或完整节点 ID
+    #[arg(value_name = "MEMBER")]
+    member: Option<String>,
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -54,7 +64,7 @@ pub(super) enum Command {
         json: bool,
     },
     /// 查看对端、路由和路径流量
-    Show(Inspection),
+    Show(ShowInspection),
     /// 查看进程启动以来的计数
     Stats(Inspection),
     Bench(crate::bench_cli::Args),
@@ -137,8 +147,14 @@ pub(super) fn run(command: Command) -> ExitCode {
         #[cfg(target_os = "linux")]
         Command::Connectivity(options) => options.connectivity(),
         Command::Stop { control, json } => control.with_member(|socket| super::endpoint::stop(&socket, json)),
-        Command::Show(Inspection { control, json }) => control.with_member(|socket| {
-            inspection_result("SHOW", inspect::show(&socket, json, &mut std::io::stdout().lock()))
+        Command::Show(ShowInspection {
+            inspection: Inspection { control, json },
+            member,
+        }) => control.with_member(|socket| {
+            inspection_result(
+                "SHOW",
+                inspect::show(&socket, member.as_deref(), json, &mut std::io::stdout().lock()),
+            )
         }),
         Command::Stats(Inspection { control, json }) => control.with_member(|socket| {
             inspection_result("STATS", inspect::stats(&socket, json, &mut std::io::stdout().lock()))

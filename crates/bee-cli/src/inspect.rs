@@ -22,6 +22,59 @@ use bee_node::metrics::PathMetrics;
 use serde::Serialize;
 use std::{collections::BTreeMap, io::Write, path::Path};
 
+pub(crate) fn show_relation_dht(
+    dht: &bee::PeeringDhtStatus,
+    indent: &str,
+    out: &mut impl Write,
+) -> std::io::Result<()> {
+    let flag = |value| if value { "是" } else { "否" };
+    let number = |value: Option<u64>| value.map_or_else(|| "-".to_owned(), |n| n.to_string());
+    writeln!(
+        out,
+        "{indent}DHT  配置={} 本地={} 生效={} 固定入口={} DHT候选={} 已确认={} 服务候选={} 部分可用={}",
+        dht.configured_mode,
+        dht.local_mode,
+        dht.effective_mode,
+        dht.fixed_endpoints,
+        dht.dht_candidates,
+        dht.confirmed_candidates,
+        dht.service_candidates,
+        flag(dht.partial)
+    )?;
+    if let Some(reason) = &dht.blocked_reason {
+        writeln!(out, "{indent}  DHT 阻塞  {reason}")?;
+    }
+    for (name, family) in [("IPv4", &dht.ipv4), ("IPv6", &dht.ipv6)] {
+        writeln!(
+            out,
+            "{indent}  {name}  状态={} 生效={} 绑定={} 来源={} 监听={} 公告证明={} 阻塞={}",
+            family.state,
+            family.effective_mode,
+            number(family.socket),
+            family.source.as_deref().unwrap_or("-"),
+            family.local.as_deref().unwrap_or("-"),
+            flag(family.has_announce_proof),
+            family.blocked_reason.as_deref().unwrap_or("-")
+        )?;
+        if family.socket.is_some() {
+            writeln!(
+                out,
+                "{indent}    引导就绪={} 重试(ms)={} 查询错误={} 查询距今(ms)={} 结果={} 公告错误={} 公告距今(ms)={} 公告地址={} 续期={}",
+                flag(family.bootstrap_ready),
+                number(family.retry_in_ms),
+                family.last_lookup_error.as_deref().unwrap_or("-"),
+                number(family.last_lookup_age_ms),
+                family.lookup_results,
+                family.last_announce_error.as_deref().unwrap_or("-"),
+                number(family.last_announce_age_ms),
+                family.announced_external.as_deref().unwrap_or("-"),
+                family.announce_renewals
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// 输出格式的固定版本；字段增删必须换版本。
 const SCHEMA: &str = "bee.stats.v1";
 /// 与 `status.path_metrics_transport_order`、`statistics.transport_order` 一致的顺序。
@@ -292,6 +345,7 @@ struct StatusView<'a> {
     paths: Vec<InstalledPath>,
     metrics: BTreeMap<String, Metrics>,
     neighbors: BTreeMap<String, Neighbor<'a>>,
+    blocked_peers: std::collections::BTreeSet<String>,
     names: BTreeMap<String, Option<String>>,
     governance_dns: Option<&'a GovernanceDnsStatus>,
     governance_names: BTreeMap<String, String>,
@@ -301,7 +355,7 @@ struct StatusView<'a> {
 }
 
 impl<'a> StatusView<'a> {
-    fn parse(status: &'a MemberStatus, code: &'static str) -> Result<Self> {
+    fn parse(status: &'a MemberStatus, code: &'static str, include_unreachable: bool) -> Result<Self> {
         let platform = PlatformStatus {
             kernel_endpoint: status.kernel_endpoint.clone(),
             kernel_relay: status.kernel_relay.clone(),
@@ -371,6 +425,45 @@ impl<'a> StatusView<'a> {
                 });
             }
         }
+        // 未建路径的成员仍可能有配置、邻居或打洞诊断。
+        let extra = status
+            .peers
+            .iter()
+            .map(|peer| &peer.node)
+            .chain(status.diagnostics.neighbors.iter().map(|neighbor| &neighbor.peer))
+            .chain(
+                governance_dns
+                    .into_iter()
+                    .flat_map(|dns| dns.members.iter().map(|member| &member.node)),
+            )
+            .chain(
+                status
+                    .connectivity
+                    .iter()
+                    .flat_map(|connectivity| connectivity.punch.iter().map(|round| &round.peer)),
+            )
+            .chain(status.connectivity.iter().flat_map(|connectivity| {
+                connectivity
+                    .punch_announcement_rejections
+                    .iter()
+                    .map(|event| &event.peer)
+            }))
+            .chain(
+                status
+                    .connectivity
+                    .iter()
+                    .flat_map(|connectivity| connectivity.direct_probe_events.iter().map(|event| &event.peer)),
+            );
+        for id in extra.filter(|_| include_unreachable) {
+            let node = hex_bytes(id);
+            if seen.insert(node.clone()) {
+                peers.push(PeerView {
+                    name: names.get(&node).cloned().flatten(),
+                    node,
+                    active_paths: None,
+                });
+            }
+        }
         let policy = match status.policy.as_str() {
             "direct" => "direct",
             "file" => "file",
@@ -391,6 +484,12 @@ impl<'a> StatusView<'a> {
             paths,
             metrics,
             neighbors,
+            blocked_peers: status
+                .scheduler
+                .blocked_peers
+                .iter()
+                .map(|peer| hex_bytes(&peer.0))
+                .collect(),
             names,
             governance_dns,
             governance_names,
@@ -505,10 +604,88 @@ struct StatusDocument<'a> {
     status: &'a MemberStatus,
 }
 
+pub(crate) fn member_diagnostic(peer: &bee::member_status::ReachablePeerStatus) -> String {
+    let helper = peer
+        .helper
+        .as_ref()
+        .map(|id| hex_bytes(&id.0))
+        .unwrap_or_else(|| "无记录".into());
+    let hops = if peer.business_next_hops.is_empty() {
+        "未见就绪流绑定".into()
+    } else {
+        peer.business_next_hops
+            .iter()
+            .map(|id| hex_bytes(&id.0))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    format!(
+        "协助者={helper} 探测阶段={} 探测原因={} 邻居认证={} 业务下一跳={hops} 路径原因={}",
+        peer.punch_stage.escape_debug(),
+        peer.punch_reason.escape_debug(),
+        peer.authentication.escape_debug(),
+        peer.path_reason.escape_debug()
+    )
+}
+
 /// JSON 交付本地 status 响应。相对时间只供文本展示，不额外写入机器输出。
-pub(crate) fn show(socket: &Path, json: bool, out: &mut impl Write) -> std::result::Result<(), Failure> {
+pub(crate) fn show(
+    socket: &Path,
+    member: Option<&str>,
+    json: bool,
+    out: &mut impl Write,
+) -> std::result::Result<(), Failure> {
     let status = status(socket)?;
-    let view = StatusView::parse(&status, "SHOW_BAD_STATUS")?;
+    let view = StatusView::parse(&status, "SHOW_BAD_STATUS", member.is_some())?;
+    if let Some(member) = member {
+        let mut matches = view.peers.iter().filter(|peer| {
+            peer.node.eq_ignore_ascii_case(member)
+                || peer.name.as_deref() == Some(member)
+                || view.governance_names.get(&peer.node).is_some_and(|name| name == member)
+        });
+        let peer = matches
+            .next()
+            .ok_or_else(|| Failure::from(invalid("SHOW_MEMBER_NOT_FOUND")))?;
+        if matches.next().is_some() {
+            return Err(Failure::from(invalid("SHOW_MEMBER_AMBIGUOUS")));
+        }
+        if json {
+            let id = &peer.node;
+            let connectivity = status.connectivity.as_ref();
+            let value = serde_json::json!({
+                "event": "member",
+                "node": id,
+                "name": peer.name,
+                "governance_name": view.governance_names.get(id),
+                "reachable": status.diagnostics.reachable.iter().find(|item| hex_bytes(&item.peer) == *id),
+                "neighbor": status.diagnostics.neighbors.iter().find(|item| hex_bytes(&item.peer) == *id),
+                "paths": status.scheduler.paths.iter().filter(|item| hex_bytes(&item.peer) == *id).collect::<Vec<_>>(),
+                "scheduler_paths_total": status.scheduler.paths_total,
+                "scheduler_path_report_limit": status.scheduler.path_report_limit,
+                "blocked": status.scheduler.blocked_peers.iter().any(|item| hex_bytes(&item.0) == *id),
+                "path_metrics": status.path_metrics.iter().filter(|item| status.scheduler.paths.iter().any(|path| hex_bytes(&path.peer) == *id && path.path == item.path)).collect::<Vec<_>>(),
+                "global_path_metrics_total": status.path_metrics_total,
+                "global_path_metrics_report_limit": status.path_metrics_report_limit,
+                "punch": connectivity.map(|c| c.punch.iter().filter(|item| hex_bytes(&item.peer) == *id).collect::<Vec<_>>()),
+                "punch_announcement_rejections": connectivity.map(|c| c.punch_announcement_rejections.iter().filter(|item| hex_bytes(&item.peer) == *id).collect::<Vec<_>>()),
+                "direct_probe_events": connectivity.map(|c| c.direct_probe_events.iter().filter(|item| hex_bytes(&item.peer) == *id).collect::<Vec<_>>()),
+            });
+            writeln!(out, "{value}").map_err(Error::from)?;
+        } else {
+            let monotonic = if view.paths.iter().any(|path| path.peer == peer.node) {
+                statistics_monotonic(socket)
+            } else {
+                None
+            };
+            let diagnostic = status
+                .diagnostics
+                .reachable
+                .iter()
+                .find(|item| hex_bytes(&item.peer) == peer.node);
+            display::show_selected(peer, &view, diagnostic, monotonic, out)?;
+        }
+        return Ok(());
+    }
     if json {
         let line = serde_json::to_string(&StatusDocument {
             event: "status",
@@ -532,7 +709,7 @@ pub(crate) fn show(socket: &Path, json: bool, out: &mut impl Write) -> std::resu
 pub(crate) fn stats(socket: &Path, json: bool, out: &mut impl Write) -> std::result::Result<(), Failure> {
     const BAD: &str = "STATS_BAD_STATUS";
     let status = status(socket)?;
-    let view = StatusView::parse(&status, BAD)?;
+    let view = StatusView::parse(&status, BAD, false)?;
     match statistics(socket) {
         Ok(statistics) => {
             let statistics = StatisticsView::parse(&statistics, BAD)?;

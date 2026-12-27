@@ -303,8 +303,8 @@ message PeeringRemoveBootstrapEndpointRequest {
 message PeeringSetDhtRequest {
   // @len 32
   optional bytes relation = 1;
-  // @json decimal
-  optional uint64 socket = 2;
+  reserved 2;
+  reserved "socket";
   optional DhtMode mode = 3;
   // @optional
   optional string key_file = 4;
@@ -312,6 +312,12 @@ message PeeringSetDhtRequest {
   // @json decimal
   optional uint64 key_generation = 5;
   repeated string bootstrap = 6;
+  // @optional
+  // @json decimal
+  optional uint64 ipv4_socket = 7;
+  // @optional
+  // @json decimal
+  optional uint64 ipv6_socket = 8;
 }
 
 message PeeringSetRendezvousEndpointRequest {

@@ -634,7 +634,7 @@ fn peering_delegation_and_bootstrap_are_authorized_journaled_writes() {
 
         let dht_lookup = json!({
             "relation": Hex(relation.bytes()),
-            "socket": "0",
+            "ipv4_socket": "0",
             "mode": "lookup",
             "key_file": "/secure/relation-discovery.key",
             "key_generation": "1",
@@ -659,7 +659,8 @@ fn peering_delegation_and_bootstrap_are_authorized_journaled_writes() {
             .relation_dht_bindings
             .get(&relation)
             .expect("dht binding");
-        assert_eq!(binding.socket, 0);
+        assert_eq!(binding.ipv4_socket, Some(0));
+        assert_eq!(binding.ipv6_socket, None);
         assert_eq!(binding.mode, bee_core::management::DhtMode::Lookup);
         assert_eq!(
             binding.key_file,
@@ -716,7 +717,7 @@ fn peering_delegation_and_bootstrap_are_authorized_journaled_writes() {
         assert_eq!(lookup["result"]["result"], configured["result"]);
         let dht_off = json!({
             "relation": Hex(relation.bytes()),
-            "socket": "0",
+            "ipv4_socket": "0",
             "mode": "off",
             "bootstrap": [],
         });
@@ -997,7 +998,7 @@ fn minimal_valid_params(method: &str) -> Value {
         }
         "peering.set_dht" => json!({
             "relation": Hex([1; 32]),
-            "socket": "0",
+            "ipv4_socket": "0",
             "mode": "off",
             "bootstrap": [],
         }),

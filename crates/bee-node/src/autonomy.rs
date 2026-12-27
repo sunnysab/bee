@@ -7,7 +7,7 @@ mod punch;
 mod query;
 mod reflection;
 mod tick;
-pub use punch::{PunchCandidateStatus, PunchStatus};
+pub use punch::{PunchCandidateStatus, PunchDiagnostic, PunchStatus};
 pub use reflection::BootstrapObservation;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use reflection::reflected_observation_refused;

@@ -25,7 +25,7 @@ use bee_core::{
 };
 #[cfg(feature = "connectivity-mapping")]
 use std::{
-    net::{Ipv4Addr, SocketAddrV4},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     time::{Duration, Instant},
 };
 
@@ -36,8 +36,8 @@ use bee_core::management::DhtMode;
 
 /// One private three-node testnet client the fixture uses to read what the worker published.
 #[cfg(feature = "connectivity-mapping")]
-fn dht_client(bootstrap: &[SocketAddrV4]) -> Result<DhtBackend> {
-    DhtBackend::open(Ipv4Addr::LOCALHOST, bootstrap)
+fn dht_client(bootstrap: &[SocketAddr]) -> Result<DhtBackend> {
+    DhtBackend::open(Ipv4Addr::LOCALHOST.into(), bootstrap)
 }
 
 #[cfg(feature = "connectivity-mapping")]
@@ -126,7 +126,7 @@ fn one_cycle(node: &mut Node) -> Result<()> {
 }
 
 #[cfg(feature = "connectivity-mapping")]
-fn announcing_config(scratch: &Scratch, seed: [u8; 32], bootstrap: Vec<SocketAddrV4>) -> Config {
+fn announcing_config(scratch: &Scratch, seed: [u8; 32], bootstrap: Vec<SocketAddr>) -> Config {
     Config {
         secret: scratch.record(),
         seeds: vec![seed],
@@ -378,7 +378,7 @@ fn changed_mapping_republishes_before_the_periodic_lookup_and_allows_cold_discov
         })
     };
     let worker = nodes[1].discovery.as_mut().unwrap();
-    worker.test_approve(old, None, 60_000)?;
+    worker.test_approve(old.into(), None, 60_000)?;
     assert!(
         published(&mut nodes[1], 1)?,
         "旧地址未发布：{:?}",
@@ -417,6 +417,13 @@ fn changed_mapping_republishes_before_the_periodic_lookup_and_allows_cold_discov
         nodes[0].stats.last_drop
     );
     assert!(nodes[0].transports.neighbors[&b_id].configured.is_empty());
+    // 公告换址后，只有业务包从真实路径交付才算恢复。
+    crate::experiment::session(&mut nodes, 0, 1, elapsed)?;
+    let path = crate::experiment::path(&mut nodes, &[0, 1], elapsed)?;
+    let packet = crate::experiment::ipv4(b"after endpoint change");
+    nodes[0].send_ip(path, &packet, 8, None, elapsed)?;
+    pump(&mut nodes, elapsed)?;
+    assert_eq!(nodes[1].receive_ip().map(|data| data.packet), Some(packet));
     for node in &mut nodes {
         runtime.block_on(node.stop_discovery().wait())?;
     }
@@ -435,7 +442,7 @@ fn no_forbidden_approval_is_ever_announced() -> Result<()> {
     let mut nodes = pair(a, b)?;
     let own = mesh_addr(&nodes[0])?;
     let hint = mesh_addr(&nodes[1])?;
-    let foreign: SocketAddrV4 = "127.0.0.2:41000".parse().expect("literal tuple");
+    let foreign: SocketAddr = "127.0.0.2:41000".parse().expect("literal tuple");
     let runtime = runtime()?;
     nodes[0].enable_discovery(announcing_config(&scratch, b_id, bootstrap.clone()), runtime.handle())?;
 
@@ -600,7 +607,7 @@ fn an_expired_rotation_window_is_never_announced() -> Result<()> {
 }
 
 #[cfg(feature = "connectivity-mapping")]
-fn candidate(external: SocketAddrV4, observed_ms: u64, deadline: u64) -> super::Candidate {
+fn candidate(external: SocketAddr, observed_ms: u64, deadline: u64) -> super::Candidate {
     super::Candidate {
         mapping_generation: 41,
         observed_ms,
@@ -620,7 +627,7 @@ fn refresh_worker_clock(discovery: &Discovery) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(3);
     // Don't send the wakeup in the same millisecond as the last sample.
     assert!(poll_until(deadline, || Ok(discovery.now_for_test() > previous))?);
-    assert!(discovery.control.try_send(super::Command::Revoke).is_ok());
+    assert!(discovery.families[0].control.try_send(super::Command::Revoke).is_ok());
     assert!(
         poll_until(deadline, || Ok(discovery.worker_clock() > Some(previous)))?,
         "worker did not publish its clock sample"
@@ -633,7 +640,7 @@ fn pause_next_lookup(node: &Node) -> (std::sync::mpsc::Receiver<()>, std::sync::
     let (entered, observed) = std::sync::mpsc::channel();
     let (release, gate) = std::sync::mpsc::channel();
     let discovery = node.discovery.as_ref().expect("worker");
-    let backend = super::lock(&discovery.backend)
+    let backend = super::lock(&discovery.families[0].backend)
         .as_ref()
         .cloned()
         .expect("opened backend");
@@ -663,12 +670,9 @@ fn frozen_and_slow_node_clocks_never_renew_a_queued_mapping_fact() -> Result<()>
             .discovery
             .as_mut()
             .expect("worker")
-            .approve(0, Some(fact.clone()), &mut window);
+            .approve(0, 0, Some(fact.clone()), &mut window);
         let first = window.as_ref().expect("converted").expires;
-        let (_, _, first_sample) = nodes[0]
-            .discovery
-            .as_ref()
-            .expect("worker")
+        let (_, _, first_sample) = nodes[0].discovery.as_ref().expect("worker").families[0]
             .approved
             .expect("first window has a live permit");
         let deadline = Instant::now() + CYCLE_TIMEOUT;
@@ -683,7 +687,7 @@ fn frozen_and_slow_node_clocks_never_renew_a_queued_mapping_fact() -> Result<()>
                 first_sample.saturating_sub(100).saturating_add(tick * 100),
                 super::Ordering::Release,
             );
-            discovery.approve(if slow { tick } else { 0 }, Some(fact.clone()), &mut window);
+            discovery.approve(0, if slow { tick } else { 0 }, Some(fact.clone()), &mut window);
             assert!(window.as_ref().expect("retained fact").expires <= first);
         }
         // Keep the lookup parked until the original production deadline, not a guessed delay.
@@ -691,7 +695,7 @@ fn frozen_and_slow_node_clocks_never_renew_a_queued_mapping_fact() -> Result<()>
         {
             let discovery = nodes[0].discovery.as_mut().expect("worker");
             discovery.revoke();
-            discovery.approve(0, Some(fact.clone()), &mut window);
+            discovery.approve(0, 0, Some(fact.clone()), &mut window);
             assert!(window.as_ref().expect("fact survives withdrawal").expires <= first);
         }
         release.send(()).expect("lookup still parked");
@@ -706,9 +710,12 @@ fn frozen_and_slow_node_clocks_never_renew_a_queued_mapping_fact() -> Result<()>
             let discovery = nodes[0].discovery.as_mut().expect("worker");
             discovery.withdraw();
             discovery.allow();
-            discovery.approve(0, Some(fact), &mut window);
+            discovery.approve(0, 0, Some(fact), &mut window);
             assert!(window.as_ref().expect("fact survives generations").expires <= first);
-            assert!(discovery.approved.is_none(), "an expired fact revived after withdrawal");
+            assert!(
+                discovery.families[0].approved.is_none(),
+                "an expired fact revived after withdrawal"
+            );
         }
         runtime.block_on(nodes[0].disable_discovery())?;
         searcher.close()?;
@@ -805,13 +812,15 @@ fn a_frozen_mapping_deadline_survives_production_stop_cleanup_and_enable() -> Re
     let testnet = mainline::Testnet::builder(1).build()?;
     let server = testnet.bootstrap[0].parse().expect("literal loopback router");
     let mut router = ObservedRouter::new(server)?;
-    let bootstrap = vec![router.address()?];
+    let bootstrap = vec![router.address()?.into()];
     let (a, b) = (Identity::generate()?, Identity::generate()?);
     let _key = protected_key(&scratch, network_id(&a.public()))?;
     let b_id = b.id();
     let mut nodes = pair(a, b)?;
     let node = &mut nodes[0];
-    let own = mesh_addr(node)?;
+    let SocketAddr::V4(own) = mesh_addr(node)? else {
+        unreachable!("IPv4 映射")
+    };
     let answer = crate::connectivity::mapping::injected_discovery_watch(node, &runtime)?;
     node.enable_discovery(announcing_config(&scratch, b_id, bootstrap.clone()), runtime.handle())?;
     router.cycle(node)?;
@@ -842,19 +851,18 @@ fn a_frozen_mapping_deadline_survives_production_stop_cleanup_and_enable() -> Re
     node.discovery_tick(crate::experiment::WALL, 0)?;
     let original = node.port_mapping_observation().expect("time-zero fact");
     assert_eq!(original.observed_ms, 0);
-    let first = node
-        .discovery_announcement_window
+    let first = node.discovery_announcement_windows[0]
         .as_ref()
         .expect("production conversion")
         .expires;
-    assert!(node.discovery.as_ref().expect("worker").approved.is_some());
+    assert!(node.discovery.as_ref().expect("worker").families[0].approved.is_some());
     assert!(Instant::now() < first, "the first finite window must be live");
     assert!(poll_until(Instant::now() + CYCLE_TIMEOUT, || {
         router.pump()?;
         Ok(Instant::now() >= first)
     })?);
     node.discovery_tick(crate::experiment::WALL, 0)?;
-    assert!(node.discovery.as_ref().expect("worker").approved.is_none());
+    assert!(node.discovery.as_ref().expect("worker").families[0].approved.is_none());
 
     let cleanup = node.stop_discovery();
     runtime.block_on(cleanup.wait())?;
@@ -867,8 +875,14 @@ fn a_frozen_mapping_deadline_survives_production_stop_cleanup_and_enable() -> Re
         // No new watch notification, no logical time advance, and the same observation survives.
         node.port_mapping_tick(0);
         node.discovery_tick(crate::experiment::WALL, 0)?;
-        assert!(node.discovery.as_ref().expect("worker").approved.is_none());
-        assert!(node.discovery_announcement_window.as_ref().expect("retained").expires <= first);
+        assert!(node.discovery.as_ref().expect("worker").families[0].approved.is_none());
+        assert!(
+            node.discovery_announcement_windows[0]
+                .as_ref()
+                .expect("retained")
+                .expires
+                <= first
+        );
         router.cycle_until(node, deadline)?;
     }
     let retained = node.port_mapping_observation().expect("unchanged mapping");
@@ -886,8 +900,14 @@ fn a_frozen_mapping_deadline_survives_production_stop_cleanup_and_enable() -> Re
     assert_eq!(renewed.generation, original.generation);
     assert_eq!(renewed.observed_ms, original.observed_ms);
     assert_eq!(renewed.external, original.external);
-    assert!(node.discovery.as_ref().expect("worker").approved.is_some());
-    assert!(node.discovery_announcement_window.as_ref().expect("new fact").expires > first);
+    assert!(node.discovery.as_ref().expect("worker").families[0].approved.is_some());
+    assert!(
+        node.discovery_announcement_windows[0]
+            .as_ref()
+            .expect("new fact")
+            .expires
+            > first
+    );
     let deadline = Instant::now() + Duration::from_secs(8);
     let put = poll_until(deadline, || {
         router.cycle_until(node, deadline)?;
@@ -912,10 +932,12 @@ fn dense_production_polls_keep_one_mapping_permit_and_dispatch_a_real_put() -> R
     let b_id = b.id();
     let mut nodes = pair(a, b)?;
     let node = &mut nodes[0];
-    let own = mesh_addr(node)?;
+    let SocketAddr::V4(own) = mesh_addr(node)? else {
+        unreachable!("IPv4 映射")
+    };
     let answer = crate::connectivity::mapping::injected_discovery_watch(node, &runtime)?;
     node.enable_discovery(
-        announcing_config(&scratch, b_id, vec![router.address()?]),
+        announcing_config(&scratch, b_id, vec![router.address()?.into()]),
         runtime.handle(),
     )?;
     router.cycle(node)?;
@@ -923,9 +945,9 @@ fn dense_production_polls_keep_one_mapping_permit_and_dispatch_a_real_put() -> R
     crate::connectivity::mapping::tests::announced(&answer, own, own, Some(Duration::from_secs(30)));
     node.poll(crate::experiment::WALL, 0)?;
     let discovery = node.discovery.as_ref().expect("worker");
-    let approved = discovery.approved.expect("production approval");
-    let epoch = discovery.permit_epoch.load(super::Ordering::Acquire);
-    let expires = node.discovery_announcement_window.as_ref().expect("window").expires;
+    let approved = discovery.families[0].approved.expect("production approval");
+    let epoch = discovery.families[0].permit_epoch.load(super::Ordering::Acquire);
+    let expires = node.discovery_announcement_windows[0].as_ref().expect("window").expires;
     let deadline = Instant::now() + CYCLE_TIMEOUT;
     let cycle = Cycle::start_until(node, deadline)?;
     entered
@@ -940,12 +962,12 @@ fn dense_production_polls_keep_one_mapping_permit_and_dispatch_a_real_put() -> R
         let discovery = node.discovery.as_ref().expect("worker");
         assert_eq!(discovery.worker_clock(), sample, "lookup must remain parked");
         assert!(
-            discovery.approved == Some(approved),
+            discovery.families[0].approved == Some(approved),
             "one fact changed its approval deadline"
         );
-        assert_eq!(discovery.permit_epoch.load(super::Ordering::Acquire), epoch);
+        assert_eq!(discovery.families[0].permit_epoch.load(super::Ordering::Acquire), epoch);
         assert!(
-            node.discovery_announcement_window.as_ref().expect("window").expires == expires,
+            node.discovery_announcement_windows[0].as_ref().expect("window").expires == expires,
             "one fact changed its absolute window"
         );
     }
@@ -983,10 +1005,12 @@ fn pending_mapping_revokes_the_inflight_permit_before_suspension_starts() -> Res
     let b_id = b.id();
     let mut nodes = pair(a, b)?;
     let node = &mut nodes[0];
-    let own = mesh_addr(node)?;
+    let SocketAddr::V4(own) = mesh_addr(node)? else {
+        unreachable!("IPv4 映射")
+    };
     let answer = crate::connectivity::mapping::injected_discovery_watch(node, &runtime)?;
     node.enable_discovery(
-        announcing_config(&scratch, b_id, vec![router.address()?]),
+        announcing_config(&scratch, b_id, vec![router.address()?.into()]),
         runtime.handle(),
     )?;
     router.cycle(node)?;
@@ -994,8 +1018,8 @@ fn pending_mapping_revokes_the_inflight_permit_before_suspension_starts() -> Res
     crate::connectivity::mapping::tests::announced(&answer, own, own, Some(Duration::from_secs(30)));
     node.poll(crate::experiment::WALL, 0)?;
     let discovery = node.discovery.as_ref().expect("worker");
-    assert!(discovery.approved.is_some());
-    let fence = discovery.permit_epoch.clone();
+    assert!(discovery.families[0].approved.is_some());
+    let fence = discovery.families[0].permit_epoch.clone();
     let previous = fence.load(super::Ordering::Acquire);
     let deadline = Instant::now() + CYCLE_TIMEOUT;
     let cycle = Cycle::start_until(node, deadline)?;
@@ -1038,7 +1062,7 @@ fn pending_mapping_revokes_the_inflight_permit_before_suspension_starts() -> Res
         ),
         Err(Error::PortMapping(bee_core::PortMappingError::AlreadyActive))
     ));
-    assert!(node.discovery.as_ref().expect("worker").approved.is_none());
+    assert!(node.discovery.as_ref().expect("worker").families[0].approved.is_none());
     assert!(node.discovery.as_ref().expect("worker").is_allowed());
     release.send(()).expect("lookup still parked");
     cycle.wait(node, deadline, || router.pump())?;
@@ -1086,33 +1110,33 @@ fn a_full_eight_item_queue_cannot_keep_a_revoked_or_replaced_tuple() -> Result<(
             let discovery = nodes[0].discovery.as_mut().expect("worker");
             // Queue the real approval only after the worker pauses; otherwise it could publish
             // the old tuple before the queue is full and the test withdraws that permission.
-            discovery.approve(0, Some(candidate(own, 0, 60_000)), &mut window);
-            assert!(discovery.queued, "approval occupies the first queue slot");
-            let (generation, external, expires) = discovery.approved.expect("host approval");
+            discovery.approve(0, 0, Some(candidate(own, 0, 60_000)), &mut window);
+            assert!(discovery.families[0].queued, "approval occupies the first queue slot");
+            let (generation, external, expires) = discovery.families[0].approved.expect("host approval");
             let stale = super::Approval {
                 generation,
                 external,
                 expires,
-                epoch: discovery.permit_epoch.load(super::Ordering::Acquire),
+                epoch: discovery.families[0].permit_epoch.load(super::Ordering::Acquire),
                 binding: Some(super::BindingFence::synthetic()),
             };
             for _ in 1..super::CONTROL_QUEUE {
                 assert!(
-                    discovery
+                    discovery.families[0]
                         .control
                         .try_send(super::Command::Approve(stale.clone()))
                         .is_ok()
                 );
             }
             assert!(matches!(
-                discovery.control.try_send(super::Command::Approve(stale)),
+                discovery.families[0].control.try_send(super::Command::Approve(stale)),
                 Err(super::TrySendError::Full(_))
             ));
             if action == "replace" {
-                let changed = SocketAddrV4::new(*own.ip(), if own.port() == 41000 { 41001 } else { 41000 });
-                discovery.approve(1, Some(candidate(changed, 1, 60_000)), &mut window);
+                let changed = SocketAddr::new(own.ip(), if own.port() == 41000 { 41001 } else { 41000 });
+                discovery.approve(0, 1, Some(candidate(changed, 1, 60_000)), &mut window);
             } else if action == "revoke" {
-                discovery.approve(1, None, &mut window);
+                discovery.approve(0, 1, None, &mut window);
             }
             assert!(discovery.is_allowed(), "announcement changes must not stop lookup");
         }

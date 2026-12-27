@@ -122,32 +122,60 @@ message PeeringPurposeStatus {
   optional uint64 rules = 6;
 }
 
+message PeeringDhtFamilyStatus {
+  // @optional
+  // @json null
+  optional uint64 socket = 1;
+  // @optional
+  // @json null
+  optional string source = 2;
+  // @optional
+  // @json null
+  optional string local = 3;
+  optional string state = 4;
+  optional string effective_mode = 5;
+  // @optional
+  // @json null
+  optional string blocked_reason = 6;
+  optional bool bootstrap_ready = 7;
+  optional bool has_announce_proof = 8;
+  // @optional
+  // @json null
+  optional uint64 retry_in_ms = 9;
+  // @optional
+  // @json null
+  optional string last_lookup_error = 10;
+  // @optional
+  // @json null
+  optional uint64 last_lookup_age_ms = 11;
+  optional uint64 lookup_results = 12;
+  // @optional
+  // @json null
+  optional string last_announce_error = 13;
+  // @optional
+  // @json null
+  optional uint64 last_announce_age_ms = 14;
+  // @optional
+  // @json null
+  optional string announced_external = 15;
+  optional uint64 announce_renewals = 16;
+}
+
 message PeeringDhtStatus {
+  reserved 5, 6, 11 to 15;
   optional string configured_mode = 1;
   optional string local_mode = 2;
   optional string effective_mode = 3;
   // @optional
   // @json null
   optional string blocked_reason = 4;
-  optional bool bootstrap_ready = 5;
-  optional bool has_announce_proof = 6;
   optional uint64 fixed_endpoints = 7;
   optional uint64 dht_candidates = 8;
   optional uint64 service_candidates = 9;
   optional uint64 confirmed_candidates = 10;
-  // @optional
-  // @json null
-  optional string last_lookup_error = 11;
-  // @optional
-  // @json null
-  optional uint64 last_lookup_age_ms = 12;
-  // @optional
-  // @json null
-  optional string last_announce_error = 13;
-  // @optional
-  // @json null
-  optional string announced_external = 14;
-  optional uint64 announce_renewals = 15;
+  optional PeeringDhtFamilyStatus ipv4 = 16;
+  optional PeeringDhtFamilyStatus ipv6 = 17;
+  optional bool partial = 18;
 }
 
 message PeeringRelationStatus {
@@ -192,15 +220,48 @@ message DhtUnsupported {
   optional bool feature_available = 2;
 }
 
+message DhtFamilyStatus {
+  // @optional
+  // @json null
+  optional string source = 1;
+  // @optional
+  // @json null
+  optional string local = 2;
+  optional uint64 generation = 3;
+  optional string state = 4;
+  // @optional
+  // @json null
+  optional uint64 retry_ms = 5;
+  optional uint64 sequence = 6;
+  optional uint64 hints_count = 7;
+  // @optional
+  // @json null
+  optional string error = 8;
+  // @optional
+  // @json null
+  optional string announce_error = 9;
+  // @optional
+  // @json null
+  optional string last_attempt = 10;
+  // @optional
+  // @json null
+  optional string last_published = 11;
+  optional bool querying = 12;
+  // @optional
+  // @json null
+  optional uint64 announce_retry_ms = 13;
+  // @optional
+  // @json null
+  optional uint64 permit_ms = 14;
+}
+
 message DhtAvailable {
   optional bool enabled = 1;
   // @optional
   // @json null
   optional bool read_only = 2;
   optional bool cleanup_pending = 3;
-  // @optional
-  // @json null
-  optional string local = 4;
+  reserved 4, 11, 12;
   optional bool announce_enabled = 5;
   // @optional
   // @json null
@@ -217,6 +278,13 @@ message DhtAvailable {
   // @optional
   // @json null
   optional string last_announce_error = 10;
+  // @optional
+  // @json null
+  optional DhtFamilyStatus ipv4 = 13;
+  // @optional
+  // @json null
+  optional DhtFamilyStatus ipv6 = 14;
+  optional bool partial = 15;
 }
 
 message DhtStatus {
@@ -603,6 +671,16 @@ message ReachablePeerStatus {
   // @len 32
   optional bytes peer = 1;
   optional uint64 active_paths = 2;
+  // @optional
+  // @json null
+  // @len 32
+  optional bytes helper = 3;
+  optional string punch_stage = 4;
+  optional string punch_reason = 5;
+  optional string authentication = 6;
+  optional string path_reason = 7;
+  // @len 32
+  repeated bytes business_next_hops = 8;
 }
 
 message NeighborProbeStatus {

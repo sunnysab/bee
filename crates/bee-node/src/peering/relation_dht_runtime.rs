@@ -12,7 +12,7 @@ use bee_core::{NetworkId, peering::authorization::DELEGATION_PURPOSE_DISCOVERY};
 #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::{IpAddr, SocketAddr, SocketAddrV4},
+    net::{IpAddr, SocketAddr},
     time::{Duration, Instant},
 };
 
@@ -72,7 +72,8 @@ impl Node {
     pub fn peering_set_dht_binding(
         &mut self,
         relation: PeeringRelationId,
-        socket: usize,
+        ipv4_socket: Option<usize>,
+        ipv6_socket: Option<usize>,
         mode: DhtMode,
         key_file: Option<PathBuf>,
         key_generation: Option<u64>,
@@ -80,9 +81,7 @@ impl Node {
         wall: u64,
     ) -> Result<bool> {
         let _ = self.privacy_relation_remote(relation, wall)?;
-        if socket >= crate::MAX_BIND_ADDRESSES {
-            return Err(Error::Invalid("PEERING_DHT_SOCKET"));
-        }
+        super::endpoints::validate_dht_sockets(ipv4_socket, ipv6_socket)?;
         if !bootstrap.is_empty() {
             super::endpoints::validate_dht_bootstrap(&bootstrap)?;
         }
@@ -128,7 +127,8 @@ impl Node {
             return Err(Error::Invalid("PEERING_DHT_KEY_FILE"));
         }
         let binding = super::endpoints::RelationDhtBinding {
-            socket,
+            ipv4_socket,
+            ipv6_socket,
             mode,
             key_file,
             key_generation,
@@ -137,9 +137,16 @@ impl Node {
         if existing.as_ref() == Some(&binding) {
             return Ok(false);
         }
-        self.peering.enforcement.relation_dht_bindings.insert(relation, binding);
         #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
-        self.peering_relation_dht_invalidate(relation, true);
+        if existing.as_ref().is_none_or(|old| {
+            old.mode != binding.mode
+                || old.key_file != binding.key_file
+                || old.key_generation != binding.key_generation
+                || old.bootstrap != binding.bootstrap
+        }) {
+            self.peering_relation_dht_invalidate(relation, true);
+        }
+        self.peering.enforcement.relation_dht_bindings.insert(relation, binding);
         self.persist_peering_control()?;
         Ok(true)
     }
@@ -183,7 +190,10 @@ impl Node {
             .enforcement
             .entry_confirmations
             .retain(|(pending_relation, _, _), _| *pending_relation != relation);
-        self.peering.enforcement.relation_dht_status.remove(&relation);
+        self.peering
+            .enforcement
+            .relation_dht_status
+            .retain(|(id, _), _| *id != relation);
         self.peering.enforcement.relation_dht_availability.remove(&relation);
         if drop_key {
             self.peering.enforcement.relation_dht_keys.remove(&relation);
@@ -238,13 +248,13 @@ impl Node {
         };
 
         let previous_effective = self.peering.enforcement.relation_dht_effective.clone();
-        let previous_sent: BTreeMap<PeeringRelationId, super::relation_dht::RelationDhtBindingConfig> = self
+        let previous_sent: BTreeMap<_, _> = self
             .peering
             .enforcement
             .relation_dht_sent
             .iter()
             .cloned()
-            .map(|config| (config.relation, config))
+            .map(|config| (config.family_key(), config))
             .collect();
         let generations = self.peering_endpoint_generations();
         let native_blocked = self.native_io.native.is_some();
@@ -275,42 +285,12 @@ impl Node {
                 effective = DhtMode::Off;
             }
 
-            let mut local_ip = None;
-            let mut socket_generation = None;
-            if effective != DhtMode::Off {
-                let socket = binding.as_ref().map(|binding| binding.socket);
-                let address = socket.and_then(|socket| {
-                    self.transports
-                        .udp_local(socket)
-                        .ok()
-                        .and_then(|address| match address {
-                            SocketAddr::V4(address) => Some(*address.ip()),
-                            SocketAddr::V6(_) => None,
-                        })
-                });
-                let generation = socket.and_then(|socket| generations.get(socket).copied().flatten());
-                match (address, generation) {
-                    (Some(address), Some(generation)) => {
-                        local_ip = Some(address);
-                        socket_generation = Some(generation);
-                    }
-                    _ => {
-                        blocked_reason = Some("DHT_SOCKET_UNAVAILABLE");
-                        effective = DhtMode::Off;
-                    }
-                }
-            }
-
             let mut key = None;
             let mut key_rotated = false;
             let mut key_cache_missed = false;
-            let mut announce_external = None;
-            let mut announce_deadline = None;
-            let mut announce_ready = false;
 
             if effective != DhtMode::Off
                 && let Some(binding) = binding.as_ref()
-                && local_ip.is_some()
             {
                 let cached = self.peering.enforcement.relation_dht_keys.get(&relation).cloned();
                 let mut cache_valid = cached.as_ref().is_some_and(|cached| {
@@ -361,104 +341,129 @@ impl Node {
                 };
                 if let Some(loaded_key) = loaded {
                     key = Some(loaded_key);
-                    if effective == DhtMode::Announce {
-                        let proof = self.peering_relation_external(binding.socket, now);
-                        match proof {
-                            Some((external, deadline))
-                                if deadline > now && bee_core::native::public_dht_target(external) =>
-                            {
-                                let deadline_instant = self.relation_dht_deadline_instant(deadline, now);
-                                announce_ready = true;
-                                announce_external = Some(external);
-                                announce_deadline = Some(deadline_instant);
-                            }
-                            _ => {
-                                effective = DhtMode::Lookup;
-                                blocked_reason = Some("DHT_WAN_UNVERIFIED");
-                            }
-                        }
-                    }
                 }
             }
-
-            let candidate_config = if effective != DhtMode::Off {
-                match (binding.as_ref(), local_ip, socket_generation, key) {
-                    (Some(binding), Some(local_ip), Some(socket_generation), Some(key)) => {
-                        Some(super::relation_dht::RelationDhtBindingConfig {
-                            relation,
-                            socket: binding.socket,
-                            socket_generation,
-                            local_ip,
-                            local_network: input.local_network,
-                            remote_network: input.remote_network,
-                            key,
-                            key_generation: binding.key_generation,
-                            lookup: true,
-                            announce: announce_ready && announce_external.is_some(),
-                            announce_external,
-                            announce_deadline,
-                            bootstrap: binding.bootstrap.clone(),
-                            key_file: binding.key_file.clone(),
-                            input_generation: 0,
-                        })
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
-
-            let mut invalidate = key_rotated
-                || (key_cache_missed
-                    && previous_effective
-                        .get(&relation)
-                        .is_some_and(|previous| previous.effective != DhtMode::Off));
-            if let Some(previous) = previous_effective.get(&relation) {
-                if previous.relation_generation != input.relation_generation
-                    || previous.policy_version != input.policy_version
-                    || previous.effective != effective
-                    || previous.configured != input.configured
-                    || previous.local != local_mode
-                    || previous.socket_generation != socket_generation
-                    || previous.announce_ready != announce_ready
-                {
-                    invalidate = true;
-                }
-            } else if effective != DhtMode::Off {
-                invalidate = true;
-            }
-            if let Some(candidate) = candidate_config.as_ref() {
-                match previous_sent.get(&relation) {
-                    Some(previous) => {
-                        if !previous.same_identity(candidate) {
-                            invalidate = true;
-                        }
-                    }
-                    None => invalidate = true,
-                }
-            } else if previous_effective
-                .get(&relation)
-                .is_some_and(|previous| previous.effective != DhtMode::Off)
-                || previous_sent.contains_key(&relation)
+            let previous = previous_effective.get(&relation);
+            let policy_changed = key_rotated
+                || key_cache_missed
+                || previous.is_none_or(|old| {
+                    old.relation_generation != input.relation_generation
+                        || old.policy_version != input.policy_version
+                        || old.configured != input.configured
+                        || old.local != local_mode
+                });
+            let allowed = effective;
+            let policy_reason = blocked_reason;
+            let mut families = [None, None];
+            for (index, socket) in binding
+                .as_ref()
+                .map_or([None, None], |b| [b.ipv4_socket, b.ipv6_socket])
+                .into_iter()
+                .enumerate()
             {
-                invalidate = true;
-            }
+                let Some(socket) = socket else { continue };
+                let ipv6 = index == 1;
+                let mut effective = allowed;
+                let mut blocked_reason = policy_reason;
+                let socket_generation = generations.get(socket).copied().flatten();
+                let local_ip = socket_generation.and_then(|generation| {
+                    let local = self.transports.udp_local(socket).ok()?;
+                    crate::connectivity::runtime::select_source(&[(socket, local, generation)], Some(socket), ipv6).ip()
+                });
+                if effective != DhtMode::Off && (local_ip.is_none() || socket_generation.is_none()) {
+                    effective = DhtMode::Off;
+                    blocked_reason = Some("DHT_SOCKET_UNAVAILABLE");
+                }
+                let mut announce_ready = false;
+                let mut announce_external = None;
+                let mut announce_deadline = None;
+                if effective == DhtMode::Announce {
+                    let proof = self.peering_relation_external(socket, now);
+                    match proof {
+                        Some((external, deadline))
+                            if deadline > now && bee_core::native::public_dht_target(external) =>
+                        {
+                            let deadline_instant = self.relation_dht_deadline_instant(deadline, now);
+                            announce_ready = true;
+                            announce_external = Some(external);
+                            announce_deadline = Some(deadline_instant);
+                        }
+                        _ => {
+                            effective = DhtMode::Lookup;
+                            blocked_reason = Some("DHT_WAN_UNVERIFIED");
+                        }
+                    }
+                }
 
-            let base_generation = previous_effective
-                .get(&relation)
-                .map_or(0, |previous| previous.input_generation);
-            let input_generation = if invalidate {
-                let next = base_generation.wrapping_add(1);
-                if next == 0 { 1 } else { next }
-            } else {
-                base_generation
-            };
-            if invalidate {
-                self.peering_relation_dht_invalidate(relation, candidate_config.is_none());
+                let candidate_config = if effective != DhtMode::Off {
+                    match (binding.as_ref(), local_ip, socket_generation, key) {
+                        (Some(binding), Some(local_ip), Some(socket_generation), Some(key)) => {
+                            Some(super::relation_dht::RelationDhtBindingConfig {
+                                relation,
+                                socket,
+                                socket_generation,
+                                local_ip,
+                                local_network: input.local_network,
+                                remote_network: input.remote_network,
+                                key,
+                                key_generation: binding.key_generation,
+                                lookup: true,
+                                announce: announce_ready && announce_external.is_some(),
+                                announce_external,
+                                announce_deadline,
+                                bootstrap: binding.bootstrap.clone(),
+                                key_file: binding.key_file.clone(),
+                                input_generation: 0,
+                            })
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
+                let prior = previous.and_then(|entry| entry.families[index]);
+                let changed = policy_changed
+                    || prior.is_none_or(|old| {
+                        old.socket != socket || old.socket_generation != socket_generation || old.effective != effective
+                    })
+                    || candidate_config.as_ref().is_some_and(|c| {
+                        previous_sent
+                            .get(&c.family_key())
+                            .is_none_or(|old| !old.same_identity(c))
+                    });
+                let mut generation = prior.map_or(0, |old| old.generation);
+                if changed {
+                    generation = generation.wrapping_add(1).max(1);
+                }
+                if let Some(mut config) = candidate_config {
+                    config.input_generation = generation;
+                    configs.push(config);
+                }
+                families[index] = Some(super::relation_dht::EffectiveFamily {
+                    socket,
+                    socket_generation,
+                    effective,
+                    blocked_reason,
+                    generation,
+                });
             }
-            if let Some(mut config) = candidate_config {
-                config.input_generation = input_generation;
-                configs.push(config);
+            let effective = families
+                .iter()
+                .flatten()
+                .map(|f| f.effective)
+                .max_by_key(|mode| match mode {
+                    DhtMode::Off => 0,
+                    DhtMode::Lookup => 1,
+                    DhtMode::Announce => 2,
+                })
+                .unwrap_or(DhtMode::Off);
+            let mut input_generation = previous.map_or(0, |old| old.input_generation);
+            if policy_changed
+                || previous.is_some_and(|old| (old.effective == DhtMode::Off) != (effective == DhtMode::Off))
+            {
+                input_generation = input_generation.wrapping_add(1).max(1);
+                self.peering_relation_dht_invalidate(relation, allowed == DhtMode::Off);
             }
             effective_modes.insert(
                 relation,
@@ -466,11 +471,12 @@ impl Node {
                     configured: input.configured,
                     local: local_mode,
                     effective,
-                    blocked_reason,
-                    announce_ready,
+                    families,
+                    blocked_reason: policy_reason
+                        .or_else(|| families.iter().flatten().find_map(|family| family.blocked_reason)),
+                    announce_ready: effective == DhtMode::Announce,
                     relation_generation: input.relation_generation,
                     policy_version: input.policy_version,
-                    socket_generation,
                     input_generation,
                 },
             );
@@ -480,7 +486,7 @@ impl Node {
         let stale: BTreeSet<PeeringRelationId> = previous_effective
             .keys()
             .copied()
-            .chain(previous_sent.keys().copied())
+            .chain(previous_sent.keys().map(|key| key.0))
             .chain(self.peering.enforcement.relation_dht_keys.keys().copied())
             .chain(self.peering.enforcement.relation_dht_availability.keys().copied())
             .chain(
@@ -521,7 +527,7 @@ impl Node {
                     .enforcement
                     .relation_dht_sent
                     .iter()
-                    .find(|sent| sent.relation == config.relation)
+                    .find(|sent| sent.family_key() == config.family_key())
                     .is_some_and(|sent| sent.same_inputs(config))
             });
         let deadline_changed = configs.iter().any(|config| {
@@ -530,7 +536,7 @@ impl Node {
                 .enforcement
                 .relation_dht_sent
                 .iter()
-                .find(|sent| sent.relation == config.relation)
+                .find(|sent| sent.family_key() == config.family_key())
                 .and_then(|sent| sent.announce_deadline);
             match (config.announce_deadline, previous) {
                 (Some(new), Some(old)) if new < old => true,
@@ -549,7 +555,7 @@ impl Node {
                 Ok(blocked) => {
                     let next_sent = configs
                         .iter()
-                        .filter(|config| !blocked.contains(&config.relation))
+                        .filter(|config| !blocked.contains(&config.family_key()))
                         .cloned()
                         .collect();
                     self.peering.enforcement.relation_dht_sent = next_sent;
@@ -578,7 +584,7 @@ impl Node {
                 if result.error.is_some() {
                     continue;
                 }
-                let Some(config) = configs.iter().find(|config| config.relation == result.relation) else {
+                let Some(config) = configs.iter().find(|config| config.family_key() == result.relation) else {
                     continue;
                 };
                 if result.input_generation != config.input_generation
@@ -588,14 +594,23 @@ impl Node {
                 {
                     continue;
                 }
-                let relation = result.relation;
-                let socket = config.socket;
-                let socket_generation = config.socket_generation;
+                let relation = result.relation.0;
                 for address in result.addresses {
-                    if address.port() == 0 {
+                    if address.port() == 0 || address.ip().to_canonical() != address.ip() {
                         continue;
                     }
-                    let ip = IpAddr::V4(*address.ip());
+                    // 仅 KRPC 使用发现绑定；与目录提示一样，入口确认走候选所属地址族的 Mesh 出口。
+                    let socket = if address.is_ipv4() == config.local_ip.is_ipv4() {
+                        config.socket
+                    } else if let Some((socket, _)) = self.transports.udp_local_for_family(address.is_ipv6()) {
+                        socket
+                    } else {
+                        continue;
+                    };
+                    let Some(socket_generation) = generations.get(socket).copied().flatten() else {
+                        continue;
+                    };
+                    let ip = address.ip();
                     if bee_core::routing::reserved_destination(ip) || protected.contains(&ip) {
                         continue;
                     }
@@ -606,7 +621,7 @@ impl Node {
                     let _ = self.peering.enforcement.endpoints.add_dht(
                         relation,
                         socket,
-                        SocketAddr::V4(address),
+                        address,
                         socket_generation,
                         wall.saturating_add(super::relation_dht::RELATION_DHT_HINT_TTL_MS / 1000),
                         wall,
@@ -617,8 +632,7 @@ impl Node {
 
         // 按位分别记录目录、可发送入口、活动会话、转发路由和 peer candidate 的可用性；
         // 任一位从可用降为不可用就请求一次提前刷新，冷启动由立即执行的首次查询覆盖。
-        for config in &configs {
-            let relation = config.relation;
+        for relation in configs.iter().map(|c| c.relation).collect::<BTreeSet<_>>() {
             let mut available = 0u8;
             if self.peering_directory_cached(relation, wall).is_some() {
                 available |= DHT_AVAILABLE_DIRECTORY;
@@ -806,10 +820,18 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<()> {
-        let _ = now;
         if bytes.starts_with(b"PEV1") {
             let request = super::relation_dht::EntryConfirmRequest::decode(bytes)?;
             if request.tag == [0u8; 8] {
+                return Ok(());
+            }
+            let Some((external, expires)) = self.peering_relation_external(socket_index, now) else {
+                return Ok(());
+            };
+            if expires <= now
+                || !bee_core::native::public_dht_target(external)
+                || external.is_ipv6() != address.is_ipv6()
+            {
                 return Ok(());
             }
             let reply = {
@@ -820,7 +842,12 @@ impl Node {
                 let local_root = state.root();
                 let mut key = None;
                 for (&relation, binding) in &self.peering.enforcement.relation_dht_bindings {
-                    if binding.mode != DhtMode::Announce {
+                    let selected = if address.is_ipv6() {
+                        binding.ipv6_socket
+                    } else {
+                        binding.ipv4_socket
+                    };
+                    if selected != Some(socket_index) || binding.mode != DhtMode::Announce {
                         continue;
                     }
                     let Some(entry) = state
@@ -1041,23 +1068,21 @@ impl Node {
         addresses
     }
 
-    /// 返回本机该 IPv4 socket 当前可用的外部 Mesh 入口及本地单调期限。
-    pub(crate) fn peering_relation_external(&mut self, socket: usize, now: u64) -> Option<(SocketAddrV4, u64)> {
+    /// 返回本机指定 socket 当前可用的外部 Mesh 入口及本地单调期限。
+    pub(crate) fn peering_relation_external(&mut self, socket: usize, now: u64) -> Option<(SocketAddr, u64)> {
         if self.native_io.native.is_some() {
             return None;
         }
-        let SocketAddr::V4(local) = self.transports.udp_local(socket).ok()? else {
-            return None;
-        };
+        let local = self.transports.udp_local(socket).ok()?;
         let generation = self.transports.sockets.get(socket)?.generation();
         #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
         if let Some(observation) = self.port_mapping_observation()
             && observation.socket == socket
-            && observation.local == local
+            && SocketAddr::V4(observation.local) == local
             && observation.validation_deadline_ms > now
-            && bee_core::native::public_dht_target(observation.external)
+            && bee_core::native::public_dht_target(SocketAddr::V4(observation.external))
         {
-            return Some((observation.external, observation.validation_deadline_ms));
+            return Some((SocketAddr::V4(observation.external), observation.validation_deadline_ms));
         }
         let observations = self
             .stun_observations(now)
@@ -1065,14 +1090,15 @@ impl Node {
             .filter(|fact| {
                 fact.socket as usize == socket
                     && fact.generation == generation
-                    && fact.local_addr == SocketAddr::V4(local)
+                    && fact.local_addr == local
                     && fact.expires_at > now
             })
             .collect::<Vec<_>>();
-        let SocketAddr::V4(external) = crate::stun::consistent_mapping(&observations)? else {
-            return None;
-        };
-        if external.port() != local.port() || !bee_core::native::public_dht_target(external) {
+        let external = crate::stun::consistent_mapping(&observations)?;
+        if external.is_ipv4() != local.is_ipv4()
+            || external.port() != local.port()
+            || !bee_core::native::public_dht_target(external)
+        {
             return None;
         }
         let deadline = observations.iter().map(|fact| fact.expires_at).min()?;

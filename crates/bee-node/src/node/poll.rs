@@ -772,8 +772,9 @@ impl Node {
             self.path_runtime.path_metrics.remove(&retired);
         }
         for (id, h) in self.session_engine.expire_handshakes(now) {
-            #[cfg(not(all(target_os = "linux", feature = "connectivity-dht")))]
-            let _ = id;
+            if h.mode == Mode::NeighborAuth && h.initiator {
+                self.punch_auth_finished(h.peer, id, None);
+            }
             // A feedback entry belongs only to a started discovery-origin NeighborAuth dial.
             #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
             if h.mode == Mode::NeighborAuth

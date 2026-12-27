@@ -134,12 +134,23 @@ export function ConnectivityTab() {
         {dht.enabled ? (
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[15px]">
             <span>mainline</span>
-            {dht.local ? (
-              <span className="font-mono text-[12.5px] text-[var(--muted-fg)]">{dht.local}</span>
-            ) : null}
-            <span className="text-[var(--subtle-fg)]" aria-hidden>·</span>
-            <span>{dht.hints_count ?? 0} router</span>
-            <span className="text-[var(--subtle-fg)]" aria-hidden>·</span>
+            {dht.partial ? <span className="text-[var(--warning-text)]">部分可用</span> : null}
+            <span>候选 {dht.hints_count ?? '—'}</span>
+            {(['ipv4', 'ipv6'] as const).map((key) => {
+              const family = dht[key]
+              if (!family) return null
+              return (
+                <div key={key} className="order-last w-full break-all text-[13px] text-[var(--muted-fg)]">
+                  <strong>{key === 'ipv4' ? 'IPv4' : 'IPv6'} · {family.state}</strong>
+                  {' '}来源 {family.source ?? '—'} · 监听 {family.local ?? '—'} · 代次 {family.generation}
+                  {' '}· 重试(ms) {family.retry_ms ?? '—'} · {family.querying ? '查询中' : '查询序号 ' + family.sequence}
+                  {' '}· 候选 {family.hints_count} · 查询错误 {family.error ?? '—'}
+                  <div>公告尝试 {family.last_attempt ?? '—'} · 已发布 {family.last_published ?? '—'}
+                    {' '}· 公告错误 {family.announce_error ?? '—'} · 重试(ms) {family.announce_retry_ms ?? '—'}
+                    {' '}· 许可剩余(ms) {family.permit_ms ?? '—'}</div>
+                </div>
+              )
+            })}
             <span className="text-[var(--muted-fg)]">密钥代次 {dht.generation ?? '—'}</span>
             <span className="text-[var(--subtle-fg)]" aria-hidden>·</span>
             {rotateQueued ? (

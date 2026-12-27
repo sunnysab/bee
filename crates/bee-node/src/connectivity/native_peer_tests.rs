@@ -282,7 +282,7 @@ fn owned_native_peers_discover_authenticate_and_exchange_data() -> Result<()> {
     let (wall, now) = tick(&mut nodes, started)?;
     nodes[0].enable_discovery_with_seeds(
         loaded,
-        protected_seeds::config(&scratch, vec![router]),
+        protected_seeds::config(&scratch, vec![router.into()]),
         runtime.handle(),
         wall,
         now,
@@ -298,7 +298,7 @@ fn owned_native_peers_discover_authenticate_and_exchange_data() -> Result<()> {
             assert_eq!((snapshot.generation, snapshot.sequence), (generation, 1));
             assert_eq!(snapshot.error, None);
             assert_eq!(snapshot.announce_error, None);
-            assert!(snapshot.hints.contains(&mesh_b));
+            assert!(snapshot.hints.contains(&mesh_b.into()));
             batch = Some(snapshot);
         }
         let ready = batch.is_some()

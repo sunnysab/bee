@@ -57,11 +57,11 @@ impl Node {
         // A live verified tuple plus an installed Hop is already the answer: repeating a lookup
         // result must not re-key the Hop, drop the Session or reset its Counter.
         if self.neighbor_epoch(peer).is_some()
-            && self
-                .transports
-                .neighbors
-                .get(&peer)
-                .is_some_and(|neighbor| neighbor.validated.values().any(|until| *until > now))
+            && self.transports.neighbors.get(&peer).is_some_and(|neighbor| {
+                neighbor.validated.iter().any(|((socket, remote), until)| {
+                    remote.is_ipv6() == address.is_ipv6() && *until > now && self.transports.udp_available(*socket)
+                })
+            })
         {
             return Err(Error::Discovery(bee_core::DiscoveryError::AlreadyActive));
         }

@@ -131,13 +131,17 @@ impl Peering<'_> {
     pub fn set_dht(
         &self,
         relation: [u8; 32],
-        socket: u64,
+        ipv4_socket: Option<u64>,
+        ipv6_socket: Option<u64>,
         mode: DhtMode,
         key_file: Option<&std::path::Path>,
         key_generation: Option<u64>,
         bootstrap: &[String],
         key: Option<&str>,
     ) -> Result<PeeringMaterialAccepted, ClientError> {
+        if ipv4_socket == ipv6_socket {
+            return Err(ClientError::Transport(Error::Invalid("MANAGEMENT_BAD_ARGUMENTS")));
+        }
         let key_file = match key_file {
             Some(path) => Some(
                 path.to_str()
@@ -148,7 +152,8 @@ impl Peering<'_> {
         };
         let params = p::PeeringSetDhtRequest {
             relation: Some(relation.to_vec()),
-            socket: Some(socket),
+            ipv4_socket,
+            ipv6_socket,
             mode: Some(wire(DhtModeName::from(mode)).map_err(ClientError::Transport)?),
             key_file,
             key_generation,

@@ -30,11 +30,24 @@ pub(crate) const MAX_DHT_BOOTSTRAP: usize = 8;
 /// 一条关系的本地 DHT 绑定声明；密钥文件只记录路径，不记录内容。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RelationDhtBinding {
-    pub(crate) socket: usize,
+    pub(crate) ipv4_socket: Option<usize>,
+    pub(crate) ipv6_socket: Option<usize>,
     pub(crate) mode: DhtMode,
     pub(crate) key_file: PathBuf,
     pub(crate) key_generation: u64,
     pub(crate) bootstrap: Vec<String>,
+}
+
+pub(crate) fn validate_dht_sockets(ipv4: Option<usize>, ipv6: Option<usize>) -> Result<()> {
+    if ipv4 == ipv6
+        || [ipv4, ipv6]
+            .into_iter()
+            .flatten()
+            .any(|index| index >= crate::MAX_BIND_ADDRESSES)
+    {
+        return Err(Error::Invalid("PEERING_DHT_SOCKET"));
+    }
+    Ok(())
 }
 
 /// 返回指定 DHT 代理地址列表是否合法：最多 8 条，每条形如 `host:port`。
@@ -43,20 +56,26 @@ pub(crate) fn validate_dht_bootstrap(bootstrap: &[String]) -> Result<()> {
         return Err(Error::Invalid("PEERING_DHT_BOOTSTRAP_LIMIT"));
     }
     for entry in bootstrap {
+        if let Ok(address) = entry.parse::<SocketAddr>() {
+            if address.port() == 0
+                || matches!(address, SocketAddr::V6(v6) if v6.scope_id() != 0 || v6.flowinfo() != 0 || v6.ip().to_ipv4_mapped().is_some())
+            {
+                return Err(Error::Invalid("PEERING_DHT_BOOTSTRAP"));
+            }
+            continue;
+        }
         let Some((host, port)) = entry.split_once(':') else {
             return Err(Error::Invalid("PEERING_DHT_BOOTSTRAP"));
         };
         if host.is_empty()
-            || host.chars().any(|c| c.is_whitespace() || c == ':' || c == '\0')
+            || host
+                .chars()
+                .any(|c| c.is_whitespace() || matches!(c, ':' | '\0' | '[' | ']'))
             || port.is_empty()
-            || port.contains(':')
             || !port.chars().all(|c| c.is_ascii_digit())
+            || !matches!(port.parse::<u16>(), Ok(1..=u16::MAX))
         {
             return Err(Error::Invalid("PEERING_DHT_BOOTSTRAP"));
-        }
-        match port.parse::<u16>() {
-            Ok(0) | Err(_) => return Err(Error::Invalid("PEERING_DHT_BOOTSTRAP")),
-            Ok(_) => {}
         }
     }
     Ok(())

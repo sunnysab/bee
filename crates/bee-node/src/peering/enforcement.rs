@@ -68,7 +68,7 @@ pub(crate) struct EnforcementState {
     #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
     pub(crate) relation_dht_keys: BTreeMap<PeeringRelationId, super::relation_dht::RelationDhtKey>,
     #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
-    pub(crate) relation_dht_status: BTreeMap<PeeringRelationId, super::relation_dht::RelationDhtStatus>,
+    pub(crate) relation_dht_status: BTreeMap<super::relation_dht::FamilyKey, super::relation_dht::RelationDhtStatus>,
     #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
     pub(crate) relation_dht_effective: BTreeMap<PeeringRelationId, super::relation_dht::RelationDhtEffective>,
     #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
@@ -390,7 +390,8 @@ mod tests {
         state.relation_dht_bindings.insert(
             relation,
             super::super::endpoints::RelationDhtBinding {
-                socket: 0,
+                ipv4_socket: Some(0),
+                ipv6_socket: None,
                 mode: bee_core::management::DhtMode::Lookup,
                 key_file: PathBuf::from("relation-discovery.key"),
                 key_generation: 1,

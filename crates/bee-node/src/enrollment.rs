@@ -856,7 +856,7 @@ mod tests {
             fn check_discovery_peer(&self, protocol: Protocol, peer: NodeId, remote: SocketAddr) -> Result<()> {
                 self.direct.check_discovery_peer(protocol, peer, remote)
             }
-            fn check_dht_endpoint(&self, remote: std::net::SocketAddrV4) -> Result<()> {
+            fn check_dht_endpoint(&self, remote: std::net::SocketAddr) -> Result<()> {
                 self.direct.check_dht_endpoint(remote)
             }
             fn interface_index(&self, address: std::net::IpAddr) -> Result<u32> {

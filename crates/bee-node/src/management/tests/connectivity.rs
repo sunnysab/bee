@@ -18,7 +18,7 @@ use bee_core::management::{DhtMode, SetConnectivityPolicy};
 use portmapper::GatewayBinding;
 use std::net::{Ipv4Addr, SocketAddr};
 #[cfg(feature = "connectivity-dht")]
-use std::{net::SocketAddrV4, os::unix::fs::PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 
 fn test_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
@@ -348,7 +348,7 @@ fn managed_lookup_finds_a_real_testnet_candidate_without_announcing_or_disturbin
     // A private three-node mainline network supplies only literal loopback routers. An independent
     // backend first learns its observed address, then announces B's actual mesh tuple and closes.
     let testnet = mainline::Testnet::builder(3).build().unwrap();
-    let bootstrap: Vec<SocketAddrV4> = testnet
+    let bootstrap: Vec<SocketAddr> = testnet
         .bootstrap
         .iter()
         .map(|address| address.parse().expect("literal loopback bootstrap"))
@@ -358,10 +358,12 @@ fn managed_lookup_finds_a_real_testnet_candidate_without_announcing_or_disturbin
     let secret = DiscoverySecret::create(&secret_path, [7; 6]).unwrap();
     let key = *secret.current().unwrap().as_bytes();
     drop(secret);
-    let publisher = DhtBackend::open(Ipv4Addr::LOCALHOST, &bootstrap).expect("publisher backend");
+    let publisher = DhtBackend::open(Ipv4Addr::LOCALHOST.into(), &bootstrap).expect("publisher backend");
     let _ = publisher.lookup(key).expect("publisher learns its WAN");
     assert_ne!(publisher.local_addr().port(), b_mesh.port());
-    publisher.announce(key, b_mesh).expect("announce B's real mesh tuple");
+    publisher
+        .announce(key, b_mesh.into())
+        .expect("announce B's real mesh tuple");
     publisher.close().expect("publisher closes");
 
     // Local announcement opt-ins are deliberately on. The committed management Lookup mode is therefore
@@ -405,18 +407,18 @@ fn managed_lookup_finds_a_real_testnet_candidate_without_announcing_or_disturbin
     assert_eq!(snapshot.counters[Counter::DhtAnnounceSuccess as usize], 0);
 
     // A separate lookup verifies the actual record set: B is present and lookup-only A is absent.
-    let verifier = DhtBackend::open(Ipv4Addr::LOCALHOST, &bootstrap).expect("verifier backend");
+    let verifier = DhtBackend::open(Ipv4Addr::LOCALHOST.into(), &bootstrap).expect("verifier backend");
     let deadline = Instant::now() + Duration::from_secs(15);
     let seen = loop {
         let seen = verifier.lookup(key).expect("independent lookup");
-        if seen.contains(&b_mesh) {
+        if seen.contains(&b_mesh.into()) {
             break seen;
         }
         assert!(Instant::now() < deadline, "B's announced mesh tuple was not returned");
         std::thread::sleep(Duration::from_millis(20));
     };
-    assert!(seen.contains(&b_mesh));
-    assert!(!seen.contains(&a_mesh), "Lookup policy announced A's tuple");
+    assert!(seen.contains(&b_mesh.into()));
+    assert!(!seen.contains(&a_mesh.into()), "Lookup policy announced A's tuple");
     verifier.close().expect("verifier closes");
 
     let cleanup = lab.nodes[0].stop_discovery();

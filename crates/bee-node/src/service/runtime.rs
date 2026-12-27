@@ -1529,12 +1529,12 @@ mod tests {
         let mut lab = crate::autonomy::tests::Lab::new(2);
         // Before any handshake nothing may be reported as a ready Neighbor, Hop epoch or Path.
         assert!(
-            diagnostics(&lab.nodes[0], 0, &lab.nodes[0].mesh_path_views(0))
+            diagnostics(&lab.nodes[0], 1000, 0, &lab.nodes[0].mesh_path_views(0))
                 .unwrap()
                 .neighbors
                 .is_empty()
         );
-        let view = diagnostics(&lab.nodes[1], 0, &lab.nodes[1].mesh_path_views(0)).unwrap();
+        let view = diagnostics(&lab.nodes[1], 1000, 0, &lab.nodes[1].mesh_path_views(0)).unwrap();
         // A configured bootstrap is known, not yet authenticated or return-validated.
         let seeded = &view.neighbors;
         assert_eq!(seeded.len(), 1);
@@ -1562,7 +1562,7 @@ mod tests {
             node.path_runtime.paths.path_count(),
             node.session_count(),
         );
-        let view = diagnostics(node, 5000, &node.mesh_path_views(5000)).unwrap();
+        let view = diagnostics(node, 1005, 5000, &node.mesh_path_views(5000)).unwrap();
         let TopologyStatus::Enabled(topology) = topology_view(node, 1005, 5000).unwrap() else {
             panic!("topology should be enabled");
         };

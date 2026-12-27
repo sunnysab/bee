@@ -537,25 +537,36 @@ impl Node {
         // 只发布本关系 DHT 绑定 socket 上、当前有效且具备外部证明的地址；不跨 socket 或跨关系复用。
         #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
         let announce_external = {
-            let socket = self
+            let families = self
                 .peering
                 .enforcement
                 .relation_dht_effective
                 .get(&relation)
-                .filter(|effective| {
-                    effective.effective == bee_core::management::DhtMode::Announce && effective.announce_ready
+                .map_or([None, None], |state| state.families);
+            families
+                .into_iter()
+                .flatten()
+                .filter_map(|family| {
+                    let binding = self.peering.enforcement.relation_dht_bindings.get(&relation)?;
+                    if family.effective != bee_core::management::DhtMode::Announce
+                        || binding.mode != bee_core::management::DhtMode::Announce
+                        || family.socket_generation != Some(self.transports.sockets.get(family.socket)?.generation())
+                    {
+                        return None;
+                    }
+                    let selected = if self.transports.udp_local(family.socket).ok()?.is_ipv6() {
+                        binding.ipv6_socket
+                    } else {
+                        binding.ipv4_socket
+                    };
+                    if selected != Some(family.socket) {
+                        return None;
+                    }
+                    self.peering_relation_external(family.socket, now)
                 })
-                .and_then(|_| self.peering.enforcement.relation_dht_bindings.get(&relation))
-                .filter(|binding| binding.mode == bee_core::management::DhtMode::Announce)
-                .map(|binding| binding.socket);
-            match socket {
-                Some(socket) => self
-                    .peering_relation_external(socket, now)
-                    .filter(|(_, deadline)| *deadline > now)
-                    .map(|(external, _)| vec![SocketAddr::V4(external)])
-                    .unwrap_or_default(),
-                None => Vec::new(),
-            }
+                .filter(|(external, deadline)| *deadline > now && bee_core::native::public_dht_target(*external))
+                .map(|(external, _)| external)
+                .collect::<Vec<_>>()
         };
         #[cfg(not(all(target_os = "linux", feature = "connectivity-dht")))]
         let announce_external: Vec<SocketAddr> = {

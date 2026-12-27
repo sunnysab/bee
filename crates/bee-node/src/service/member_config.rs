@@ -306,10 +306,10 @@ fn connectivity_fields(connectivity: &Field<'_>) -> Result<()> {
             port.number()?;
         }
         if let Some(endpoint) = dht.optional("public_endpoint") {
-            endpoint.parse::<std::net::SocketAddrV4>()?;
+            endpoint.parse::<std::net::SocketAddr>()?;
         }
         if let Some(ip) = dht.optional("public_ip") {
-            ip.parse::<std::net::Ipv4Addr>()?;
+            ip.parse::<std::net::IpAddr>()?;
         }
         if let Some(socket) = dht.optional("source_socket") {
             socket.number()?;

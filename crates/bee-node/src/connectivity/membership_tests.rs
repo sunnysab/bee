@@ -425,7 +425,7 @@ fn ipam_materialization_stales_unapproved_cycle_at_same_management_head() -> Res
         let discovery = node.discovery.as_mut().unwrap();
         assert_eq!(discovery.generation.load(Ordering::Acquire), handle.generation + 1);
         assert!(!discovery.allowed.load(Ordering::Acquire));
-        assert_eq!(discovery.permit_epoch.load(Ordering::Acquire), handle.epoch);
+        assert_eq!(discovery.families[0].permit_epoch.load(Ordering::Acquire), handle.epoch);
         let raw = lock(&discovery.test_announce)
             .as_ref()
             .expect("retained tracked cycle")
@@ -559,9 +559,9 @@ fn member_fence_renewal_withdraws_expired_generation_and_never_revives_hints() {
         sampled: now,
     }));
     discovery.member = Some(Arc::clone(&member));
-    discovery.approved = Some((1, "127.0.0.1:1234".parse().unwrap(), 100));
+    discovery.families[0].approved = Some((1, "127.0.0.1:1234".parse().unwrap(), 100));
     let generation = discovery.generation.load(Ordering::Acquire);
-    let epoch = discovery.permit_epoch.load(Ordering::Acquire);
+    let epoch = discovery.families[0].permit_epoch.load(Ordering::Acquire);
     assert!(!member_fence_current(&discovery.member));
     let same = MemberFence {
         revision: 1,
@@ -574,8 +574,8 @@ fn member_fence_renewal_withdraws_expired_generation_and_never_revives_hints() {
     assert!(!discovery.refresh_member(same));
     assert!(!discovery.allowed.load(Ordering::Acquire));
     assert_eq!(discovery.generation.load(Ordering::Acquire), generation + 1);
-    assert_eq!(discovery.permit_epoch.load(Ordering::Acquire), epoch + 1);
-    assert!(discovery.approved.is_none());
+    assert_eq!(discovery.families[0].permit_epoch.load(Ordering::Acquire), epoch + 1);
+    assert!(discovery.families[0].approved.is_none());
     assert!(!member_fence_current(&discovery.member));
     let renewed = MemberFence { revision: 2, ..same };
     assert!(discovery.refresh_member(renewed));
@@ -631,14 +631,14 @@ fn refresh_crossing_old_deadline_must_retire_old_generation_and_guard() {
                 hints: vec![hint],
                 ..Default::default()
             });
-            discovery.approved = Some((generation, "127.0.0.1:1234".parse().unwrap(), 100));
-            let epoch = discovery.permit_epoch.load(Ordering::Acquire);
+            discovery.families[0].approved = Some((generation, "127.0.0.1:1234".parse().unwrap(), 100));
+            let epoch = discovery.families[0].permit_epoch.load(Ordering::Acquire);
             super::REFRESH_PAUSE.with(|slot| *slot.borrow_mut() = Some((entered_tx, release_rx)));
             let refreshed = discovery.refresh_member(next);
             let withdrawn = !discovery.allowed.load(Ordering::Acquire);
             let new_generation = discovery.generation.load(Ordering::Acquire);
-            let new_epoch = discovery.permit_epoch.load(Ordering::Acquire);
-            let approval_gone = discovery.approved.is_none();
+            let new_epoch = discovery.families[0].permit_epoch.load(Ordering::Acquire);
+            let approval_gone = discovery.families[0].approved.is_none();
             // A later allow is legitimate; it must not make the old actor's guard current.
             discovery.allow();
             let old_guard = super::member_generation_current(
@@ -802,9 +802,9 @@ fn refresh_management_renewal_with_same_ticket_withdraws_before_recovery() {
     };
     let member = Arc::new(Mutex::new(original));
     discovery.member = Some(Arc::clone(&member));
-    discovery.approved = Some((1, "127.0.0.1:1234".parse().unwrap(), 100));
+    discovery.families[0].approved = Some((1, "127.0.0.1:1234".parse().unwrap(), 100));
     let generation = discovery.generation.load(Ordering::Acquire);
-    let epoch = discovery.permit_epoch.load(Ordering::Acquire);
+    let epoch = discovery.families[0].permit_epoch.load(Ordering::Acquire);
     let renewed = MemberFence {
         deadline: now + Duration::from_secs(40),
         management_head: (3, bee_core::management::CommitId::from_bytes([3; 32])),
@@ -814,8 +814,8 @@ fn refresh_management_renewal_with_same_ticket_withdraws_before_recovery() {
     assert!(discovery.refresh_member(renewed));
     assert!(!discovery.allowed.load(Ordering::Acquire));
     assert_eq!(discovery.generation.load(Ordering::Acquire), generation + 1);
-    assert_eq!(discovery.permit_epoch.load(Ordering::Acquire), epoch + 1);
-    assert!(discovery.approved.is_none());
+    assert_eq!(discovery.families[0].permit_epoch.load(Ordering::Acquire), epoch + 1);
+    assert!(discovery.families[0].approved.is_none());
     assert!(!batch_valid(generation, discovery.generation.load(Ordering::Acquire)));
     assert_eq!(lock(&member).deadline, original.deadline);
     assert_eq!(lock(&member).management_head, renewed.management_head);

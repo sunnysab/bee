@@ -825,7 +825,7 @@ impl TransportPolicy for HostPermit {
         self.native.check_discovery_peer(protocol, peer, remote)
     }
 
-    fn check_dht_endpoint(&self, remote: SocketAddrV4) -> Result<()> {
+    fn check_dht_endpoint(&self, remote: SocketAddr) -> Result<()> {
         self.native.check_dht_endpoint(remote)
     }
 

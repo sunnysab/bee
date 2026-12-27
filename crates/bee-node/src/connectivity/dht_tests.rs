@@ -3,16 +3,16 @@ use super::{
     dht::{DhtBackend, MAX_RESULTS, ObservedWan, public_target, verify_announce},
     discovery_tests::testnet,
 };
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 /// Fixed mesh port of the fixture; the DHT socket port is always different.
 const MESH_PORT: u16 = 45_555;
 /// A loopback UDP port nothing listens on, so a backend can start without a real network.
-const DEAD_BOOTSTRAP: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9);
+const DEAD_BOOTSTRAP: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 9);
 
-fn backend(bootstrap: &[SocketAddrV4]) -> DhtBackend {
-    DhtBackend::open(Ipv4Addr::LOCALHOST, bootstrap).expect("loopback backend")
+fn backend(bootstrap: &[SocketAddr]) -> DhtBackend {
+    DhtBackend::open(Ipv4Addr::LOCALHOST.into(), bootstrap).expect("loopback backend")
 }
 
 /// Let mainline's fixed client request budget refill between two queries.
@@ -25,7 +25,7 @@ fn announce_is_key_scoped_and_never_borrows_the_dht_port() {
     let (_testnet, bootstrap) = testnet();
     let announcer = backend(&bootstrap);
     let searcher = backend(&bootstrap);
-    let mesh = SocketAddrV4::new(Ipv4Addr::LOCALHOST, MESH_PORT);
+    let mesh = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), MESH_PORT);
     assert_ne!(announcer.local_addr().port(), MESH_PORT);
 
     let key = [0x11; 20];
@@ -57,32 +57,32 @@ fn announce_refuses_a_foreign_wan_a_zero_port_or_the_dht_port() {
     // A different WAN host than the public address this actor confirmed.
     assert!(
         backend
-            .announce(key, SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), MESH_PORT))
+            .announce(key, SocketAddr::new(Ipv4Addr::new(127, 0, 0, 2).into(), MESH_PORT))
             .is_err()
     );
     // Port 0 and the DHT socket's own port are never a mesh port.
     assert!(
         backend
-            .announce(key, SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+            .announce(key, SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0))
             .is_err()
     );
     assert!(backend.announce(key, backend.local_addr()).is_err());
     // A public endpoint is not permitted in a loopback fixture.
     assert!(
         backend
-            .announce(key, SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), MESH_PORT))
+            .announce(key, SocketAddr::new(Ipv4Addr::new(203, 0, 113, 7).into(), MESH_PORT))
             .is_err()
     );
 }
 
 #[test]
 fn an_unknown_or_contradicting_wan_is_never_assumed() {
-    let mesh = SocketAddrV4::new(Ipv4Addr::LOCALHOST, MESH_PORT);
-    let confirmed = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 6881);
+    let mesh = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), MESH_PORT);
+    let confirmed = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 6881);
 
     let vote = ObservedWan {
         mesh: None,
-        public: Some(*confirmed.ip()),
+        public: Some(confirmed.ip()),
     };
     assert!(
         verify_announce(ObservedWan::default(), mesh, 6881, true).is_err(),
@@ -91,12 +91,12 @@ fn an_unknown_or_contradicting_wan_is_never_assumed() {
     assert!(verify_announce(vote, mesh, 6881, true).is_ok());
     let contradicting = ObservedWan {
         mesh: None,
-        public: Some(*confirmed.ip()),
+        public: Some(confirmed.ip()),
     };
     assert!(matches!(
         verify_announce(
             contradicting,
-            SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), MESH_PORT),
+            SocketAddr::new(Ipv4Addr::new(127, 0, 0, 2).into(), MESH_PORT),
             6881,
             true,
         ),
@@ -158,7 +158,7 @@ fn public_target_conservatively_rejects_special_use_ranges() {
     ];
     for (first, last) in denied {
         for ip in [first, last] {
-            let address = SocketAddrV4::new(ip.parse().unwrap(), 65535);
+            let address = SocketAddr::new(ip.parse().unwrap(), 65535);
             assert!(!public_target(address), "special-use boundary {ip}");
         }
     }
@@ -170,7 +170,7 @@ fn public_target_conservatively_rejects_special_use_ranges() {
         "192.52.193.1",
         "192.175.48.1",
     ] {
-        assert!(!public_target(SocketAddrV4::new(ip.parse().unwrap(), 6881)));
+        assert!(!public_target(SocketAddr::new(ip.parse().unwrap(), 6881)));
     }
     // Adjacent addresses exercise each boundary where the adjacent block is not also excluded.
     for ip in [
@@ -210,29 +210,29 @@ fn public_target_conservatively_rejects_special_use_ranges() {
         "8.8.8.8",
     ] {
         assert!(
-            public_target(SocketAddrV4::new(ip.parse().unwrap(), 65535)),
+            public_target(SocketAddr::new(ip.parse().unwrap(), 65535)),
             "ordinary boundary {ip}"
         );
     }
-    assert!(!public_target(SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 0)));
-    assert!(public_target(SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 1)));
+    assert!(!public_target(SocketAddr::new(Ipv4Addr::new(8, 8, 8, 8).into(), 0)));
+    assert!(public_target(SocketAddr::new(Ipv4Addr::new(8, 8, 8, 8).into(), 1)));
 }
 
 #[test]
 fn a_public_bootstrap_opens_without_a_permit_and_keeps_its_shape_rule() {
-    let public = SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 6881);
+    let public = SocketAddr::new(Ipv4Addr::new(8, 8, 8, 8).into(), 6881);
     assert!(public_target(public));
     // A public rendezvous needs no declaration to be dialable, so the backend opens over an
     // ordinary socket; the request filter still refuses anything that is not a usable tuple.
-    let backend = DhtBackend::open(Ipv4Addr::LOCALHOST, &[public]).expect("public backend");
+    let backend = DhtBackend::open(Ipv4Addr::LOCALHOST.into(), &[public]).expect("public backend");
     backend.close().expect("close");
     for denied in [
-        SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 6881),
-        SocketAddrV4::new(Ipv4Addr::new(224, 0, 0, 1), 6881),
-        SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 0),
+        SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 6881),
+        SocketAddr::new(Ipv4Addr::new(224, 0, 0, 1).into(), 6881),
+        SocketAddr::new(Ipv4Addr::new(8, 8, 8, 8).into(), 0),
     ] {
         assert!(matches!(
-            DhtBackend::open(Ipv4Addr::LOCALHOST, &[denied]),
+            DhtBackend::open(Ipv4Addr::LOCALHOST.into(), &[denied]),
             Err(bee_core::Error::Rpc(bee_core::RpcFailure::DhtBootstrapNotPermitted))
         ));
     }

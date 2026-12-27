@@ -13,7 +13,7 @@ use bee_core::{
     transport::{is_unicast_ip, is_unicast_target},
 };
 use mainline::{Dht, Id, PutError, PutQueryError, RequestError};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
 
@@ -33,10 +33,10 @@ pub(super) const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 type LookupPause = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
 #[cfg(test)]
-pub(super) struct OpenPause {
+pub(crate) struct OpenPause {
     pub(super) entered: std::sync::mpsc::Sender<()>,
     pub(super) release: std::sync::mpsc::Receiver<()>,
-    pub(super) local: std::sync::mpsc::Sender<SocketAddrV4>,
+    pub(super) local: std::sync::mpsc::Sender<SocketAddr>,
 }
 
 /// One DHT actor and one active query.
@@ -44,7 +44,7 @@ pub struct DhtBackend {
     state: Mutex<State>,
     /// Held for a whole lookup or announce; a second caller is refused, never queued.
     active: Mutex<()>,
-    local: SocketAddrV4,
+    local: SocketAddr,
     /// The backend's shared I/O health, when it owns one; `None` for an ordinary OS socket.
     native_status: Option<Arc<IoStatus>>,
     /// Whether this backend was opened for a private testnet.
@@ -79,7 +79,7 @@ impl DhtBackend {
     /// Bootstrap addresses are used as given: this call never resolves names.
     ///
     /// Blocks while the actor thread starts and binds its UDP socket.
-    pub fn open(local: Ipv4Addr, bootstrap: &[SocketAddrV4]) -> Result<Self> {
+    pub fn open(local: IpAddr, bootstrap: &[SocketAddr]) -> Result<Self> {
         Self::open_guarded(
             local,
             bootstrap,
@@ -90,8 +90,8 @@ impl DhtBackend {
     }
 
     pub(super) fn open_guarded(
-        local: Ipv4Addr,
-        bootstrap: &[SocketAddrV4],
+        local: IpAddr,
+        bootstrap: &[SocketAddr],
         guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
         #[cfg(test)] pause: Option<OpenPause>,
     ) -> Result<Self> {
@@ -99,6 +99,7 @@ impl DhtBackend {
             local,
             bootstrap,
             super::discovery::DhtOptions::default(),
+            None,
             guard,
             #[cfg(test)]
             pause,
@@ -106,9 +107,10 @@ impl DhtBackend {
     }
 
     pub(super) fn open_configured_guarded(
-        local: Ipv4Addr,
-        bootstrap: &[SocketAddrV4],
+        local: IpAddr,
+        bootstrap: &[SocketAddr],
         options: super::discovery::DhtOptions,
+        peers: Option<mainline::SharedPeers>,
         guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
         #[cfg(test)] pause: Option<OpenPause>,
     ) -> Result<Self> {
@@ -116,25 +118,38 @@ impl DhtBackend {
         if bootstrap.len() > MAX_BOOTSTRAP || (bootstrap.is_empty() && read_only) {
             return Err(Error::Invalid("DHT_BOOTSTRAP_LIMIT"));
         }
-        if options.listen_port == Some(0) || options.public_ip.is_some_and(|ip| !usable_source(IpAddr::V4(ip))) {
+        if options.listen_port == Some(0)
+            || options
+                .public_ip
+                .is_some_and(|ip| !usable_source(ip) || ip.is_ipv4() != local.is_ipv4())
+        {
             return Err(Error::Dht(bee_core::DhtError::LocalAddressNotPermitted));
         }
-        if !usable_source(IpAddr::V4(local)) {
+        if !usable_source(local) {
             return Err(Error::Dht(bee_core::DhtError::LocalAddressNotPermitted));
         }
-        if bootstrap.iter().any(|address| !unicast(*address)) {
+        if bootstrap
+            .iter()
+            .any(|address| !unicast(*address) || address.is_ipv4() != local.is_ipv4())
+        {
             return Err(Error::Rpc(RpcFailure::DhtBootstrapNotPermitted));
         }
         // Naming a non-public bootstrap is the operator's explicit opt-in for a private testnet;
         // it also decides which target rule every request of this backend has to pass.
         let private_targets = bootstrap.iter().any(|address| !public_target(*address))
-            || (bootstrap.is_empty() && !public_target(SocketAddrV4::new(options.public_ip.unwrap_or(local), 1)));
+            || (bootstrap.is_empty() && !public_target(SocketAddr::new(options.public_ip.unwrap_or(local), 1)));
         // A public rendezvous publishes reachability, so its announcements need the live fence.
         let requires_guard = !private_targets;
         // The filter is a plain fn pointer and cannot capture, so it names the one rule every
         // request has to pass. It runs before a request is sent or registered, which is what keeps
         // a poisoned routing table from probing an address the operator never declared.
         let mut builder = Dht::builder();
+        if let Some(shared_peers) = peers {
+            builder.server_settings(mainline::ServerSettings {
+                shared_peers: Some(shared_peers),
+                ..Default::default()
+            });
+        }
         if read_only {
             builder.client_only();
         } else if bootstrap.is_empty()
@@ -194,15 +209,16 @@ impl DhtBackend {
     }
 
     /// Requests the isolated build may even consider; `check_dht_endpoint` still narrows them.
-    fn fixture_target(address: SocketAddrV4) -> bool {
+    fn fixture_target(address: SocketAddr) -> bool {
         public_target(address)
-            || (matches!(address.ip().octets(), [11, 0, 0, 1..=3]) && (6881..=6883).contains(&address.port()))
+            || (matches!(address.ip(), IpAddr::V4(ip) if matches!(ip.octets(), [11, 0, 0, 1..=3]))
+                && (6881..=6883).contains(&address.port()))
     }
 
     pub(super) fn open_native_guarded(
         permit: crate::permit::HostPermit,
-        local: SocketAddrV4,
-        bootstrap: &[SocketAddrV4],
+        local: SocketAddr,
+        bootstrap: &[SocketAddr],
         guard: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<Self> {
         if !(1..=MAX_BOOTSTRAP).contains(&bootstrap.len()) {
@@ -211,7 +227,7 @@ impl DhtBackend {
         permit.check()?;
         let isolated = permit.core().isolated_dht_role();
         for target in bootstrap {
-            if !isolated && !public_target(*target) {
+            if target.is_ipv4() != local.is_ipv4() || (!isolated && !public_target(*target)) {
                 return Err(Error::Rpc(RpcFailure::DhtBootstrapNotPermitted));
             }
             permit.core().check_dht_endpoint(*target)?;
@@ -222,7 +238,7 @@ impl DhtBackend {
         let mut builder = Dht::builder();
         builder
             .client_only()
-            .bind_address(*local.ip())
+            .bind_address(local.ip())
             .port(local.port())
             .bootstrap(bootstrap)
             .request_filter(if isolated { Self::fixture_target } else { default_target })
@@ -269,7 +285,7 @@ impl DhtBackend {
     /// The actual UDP socket address of the DHT actor.
     ///
     /// The mesh must listen on another port: an announce never borrows this one.
-    pub fn local_addr(&self) -> SocketAddrV4 {
+    pub fn local_addr(&self) -> SocketAddr {
         self.local
     }
 
@@ -302,7 +318,7 @@ impl DhtBackend {
     /// itself ends at the library's bounded deadline; a returned set may therefore be partial
     /// and does not prove that the complete DHT traversal finished.
     #[allow(deprecated)]
-    pub fn lookup(&self, key: [u8; 20]) -> Result<Vec<SocketAddrV4>> {
+    pub fn lookup(&self, key: [u8; 20]) -> Result<Vec<SocketAddr>> {
         let _active = self.enter()?;
         let epoch = self.native_status.as_ref().map(|status| status.sample()).transpose()?;
         #[cfg(test)]
@@ -329,7 +345,7 @@ impl DhtBackend {
                     {
                         raw = raw.saturating_add(1);
                         zero = zero.saturating_add(usize::from(peer.port() == 0));
-                        private = private.saturating_add(usize::from(peer.ip().is_private()));
+                        private = private.saturating_add(usize::from(!public_target(peer)));
                     }
                     if found.len() < MAX_RESULTS && self.scoped_target(peer) && !found.contains(&peer) {
                         found.push(peer);
@@ -362,26 +378,26 @@ impl DhtBackend {
     ///
     /// Blocks the calling thread until the library ends the announce query; run it on a blocking
     /// thread, never on the reactor.
-    pub fn announce(&self, key: [u8; 20], external: SocketAddrV4) -> Result<()> {
+    pub fn announce(&self, key: [u8; 20], external: SocketAddr) -> Result<()> {
         self.announce_with(key, external, None, None)
     }
 
     /// Announce with the Node's own mesh-socket WAN observation.
     ///
     /// A public announcement requires `mesh`; a lab backend may fall back to the KRPC vote.
-    pub fn announce_observed(&self, key: [u8; 20], external: SocketAddrV4, mesh: SocketAddrV4) -> Result<()> {
+    pub fn announce_observed(&self, key: [u8; 20], external: SocketAddr, mesh: SocketAddr) -> Result<()> {
         let guard: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(|| true);
-        self.announce_with(key, external, Some(*mesh.ip()), Some(guard))
+        self.announce_with(key, external, Some(mesh.ip()), Some(guard))
     }
 
     /// Announce one relation index with the Node's explicit external-IP proof and live fence.
     pub(crate) fn announce_relation_guarded(
         &self,
         key: [u8; 20],
-        external: SocketAddrV4,
+        external: SocketAddr,
         guard: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<()> {
-        self.announce_with(key, external, Some(*external.ip()), Some(guard))
+        self.announce_with(key, external, Some(external.ip()), Some(guard))
     }
 
     /// The optional fence covers actor registration, token wait and every PUT send attempt.
@@ -392,7 +408,7 @@ impl DhtBackend {
     pub(super) fn announce_guarded(
         &self,
         key: [u8; 20],
-        external: SocketAddrV4,
+        external: SocketAddr,
         guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     ) -> Result<()> {
         self.announce_with(key, external, None, guard)
@@ -402,8 +418,8 @@ impl DhtBackend {
     pub(super) fn announce_with(
         &self,
         key: [u8; 20],
-        external: SocketAddrV4,
-        mesh: Option<Ipv4Addr>,
+        external: SocketAddr,
+        mesh: Option<IpAddr>,
         guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     ) -> Result<()> {
         // A permit-backed backend publishes on behalf of a Node whose authority can end at any
@@ -415,6 +431,9 @@ impl DhtBackend {
         if (self.requires_guard || public_target(external)) && guard.is_none() {
             return Err(Error::Dht(bee_core::DhtError::AnnounceGuardRequired));
         }
+        if external.is_ipv4() != self.local.is_ipv4() {
+            return Err(Error::Dht(bee_core::DhtError::MeshAddressNotPermitted));
+        }
         let _active = self.enter()?;
         let epoch = self.native_status.as_ref().map(|status| status.sample()).transpose()?;
         let client = self.client()?;
@@ -422,7 +441,7 @@ impl DhtBackend {
         verify_announce(
             ObservedWan {
                 mesh,
-                public: info.public_address().map(|public| *public.ip()),
+                public: info.public_address().map(|public| public.ip()),
             },
             external,
             self.local.port(),
@@ -541,7 +560,7 @@ impl DhtBackend {
     ///
     /// The backend's own opt-in decides: a lab backend that was opened on a non-public bootstrap
     /// admits private and loopback results, while a public backend admits only public ones.
-    fn scoped_target(&self, address: SocketAddrV4) -> bool {
+    fn scoped_target(&self, address: SocketAddr) -> bool {
         if self.private_targets {
             lab_target(address)
         } else {
@@ -566,7 +585,7 @@ impl DhtBackend {
 ///   observation.
 pub(super) fn verify_announce(
     observed: ObservedWan,
-    external: SocketAddrV4,
+    external: SocketAddr,
     dht_port: u16,
     private_targets: bool,
 ) -> Result<()> {
@@ -589,7 +608,7 @@ pub(super) fn verify_announce(
     }) else {
         return Err(Error::Dht(bee_core::DhtError::WanUnknown));
     };
-    if observed_ip != *external.ip() {
+    if observed_ip != external.ip() {
         return Err(Error::Dht(bee_core::DhtError::WanMismatch));
     }
     Ok(())
@@ -599,14 +618,18 @@ pub(super) fn verify_announce(
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct ObservedWan {
     /// The Node's own mesh-socket observation, the only one a public announcement accepts.
-    pub(super) mesh: Option<Ipv4Addr>,
+    pub(super) mesh: Option<IpAddr>,
     /// The KRPC majority vote; used only to corroborate a lab announcement.
-    pub(super) public: Option<Ipv4Addr>,
+    pub(super) public: Option<IpAddr>,
 }
 
 /// A usable candidate: a unicast tuple a transport can actually dial.
-pub(super) fn unicast(address: SocketAddrV4) -> bool {
-    is_unicast_target(SocketAddr::V4(address))
+pub(super) fn unicast(address: SocketAddr) -> bool {
+    is_unicast_target(address)
+        && match address {
+            SocketAddr::V4(_) => true,
+            SocketAddr::V6(v6) => v6.scope_id() == 0 && v6.flowinfo() == 0 && v6.ip().to_ipv4_mapped().is_none(),
+        }
 }
 
 /// The default request filter for a public rendezvous.
@@ -614,7 +637,7 @@ pub(super) fn unicast(address: SocketAddrV4) -> bool {
 /// Only a public target is admitted, which is the rule every production query uses. A private,
 /// loopback or link-local address is never learned into a routing table as a dialable target, so a
 /// poisoned node table cannot point this backend at a local UDP service.
-fn default_target(address: SocketAddrV4) -> bool {
+fn default_target(address: SocketAddr) -> bool {
     unicast(address) && public_target(address)
 }
 
@@ -625,16 +648,20 @@ fn default_target(address: SocketAddrV4) -> bool {
 /// loopback, private and link-local targets. A backend opened on a public list keeps
 /// [`default_target`], which is why neither a production node nor a poisoned public table can be
 /// turned into a prober of local UDP services.
-fn lab_target(address: SocketAddrV4) -> bool {
+fn lab_target(address: SocketAddr) -> bool {
     if !unicast(address) {
         return false;
     }
-    public_target(address) || address.ip().is_loopback() || address.ip().is_private() || address.ip().is_link_local()
+    public_target(address)
+        || match address.ip() {
+            IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+            IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
+        }
 }
 
 /// Whether one local address may be bound as the DHT source.
 fn usable_source(ip: IpAddr) -> bool {
-    is_unicast_ip(ip) && is_unicast_target(SocketAddr::new(ip, 1))
+    is_unicast_ip(ip) && unicast(SocketAddr::new(ip, 1))
 }
 
 fn request_error(error: RequestError) -> Error {
@@ -663,22 +690,48 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod native_boundary_tests {
     use super::super::discovery::DhtOptions;
     use super::*;
+    use std::net::Ipv4Addr;
 
     #[test]
     fn empty_bootstrap_peer_and_follower_exchange_a_private_entry() -> Result<()> {
-        let first = DhtBackend::open(Ipv4Addr::LOCALHOST, &[])?;
-        let follower = DhtBackend::open(Ipv4Addr::LOCALHOST, &[first.local_addr()])?;
-        // Wait for the follower's FindNode exchange to teach the first peer its address.
-        #[allow(deprecated)]
-        let joined = follower.client()?.bootstrapped();
-        assert!(joined);
-        let key = [71; 20];
-        let mesh = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 45123);
-        first.lookup(key)?;
-        first.announce(key, mesh)?;
-        assert!(follower.lookup(key)?.contains(&mesh));
-        follower.close()?;
-        first.close()?;
+        for local in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        ] {
+            let first = DhtBackend::open(local, &[])?;
+            let shared = mainline::SharedPeers::default();
+            let follower = DhtBackend::open_configured_guarded(
+                local,
+                &[first.local_addr()],
+                DhtOptions::default(),
+                Some(shared.clone()),
+                None,
+                None,
+            )?;
+            // Wait for the follower's FindNode exchange to teach the first peer its address.
+            #[allow(deprecated)]
+            let joined = follower.client()?.bootstrapped();
+            assert!(joined);
+            let key = [71; 20];
+            let mesh = SocketAddr::new(local, 45123);
+            first.lookup(key)?;
+            first.announce(key, mesh)?;
+            assert!(follower.lookup(key)?.contains(&mesh));
+            // 同一路由器的另一族只能返回已通过原族令牌检查的 peer，不能改写公告的源 IP。
+            let other = if local.is_ipv4() {
+                IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+            } else {
+                IpAddr::V4(Ipv4Addr::LOCALHOST)
+            };
+            let router =
+                DhtBackend::open_configured_guarded(other, &[], DhtOptions::default(), Some(shared), None, None)?;
+            let reader = DhtBackend::open(other, &[router.local_addr()])?;
+            assert!(reader.lookup(key)?.contains(&mesh));
+            reader.close()?;
+            router.close()?;
+            follower.close()?;
+            first.close()?;
+        }
         Ok(())
     }
 
@@ -686,12 +739,13 @@ mod native_boundary_tests {
     fn empty_bootstrap_requires_peer_participation() -> Result<()> {
         let open = |read_only| {
             DhtBackend::open_configured_guarded(
-                Ipv4Addr::LOCALHOST,
+                Ipv4Addr::LOCALHOST.into(),
                 &[],
                 DhtOptions {
                     read_only,
                     ..Default::default()
                 },
+                None,
                 None,
                 None,
             )
@@ -705,16 +759,16 @@ mod native_boundary_tests {
 
     #[test]
     fn public_and_private_targets_share_one_shape_rule() {
-        let public: SocketAddrV4 = "8.8.8.8:6881".parse().unwrap();
-        let loopback: SocketAddrV4 = "127.0.0.1:6881".parse().unwrap();
-        let private: SocketAddrV4 = "10.231.0.2:6881".parse().unwrap();
+        let public: SocketAddr = "8.8.8.8:6881".parse().unwrap();
+        let loopback: SocketAddr = "127.0.0.1:6881".parse().unwrap();
+        let private: SocketAddr = "10.231.0.2:6881".parse().unwrap();
         for target in [public, loopback, private] {
             assert!(unicast(target), "{target}");
             assert!(lab_target(target), "{target}");
         }
         // A wildcard, group, broadcast or port-0 tuple is never a dialable target.
         for denied in ["0.0.0.0:6881", "224.0.0.1:6881", "255.255.255.255:6881"] {
-            let denied: SocketAddrV4 = denied.parse().unwrap();
+            let denied: SocketAddr = denied.parse().unwrap();
             assert!(!unicast(denied), "{denied}");
             assert!(!lab_target(denied), "{denied}");
             assert!(!default_target(denied), "{denied}");
@@ -726,14 +780,20 @@ mod native_boundary_tests {
             assert!(!default_target(scoped), "{scoped}");
         }
         assert!(!unicast("8.8.8.8:0".parse().unwrap()));
+        let loopback6: SocketAddr = "[::1]:6881".parse().unwrap();
+        let public6: SocketAddr = "[2606:4700:4700::1111]:6881".parse().unwrap();
+        assert!(lab_target(loopback6));
+        assert!(!default_target(loopback6));
+        assert!(default_target(public6));
+        assert!(!default_target("[2001:db8::1]:6881".parse().unwrap()));
         // An announcement carries the WAN the DHT itself confirmed, so both an unconfirmed and a
         // contradicting answer are refused, and the DHT socket's own port is never borrowed.
-        let vote = |ip: SocketAddrV4| ObservedWan {
+        let vote = |ip: SocketAddr| ObservedWan {
             mesh: None,
-            public: Some(*ip.ip()),
+            public: Some(ip.ip()),
         };
-        let mesh = |ip: SocketAddrV4| ObservedWan {
-            mesh: Some(*ip.ip()),
+        let mesh = |ip: SocketAddr| ObservedWan {
+            mesh: Some(ip.ip()),
             public: None,
         };
         assert!(verify_announce(ObservedWan::default(), public, 6881, false).is_err());

@@ -12,7 +12,7 @@
 use crate::native::Protocol;
 use crate::transport::is_unicast_target;
 use crate::{Error, NodeId, Result, TransportError};
-use std::net::{IpAddr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
@@ -153,7 +153,7 @@ pub trait TransportPolicy: Send + Sync {
     fn check_discovery_peer(&self, protocol: Protocol, peer: NodeId, remote: SocketAddr) -> Result<()>;
 
     /// Public DHT rendezvous target.
-    fn check_dht_endpoint(&self, remote: SocketAddrV4) -> Result<()>;
+    fn check_dht_endpoint(&self, remote: SocketAddr) -> Result<()>;
 
     /// Local interface index that owns `address`; `0` when this policy publishes none.
     fn interface_index(&self, address: IpAddr) -> Result<u32>;
@@ -398,7 +398,7 @@ impl TransportPolicy for DirectPolicy {
         self.check_peer(protocol, peer, remote)
     }
 
-    fn check_dht_endpoint(&self, remote: SocketAddrV4) -> Result<()> {
+    fn check_dht_endpoint(&self, remote: SocketAddr) -> Result<()> {
         self.check_alive()?;
         require(
             crate::native::public_dht_target(remote),

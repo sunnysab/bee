@@ -182,8 +182,8 @@ fn status(monotonic: u64, policy: &'static str) -> Value {
             "bootstrap_observations": [],
             "tcp_carriers": 0,
             "reachable": [
-                {"peer": direct_peer, "active_paths": 1},
-                {"peer": relay_peer, "active_paths": 1},
+                {"peer": direct_peer, "active_paths": 1, "helper": null, "punch_stage":"direct", "punch_reason":"none", "authentication":"authenticated", "business_next_hops":[direct_peer], "path_reason":"direct_flow_binding"},
+                {"peer": relay_peer, "active_paths": 1, "helper": direct_peer, "punch_stage":"probing", "punch_reason":"none", "authentication":"not_started", "business_next_hops":[node(0xc3)], "path_reason":"direct_unavailable"},
             ],
             "neighbors": [
                 {
@@ -481,10 +481,15 @@ fn show_summarizes_observations_without_inventing_routes() {
     current["diagnostics"]["reachable"]
         .as_array_mut()
         .unwrap()
-        .push(json!({"peer":node(0xd4),"active_paths":1}));
+        .push(json!({"peer":node(0xd4),"active_paths":1,"helper":null,"punch_stage":"idle","punch_reason":"no_announcement","authentication":"not_started","business_next_hops":[],"path_reason":"relay_ready_unbound"}));
     current["connectivity"] = json!({
         "dht": {
-            "enabled": true, "read_only": false, "cleanup_pending": false, "local": null,
+            "enabled": true, "read_only": false, "cleanup_pending": false, "partial": true,
+            "ipv4": {"state":"running","source":"127.0.0.1:40000","local":"127.0.0.1:9001",
+                "generation":1,"sequence":2,"hints_count":0,"querying":false},
+            "ipv6": {"state":"resolution_failed","source":"[::1]:40000","generation":1,
+                "retry_ms":5000,"sequence":0,"hints_count":0,"querying":false,"error":"DHT_BOOTSTRAP_UNRESOLVED",
+                "announce_error":"DHT_PUT_FAILED"},
             "announce_enabled": true, "sequence": null, "generation": null,
             "hints_count": 0, "last_error": "DISCOVERY_LOOKUP_EMPTY",
             "last_announce_error": "DHT_PUT_FAILED"
@@ -544,11 +549,41 @@ fn show_summarizes_observations_without_inventing_routes() {
     );
     assert!(peers.next().unwrap().contains("  已安装路径  无已报告明细\n"), "{text}");
     assert!(peers.next().unwrap().contains("  已安装路径  未报告明细\n"), "{text}");
-    assert!(text.contains("DHT  已启用 候选=0 查询错误=DISCOVERY_LOOKUP_EMPTY 公告=已启用 公告错误=DHT_PUT_FAILED"));
+    assert!(text.contains(
+        "DHT  已启用 候选=0 查询错误=DISCOVERY_LOOKUP_EMPTY 公告=已启用 公告错误=DHT_PUT_FAILED 部分可用=是"
+    ));
+    assert!(text.contains("IPv4  状态=running 来源=127.0.0.1:40000 监听=127.0.0.1:9001"));
+    assert!(text.contains("IPv6  状态=resolution_failed 来源=[::1]:40000 监听=- 代次=1 重试(ms)=5000"));
+    assert!(text.contains("查询错误=DHT_BOOTSTRAP_UNRESOLVED"));
     assert!(text.contains("端口映射  192.168.2.5:47818 -> 198.51.100.1:47818（网关报告）"));
     assert_eq!(text.matches("STUN  套接字=0 外部地址=198.51.100.1:47818").count(), 1);
     assert!(text.contains("STUN  套接字=1 外部地址=198.51.100.1:47819"));
     assert!(text.contains("打洞  轮数=2 已验证轮数=1"));
+
+    let server = control.serve(vec![line(&current)]);
+    let selected = bee_command()
+        .args(["member", "show", &node(0), "--socket"])
+        .arg(control.socket())
+        .output()
+        .unwrap();
+    assert!(selected.status.success(), "{selected:?}");
+    let selected = String::from_utf8(selected.stdout).unwrap();
+    assert!(selected.contains("候选  127.0.0.1:40001"), "{selected}");
+    assert!(selected.contains("发送=0 收到=0"), "{selected}");
+    assert!(!selected.contains("[0, 0, 0"), "{selected}");
+    assert_eq!(server.join().unwrap().len(), 1);
+
+    let server = control.serve(vec![line(&current)]);
+    let selected = bee_command()
+        .args(["member", "show", &node(0), "--json", "--socket"])
+        .arg(control.socket())
+        .output()
+        .unwrap();
+    let document = single_json(&selected);
+    assert_eq!(document["event"], "member");
+    assert_eq!(document["node"], node(0));
+    assert_eq!(document["punch"].as_array().unwrap().len(), 2);
+    assert_eq!(server.join().unwrap().len(), 1);
 }
 
 #[test]
@@ -568,9 +603,13 @@ fn show_reports_unified_peering_relation_status() {
         "generation":1,"active":true,"expires":7000,
         "discovery":purpose,"access":purpose,"relay":purpose,"resources":purpose,
         "dht":{"configured_mode":"announce","local_mode":"announce","effective_mode":"announce",
-            "bootstrap_ready":true,"has_announce_proof":true,"fixed_endpoints":1,"dht_candidates":2,
-            "service_candidates":1,"confirmed_candidates":1,"last_lookup_age_ms":1500,
-            "announce_renewals":1},
+            "partial":true,"fixed_endpoints":1,"dht_candidates":2,"service_candidates":1,"confirmed_candidates":1,
+            "ipv4":{"socket":0,"state":"ready","source":"127.0.0.1","local":"127.0.0.1:9001",
+                "effective_mode":"announce","bootstrap_ready":true,"has_announce_proof":true,
+                "last_lookup_age_ms":1500,"lookup_results":2,"announce_renewals":1},
+            "ipv6":{"socket":1,"state":"retrying","effective_mode":"lookup","bootstrap_ready":false,
+                "has_announce_proof":false,"last_lookup_error":"DHT_BOOTSTRAP","retry_in_ms":5000,
+                "lookup_results":0,"announce_renewals":0}},
         "member_sessions":2,"relation_sessions":1,"privacy_member_sessions":1,
         "forward_routes":1,"ready_paths":1,"active_flows":1,"remote_members":2,
         "peer_candidates":1,"has_directory":true,"local_member_credential":true,
@@ -588,8 +627,11 @@ fn show_reports_unified_peering_relation_status() {
     assert!(text.contains("用途  发现=approved 访问=approved 中继=approved 资源=approved"));
     assert!(text.contains("材料  本网成员凭据=是 对端访问凭据=1 目录=是 远端成员=2 候选=1"));
     assert!(text.contains(
-        "DHT  配置=announce 本地=announce 生效=announce 固定入口=1 DHT候选=2 已确认=1 服务候选=1 公告证明=是"
+        "DHT  配置=announce 本地=announce 生效=announce 固定入口=1 DHT候选=2 已确认=1 服务候选=1 部分可用=是"
     ));
+    assert!(text.contains("IPv4  状态=ready 生效=announce 绑定=0 来源=127.0.0.1 监听=127.0.0.1:9001 公告证明=是"));
+    assert!(text.contains("IPv6  状态=retrying 生效=lookup 绑定=1"));
+    assert!(text.contains("重试(ms)=5000 查询错误=DHT_BOOTSTRAP"));
     assert!(text.contains("路径  关系会话=1 隐私会话=1 转发路由=1 就绪路径=1 活跃流=1"));
     assert!(
         text.contains("路径等待  等待=1 已发送=2 平均等待(ms)=635 最长等待(ms)=900 队列满=4 失效=3 发送失败=1 过期=2")

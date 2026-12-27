@@ -81,7 +81,7 @@ pub(super) fn members(
         .collect()
 }
 
-pub(super) fn config(scratch: &Scratch, bootstrap: Vec<SocketAddrV4>) -> Config {
+pub(super) fn config(scratch: &Scratch, bootstrap: Vec<SocketAddr>) -> Config {
     Config {
         secret: scratch.record(),
         seeds: Vec::new(),
@@ -270,7 +270,7 @@ fn protected_seed_start_validation_precedes_admission() -> Result<()> {
                 |error| matches!(error, Error::Invalid("DISCOVERY_SECRET_PATH"))
             }
             1 => {
-                options.bootstrap.push(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+                options.bootstrap.push(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into());
                 |error| matches!(error, Error::Invalid("DISCOVERY_BOOTSTRAP_PORT"))
             }
             _ => {
@@ -337,7 +337,7 @@ fn protected_seed_load_then_worker_lookup_authenticates_real_udp_and_data() -> R
     let announcer = backend(&bootstrap)?;
     settle();
     let _wan = announcer.lookup(key)?;
-    announcer.announce(key, mesh)?;
+    announcer.announce(key, mesh.into())?;
     announcer.close()?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     let loaded = DiscoverySeeds::load(&path_on_disk, nodes[0].trust.network, a_id)?;
@@ -388,7 +388,7 @@ fn protected_seed_same_key_stranger_and_wrong_key_grant_no_channel() -> Result<(
         let announced_key = if wrong_key { OTHER_KEY } else { key };
         settle();
         let _wan = announcer.lookup(announced_key)?;
-        announcer.announce(announced_key, mesh)?;
+        announcer.announce(announced_key, mesh.into())?;
         announcer.close()?;
         let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
         let loaded = DiscoverySeeds::load(&path_on_disk, nodes[0].trust.network, a_id)?;

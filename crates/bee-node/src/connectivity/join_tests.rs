@@ -102,8 +102,8 @@ fn protected_key(scratch: &Scratch, network: NetworkId) -> Result<[u8; 20]> {
     Ok(loaded)
 }
 
-fn backend(bootstrap: &[SocketAddrV4]) -> Result<DhtBackend> {
-    DhtBackend::open(Ipv4Addr::LOCALHOST, bootstrap)
+fn backend(bootstrap: &[SocketAddr]) -> Result<DhtBackend> {
+    DhtBackend::open(Ipv4Addr::LOCALHOST.into(), bootstrap)
 }
 
 /// The library's client request budget and the fixture's own routing warm-up are the only waits in
@@ -138,17 +138,17 @@ fn a_protected_key_and_a_private_dht_seed_exactly_one_authenticated_data_path() 
     let announcer = backend(&bootstrap)?;
     let searcher = backend(&bootstrap)?;
     assert_ne!(announcer.local_addr().port(), mesh.port());
-    assert!(!bootstrap.contains(&mesh));
+    assert!(!bootstrap.contains(&mesh.into()));
 
     // The announce carries only a WAN the DHT itself already observed, so the lookup comes first.
     settle();
     let _wan = announcer.lookup(key)?;
-    announcer.announce(key, mesh)?;
+    announcer.announce(key, mesh.into())?;
 
     settle();
     let discovered = searcher.lookup(key)?;
     assert!(
-        discovered.contains(&mesh),
+        discovered.contains(&mesh.into()),
         "announced mesh tuple missing: {discovered:?}"
     );
     assert!(
@@ -232,14 +232,20 @@ fn a_poisoned_address_and_a_foreign_key_grant_no_hop_session_or_route() -> Resul
     let searcher = backend(&bootstrap)?;
     settle();
     let _wan = announcer.lookup(key)?;
-    announcer.announce(key, poisoned)?;
+    announcer.announce(key, poisoned.into())?;
 
     settle();
     let discovered = searcher.lookup(key)?;
-    assert!(discovered.contains(&poisoned), "poisoned tuple missing: {discovered:?}");
+    assert!(
+        discovered.contains(&poisoned.into()),
+        "poisoned tuple missing: {discovered:?}"
+    );
     settle();
     let unrelated = searcher.lookup(OTHER_KEY)?;
-    assert!(!unrelated.contains(&poisoned), "an announcement leaked across keys");
+    assert!(
+        !unrelated.contains(&poisoned.into()),
+        "an announcement leaked across keys"
+    );
     announcer.close()?;
     searcher.close()?;
 
@@ -318,8 +324,8 @@ fn owned_known_peer_connects_with_discovery_off_and_unreachable_bootstrap() -> R
     };
     // The discovery options this network would need: no seed at all and a router that cannot answer.
     // They are never handed to `enable_discovery`, because this case has to pass without a worker.
-    let options = protected_seeds::config(&scratch, vec![unreachable]);
-    assert_eq!(options.bootstrap, vec![unreachable]);
+    let options = protected_seeds::config(&scratch, vec![SocketAddr::V4(unreachable)]);
+    assert_eq!(options.bootstrap, vec![SocketAddr::V4(unreachable)]);
     assert!(options.seeds.is_empty() && !options.announce);
     for node in &nodes {
         assert!(!node.discovery_enabled());

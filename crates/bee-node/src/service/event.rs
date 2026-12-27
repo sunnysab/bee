@@ -4,7 +4,7 @@ use crate::egress::EgressStats;
 use crate::member_status::{MeshStatus, MulticastStatus, PathMetricsRecord, SchedulerStatus};
 use crate::status::WindowsTunStatus;
 use serde::Serialize;
-use std::net::{IpAddr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, SocketAddr};
 
 /// 停机统计快照；装箱以避免放大 [`NodeEvent`] 的每个值。
 #[derive(Clone, Debug, Serialize)]
@@ -161,7 +161,7 @@ pub enum NodeEvent {
         source: &'static str,
         result: String,
         peer: String,
-        remote: SocketAddrV4,
+        remote: SocketAddr,
         elapsed_ms: u64,
     },
     DiscoveryNeighborRecovered {
@@ -171,7 +171,7 @@ pub enum NodeEvent {
     },
     DiscoveryNeighborLost {
         peer: String,
-        previous_udp: Option<SocketAddrV4>,
+        previous_udp: Option<SocketAddr>,
     },
     DnsZoneRejected {
         reason: String,

@@ -466,7 +466,10 @@ fn fixture_reply_matches_the_store_reader_and_mainline_contract() {
             let MessageType::Response(ResponseSpecific::GetPeers(answer)) = message.message_type else {
                 panic!("expected a get_peers response, got {:?}", message.message_type);
             };
-            assert_eq!(answer.values, values);
+            assert_eq!(
+                answer.values,
+                values.iter().copied().map(std::net::SocketAddr::V4).collect::<Vec<_>>()
+            );
             assert_eq!(answer.responder_id.as_bytes(), &id);
         }
     }
@@ -863,7 +866,9 @@ fn fixture(seed: bool) -> Result<()> {
             #[allow(deprecated)]
             let answer = seeder.try_get_peers(mainline::Id::from(key));
             if let Ok((batches, _)) = answer
-                && batches.flatten().any(|peer| peer == announced)
+                && batches
+                    .flatten()
+                    .any(|peer| peer == std::net::SocketAddr::V4(announced))
             {
                 readable = true;
                 break;
@@ -931,7 +936,7 @@ fn fixture(seed: bool) -> Result<()> {
         let config = |bootstrap: Vec<SocketAddrV4>, names: Vec<String>| crate::connectivity::discovery::Config {
             secret: scratch.record(),
             seeds: vec![],
-            bootstrap,
+            bootstrap: bootstrap.into_iter().map(std::net::SocketAddr::V4).collect(),
             bootstrap_names: names,
             options: crate::connectivity::discovery::DhtOptions {
                 read_only: Some(true),
@@ -968,7 +973,7 @@ fn fixture(seed: bool) -> Result<()> {
                 // lookup is the product's own `DISCOVERY_LOOKUP_EMPTY` batch with no hints, which
                 // is exactly the "no match" outcome this case has to observe.
                 let satisfied = if seed {
-                    snapshot.error.is_none() && snapshot.hints.contains(&announced)
+                    snapshot.error.is_none() && snapshot.hints.contains(&announced.into())
                 } else {
                     snapshot.hints.is_empty() && matches!(snapshot.error, None | Some("DISCOVERY_LOOKUP_EMPTY"))
                 };
@@ -1006,7 +1011,7 @@ fn fixture(seed: bool) -> Result<()> {
         if undeclared_hits != 0 {
             return Err(Error::Invalid("NATIVE_DHT_FIXTURE_UNDECLARED_TARGET"));
         }
-        if permit.core().check_dht_endpoint(UNDECLARED).is_ok() {
+        if permit.core().check_dht_endpoint(UNDECLARED.into()).is_ok() {
             return Err(Error::Invalid("NATIVE_DHT_FIXTURE_UNDECLARED_ALLOWED"));
         }
         // B-09: an address outside the declared endpoints cannot be admitted as a peer.
@@ -1241,7 +1246,7 @@ fn lifecycle(mode: Lifecycle) -> Result<()> {
         crate::connectivity::discovery::Config {
             secret: scratch.record(),
             seeds: vec![],
-            bootstrap: vec![BOOTSTRAP],
+            bootstrap: vec![BOOTSTRAP.into()],
             bootstrap_names: vec![],
             options: Default::default(),
             source_socket: None,
@@ -2393,7 +2398,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             crate::connectivity::discovery::Config {
                 secret: scratch.record(),
                 seeds: vec![],
-                bootstrap: vec![BOOTSTRAP],
+                bootstrap: vec![BOOTSTRAP.into()],
                 bootstrap_names: vec![],
                 options: Default::default(),
                 source_socket: None,
@@ -2520,7 +2525,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             let generation_before = node.port_mapping_serial;
             if !old_owner.current()
                 || old_observation.generation != generation_before
-                || old_approval.external != old_observation.external
+                || old_approval.external != old_observation.external.into()
             {
                 return Err(Error::Invalid("NATIVE_CHAIN_TICKET_FACT"));
             }
@@ -3037,7 +3042,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                             // confirm the record, so a stale snapshot cannot stand in for it.
                             snapshot.sequence > baseline
                                 && snapshot.error == Some("DISCOVERY_LOOKUP_EMPTY")
-                                && !snapshot.hints.contains(&observation.external)
+                                && !snapshot.hints.contains(&observation.external.into())
                         })
                 },
             );
@@ -3055,7 +3060,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                         .as_ref()
                         .and_then(|worker| worker.test_snapshot())
                         .is_some_and(|(_, snapshot)| {
-                            snapshot.error.is_none() && snapshot.hints.contains(&observation.external)
+                            snapshot.error.is_none() && snapshot.hints.contains(&observation.external.into())
                         })
                 },
             );
@@ -3382,7 +3387,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             crate::connectivity::discovery::Config {
                 secret: record_b,
                 seeds: vec![],
-                bootstrap: vec![BOOTSTRAP],
+                bootstrap: vec![BOOTSTRAP.into()],
                 bootstrap_names: vec![],
                 options: Default::default(),
                 source_socket: None,
@@ -3471,7 +3476,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 .discovery
                 .as_ref()
                 .and_then(|worker| worker.test_snapshot())
-                .is_some_and(|(_, snapshot)| snapshot.hints.contains(&observation.external));
+                .is_some_and(|(_, snapshot)| snapshot.hints.contains(&observation.external.into()));
             got
         });
         if ticket_data {
