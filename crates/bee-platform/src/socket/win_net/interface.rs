@@ -628,6 +628,7 @@ mod tests {
 
     fn adapter() -> WindowsAdapter {
         WindowsAdapter {
+            name: "Ethernet".into(),
             stable_id: "{adapter}".into(),
             ipv4_index: Some(4),
             ipv6_index: Some(6),

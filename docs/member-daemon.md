@@ -240,7 +240,7 @@ fallback_priority = 10256
 
 ## Windows 前台成员
 
-Windows 缺省使用 `userspace`，标准用户可运行，无需 Wintun。`host` 必须显式指定，并从提升权限的 PowerShell 启动。使用 `bee member join` 生成配置，在 `bind` 中指定实际承载 Mesh UDP 的本地 `IP:PORT`，例如 `192.168.50.20:48120`。不要填写通配地址或 Bee 自己的 TUN 地址。多网卡可配置多个本地地址：每个 UDP socket 固定使用其核验过的接口，系统默认出口改变时不会改走 Bee TUN。字面地址暂时不存在时成员保持运行，原地址重新出现或同一地址所属适配器的身份、索引变化时自动重建监听；若要跟随 DHCP 切换到新地址，仍需更新配置并重启。`node.status` 的 `transport` 字段报告 `offline`、`partial` 或 `available` 及等待的声明。
+Windows 缺省使用 `userspace`，标准用户可运行，无需 Wintun。`host` 必须显式指定，并从提升权限的 PowerShell 启动。入网后可将 `member.toml` 的 `bind` 改为 `["Wi-Fi:47822"]`，网卡名取自 `Get-NetAdapter` 的 `Name`。每项使用一个固定的 UDP 槽位，优先选择网卡的稳定 IPv4 地址，其次选择稳定 IPv6 地址。网卡暂时不可用时成员保持运行；地址、适配器身份或索引改变后自动重建监听。字面 `IP:PORT` 仅跟踪该地址，不跟随 DHCP 换址。不要填写通配地址或 Bee 自己的 TUN 地址。`node.status` 的 `transport` 字段报告 `offline`、`partial` 或 `available` 及等待的声明。
 
 从 [Wintun 官网](https://www.wintun.net/) 获取官方签名发行包。验证 `wintun.dll` 的 Authenticode 签名后，由管理员将与 Bee 进程架构匹配的 DLL 安装到 Windows 系统目录（x64 的 `%SystemRoot%\System32`）。Bee 不打包 DLL，只从系统目录加载；无需从其他 VPN 软件复制 DLL。首次启动由 Wintun 安装签名驱动。Bee 停止时仅移除自己的适配器，不卸载共享驱动。
 

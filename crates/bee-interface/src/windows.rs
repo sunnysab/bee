@@ -25,6 +25,8 @@ pub(crate) struct Platform;
 /// 同一次 Windows 网卡枚举中采集的身份、地址族索引和地址。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowsAdapter {
+    /// IP Helper 在本次枚举中返回的网卡友好名称。
+    pub name: String,
     /// Windows AdapterName 标识；按不透明字符串比较，设备重建时重新核对。
     pub stable_id: String,
     /// IPv4 接口索引；Windows 未提供索引时为 None。
@@ -47,6 +49,7 @@ pub fn windows_adapters(deadline: Instant) -> io::Result<Vec<WindowsAdapter>> {
             .into_iter()
             .map(|adapter| {
                 Ok(WindowsAdapter {
+                    name: adapter.link.name,
                     stable_id: adapter
                         .link
                         .stable_id

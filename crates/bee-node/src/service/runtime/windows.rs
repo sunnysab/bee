@@ -37,7 +37,7 @@ struct Config {
     ticket_file: PathBuf,
     roots: Vec<Hex<32>>,
     state_dir: PathBuf,
-    bind: Vec<SocketAddr>,
+    bind: Vec<WindowsBind>,
     control_socket: PathBuf,
     log_level: Option<String>,
     statistics: Option<ConfigValue>,
@@ -95,20 +95,80 @@ fn protected(path: &Path, max: usize) -> Result<Vec<u8>> {
     })
 }
 
-/// Fixed-address Direct UDP listeners on Windows. Each declared bind keeps its slot index so a
-/// missing address never changes another declaration's STUN or peer source.
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(try_from = "String")]
+enum WindowsBind {
+    Address(SocketAddr),
+    Interface { name: String, port: u16 },
+}
+
+impl TryFrom<String> for WindowsBind {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
+        if let Ok(address) = value.parse() {
+            return Ok(Self::Address(address));
+        }
+        let (name, port) = value.rsplit_once(':').ok_or("expected interface:port")?;
+        if name.trim().is_empty() || name.contains(':') || name.parse::<std::net::IpAddr>().is_ok() {
+            return Err("invalid interface name");
+        }
+        let port = port.parse().ok().filter(|p| *p != 0).ok_or("invalid UDP port")?;
+        Ok(Self::Interface {
+            name: name.to_owned(),
+            port,
+        })
+    }
+}
+
+impl WindowsBind {
+    fn resolve(&self, adapters: &[bee_interface::WindowsAdapter]) -> Option<SocketAddr> {
+        let Self::Interface { name, port } = self else {
+            return self.literal();
+        };
+        let mut matching = adapters.iter().filter(|a| a.up && a.name == *name);
+        let adapter = matching.next()?;
+        if matching.next().is_some() {
+            return None;
+        }
+        // 每个声明占用一个固定槽位。优先稳定 IPv4，避免地址枚举顺序变化导致反复重绑。
+        let ip = adapter
+            .addresses
+            .iter()
+            .filter(|a| !a.flags.tentative && !a.flags.duplicate && !a.flags.deprecated)
+            .filter(|a| !a.ip.is_loopback() && !a.ip.is_unspecified() && !a.ip.is_multicast())
+            .filter(|a| match a.ip {
+                std::net::IpAddr::V4(ip) => !ip.is_link_local() && !ip.is_broadcast(),
+                std::net::IpAddr::V6(ip) => {
+                    !a.flags.temporary && !ip.is_unicast_link_local() && ip.to_ipv4_mapped().is_none()
+                }
+            })
+            .map(|a| a.ip)
+            .min()?;
+        Some(SocketAddr::new(ip, *port))
+    }
+
+    fn literal(&self) -> Option<SocketAddr> {
+        match self {
+            Self::Address(address) => Some(*address),
+            Self::Interface { .. } => None,
+        }
+    }
+}
+
+type ActiveBind = (SocketAddr, Option<(String, u32)>);
+
+/// 保持声明槽位不变，地址、适配器身份或索引变化时只替换对应套接字。
 struct WindowsBindings {
-    declared: Vec<SocketAddr>,
-    active: Vec<bool>,
-    identities: Vec<Option<(String, u32)>>,
+    declared: Vec<WindowsBind>,
+    active: Vec<Option<ActiveBind>>,
     failures: std::collections::BTreeMap<usize, (u8, u64, String)>,
 }
 
 impl WindowsBindings {
-    fn new(declared: Vec<SocketAddr>) -> Self {
+    fn new(declared: Vec<WindowsBind>) -> Self {
         Self {
-            active: vec![false; declared.len()],
-            identities: vec![None; declared.len()],
+            active: vec![None; declared.len()],
             declared,
             failures: std::collections::BTreeMap::new(),
         }
@@ -155,10 +215,10 @@ impl WindowsBindings {
     }
 
     fn publish(&self, node: &mut Node) {
-        let active = self.active.iter().filter(|active| **active).count();
+        let active = self.active.iter().flatten().count();
         let mut waiting = Vec::new();
         for (index, present) in self.active.iter().enumerate() {
-            if *present {
+            if present.is_some() {
                 continue;
             }
             let reason = self
@@ -192,17 +252,16 @@ impl WindowsBindings {
 
     fn refresh(&mut self, node: &mut Node, adapters: &[bee_interface::WindowsAdapter], now: u64) -> Result<()> {
         for index in 0..self.declared.len() {
-            let address = self.declared[index];
-            let current = Self::identity(address, adapters);
-            let present = current.is_some();
-            let current_identity = current.flatten();
-            if self.active[index] && (!present || self.identities[index] != current_identity) {
+            let current = self.declared[index]
+                .resolve(adapters)
+                .and_then(|address| Self::identity(address, adapters).map(|identity| (address, identity)));
+            if self.active[index] == current {
+                continue;
+            }
+            if self.active[index].take().is_some() {
                 let _ = node.retire_direct_socket(index, now);
-                self.active[index] = false;
-                self.identities[index] = None;
-            } else if !self.active[index]
-                && let Some(identity) = current_identity
-            {
+            }
+            if let Some((address, identity)) = current {
                 if self.failures.get(&index).is_some_and(|(_, next, _)| now < *next) {
                     continue;
                 }
@@ -213,8 +272,7 @@ impl WindowsBindings {
                 })();
                 match result {
                     Ok(()) => {
-                        self.active[index] = true;
-                        self.identities[index] = Some(identity);
+                        self.active[index] = Some((address, identity));
                         self.failures.remove(&index);
                     }
                     Err(error) => {
@@ -353,7 +411,13 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
     let statistics = crate::telemetry::config::parse(config.statistics.as_ref())?;
     let level = super::output::log_level(config.log_level.as_deref().unwrap_or("info")).ok_or(BAD_CONFIG)?;
     super::output::set_log_level(level);
-    if mode == Mode::Host && config.bind.iter().any(|address| address.ip().is_unspecified()) {
+    if mode == Mode::Host
+        && config
+            .bind
+            .iter()
+            .filter_map(WindowsBind::literal)
+            .any(|a| a.ip().is_unspecified())
+    {
         return Err(Error::Invalid("WINDOWS_HOST_UNDERLAY_REQUIRED"));
     }
     let device = identity::load(&config.identity_file)?;
@@ -384,7 +448,7 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
             || !(1..=crate::MAX_NEIGHBOR_ENDPOINTS).contains(&bootstrap.endpoints.len())
             || bootstrap.endpoints.iter().any(|address| {
                 !bee_core::transport::is_unicast_target(*address)
-                    || config.bind.contains(address)
+                    || config.bind.contains(&WindowsBind::Address(*address))
                     || !bootstrap_endpoints.insert(*address)
             })
         {
@@ -436,7 +500,7 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
     for StunTarget { socket, server } in config.connectivity.stun {
         if !bee_core::transport::is_unicast_target(server)
             || server.ip().to_canonical() != server.ip()
-            || config.bind.contains(&server)
+            || config.bind.contains(&WindowsBind::Address(server))
             || bootstrap_endpoints.contains(&server)
             || stun.contains(&(socket, server))
         {
@@ -445,18 +509,16 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
                 reason: "invalid, duplicate, or incompatible endpoint",
             }));
         }
-        let declared = config
-            .bind
-            .get(socket)
-            .copied()
-            .ok_or(Error::Decode(DecodeError::InvalidValue {
-                field: "STUN server",
-                reason: "invalid, duplicate, or incompatible endpoint",
-            }))?;
+        let declared = config.bind.get(socket).ok_or(Error::Decode(DecodeError::InvalidValue {
+            field: "STUN server",
+            reason: "invalid, duplicate, or incompatible endpoint",
+        }))?;
         if server.port() == 0
             || server.ip().is_unspecified()
             || server.ip().is_multicast()
-            || declared.is_ipv6() != server.is_ipv6()
+            || declared
+                .literal()
+                .is_some_and(|address| address.is_ipv6() != server.is_ipv6())
             || node
                 .transport_policy()
                 .check_endpoint(bee_core::native::Protocol::Udp, server)
