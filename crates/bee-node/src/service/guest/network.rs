@@ -3,7 +3,7 @@
 
 use super::super::{
     NodeEvent,
-    runtime::{commands, emit, hex, keys, text, wait, wall},
+    runtime::{commands, decode, emit, hex, keys, text, wait, wall},
 };
 use crate::{
     peer_session::{FeedOutcome, PeerSession, SessionIndex, parse_data_label, parse_handshake_frame},
@@ -11,7 +11,7 @@ use crate::{
     udp::UdpSocketHandle,
 };
 use bee_core::{
-    Error, NetworkId, Result, RpcFailure,
+    Error, NetworkId, NodeId, Result, RpcFailure,
     authorization::{self, Flow, ProofVersions, SubjectIdentity, Trust, VerifiedProof},
     identity::{Identity, SubjectKind, verify_signature},
     packet::PacketView,
@@ -94,9 +94,11 @@ fn text_list(value: &ConfigValue, allow_scalar: bool) -> Result<Vec<&str>> {
 }
 
 pub(super) struct Config {
-    pub bind: Vec<SocketAddr>,
+    bind: Vec<SocketAddr>,
+    bind_device: Option<(String, u16)>,
     pub addresses: Vec<IpAddr>,
     pub bootstraps: BTreeMap<u8, SocketAddr>,
+    bootstrap_member: Option<NodeId>,
     pub routes: Vec<CidrPrefix>,
     pub peering_routes: Vec<CidrPrefix>,
     pub names: BTreeMap<String, IpAddr>,
@@ -115,6 +117,7 @@ impl Config {
                     | "address"
                     | "addresses"
                     | "bootstrap"
+                    | "bootstrap_member"
                     | "routes"
                     | "peering_routes"
                     | "names"
@@ -126,13 +129,26 @@ impl Config {
             return Err(bad());
         }
         let mut bind = Vec::new();
+        let mut bind_device = None;
         if let Some(value) = value.get("bind") {
-            for text in text_list(value, true)? {
-                let address: SocketAddr = text.parse().map_err(|_| bad())?;
-                if address.ip().is_unspecified() || address.port() == 0 || bind.contains(&address) {
-                    return Err(bad());
+            let declarations = text_list(value, true)?;
+            for text in &declarations {
+                if let Ok(address) = text.parse::<SocketAddr>() {
+                    if address.ip().is_unspecified() || address.port() == 0 || bind.contains(&address) {
+                        return Err(bad());
+                    }
+                    bind.push(address);
+                } else {
+                    let Some(crate::bind_plan::BindDeclaration::Interface { name, port }) =
+                        crate::service::member_config::bind_declaration(text, crate::bind_plan::DEFAULT_LISTEN_PORT)
+                    else {
+                        return Err(bad());
+                    };
+                    if declarations.len() != 1 || name == "bee-guest0" {
+                        return Err(bad());
+                    }
+                    bind_device = Some((name, port));
                 }
-                bind.push(address);
             }
         }
         let address_values = match (value.get("address"), value.get("addresses")) {
@@ -154,6 +170,13 @@ impl Config {
             addresses.push(address);
         }
         if addresses.is_empty() || addresses.len() > 2 {
+            return Err(bad());
+        }
+        let bootstrap_member = value
+            .get("bootstrap_member")
+            .map(|id| decode::<32>(id.as_str().ok_or_else(bad)?))
+            .transpose()?;
+        if bootstrap_member == Some([0; 32]) {
             return Err(bad());
         }
         let bootstrap_value = value.get("bootstrap").ok_or_else(bad)?;
@@ -251,8 +274,10 @@ impl Config {
         }
         Ok(Self {
             bind,
+            bind_device,
             addresses,
             bootstraps,
+            bootstrap_member,
             routes: parsed,
             peering_routes,
             names,
@@ -378,6 +403,10 @@ impl Runtime {
         let has_permit = permit.is_some();
         #[cfg(not(target_os = "linux"))]
         let has_permit = false;
+        if has_permit && config.bind_device.is_some() {
+            // HostPermit 只允许它声明的精确 listener，不能换成通配地址。
+            return Err(bad());
+        }
         if has_permit {
             #[cfg(target_os = "linux")]
             if let Some(permit) = &permit {
@@ -387,7 +416,7 @@ impl Runtime {
                         .check_endpoint(bee_core::native::Protocol::Udp, *bootstrap)?;
                 }
             }
-        } else if config.bind.is_empty() {
+        } else if config.bind.is_empty() && config.bind_device.is_none() {
             return Err(Error::Service(
                 bee_core::ServiceError::ServiceGuestRealNetworkPermitRequired,
             ));
@@ -409,6 +438,12 @@ impl Runtime {
         let ingress = {
             let mut ingress = BTreeMap::new();
             for outer in config.bootstraps.keys().copied() {
+                if let Some((name, port)) = &config.bind_device {
+                    let mut local = wildcard(outer);
+                    local.set_port(*port);
+                    ingress.insert(outer, UdpSocketHandle::bind_device(name, local)?);
+                    continue;
+                }
                 let bind = if config.bind.is_empty() {
                     match &permit {
                         Some(permit) => {
@@ -644,21 +679,31 @@ impl Runtime {
         verify_signature(&reply.issuer, &input, &reply.signature).is_ok()
     }
 
-    fn validate_reply(&self, reply: &wire::Reply, flow: FlowKey, wall: u64) -> Result<(VerifiedProof, SocketAddr)> {
+    fn verified_target(&self, reply: &wire::Reply, wall: u64) -> Result<(VerifiedProof, SocketAddr)> {
         let proof_bytes = reply.proof.ok_or_else(bad)?;
         let candidate = reply.candidate.ok_or_else(bad)?;
-        let family = if flow.destination.is_ipv4() { 4 } else { 6 };
-        if self.config.address_for(family).is_none() {
-            return Err(bad());
-        }
         let outer = if candidate.is_ipv4() { 4 } else { 6 };
-        if candidate.ip().is_unspecified() || !self.config.bootstraps.contains_key(&outer) {
+        let bootstrap = self.config.bootstrap_for_outer(outer).ok_or_else(bad)?;
+        if candidate.ip().is_unspecified() {
             return Err(bad());
         }
         let proof = self.trust.verify(&proof_bytes, wall)?;
         if proof.issuer() != reply.issuer {
             return Err(bad());
         }
+        // 签发者可能是治理根。只有证明中的目标就是配置的入口成员时，才复用其 NAT 外部地址。
+        let target = proof.target().subject();
+        let endpoint = if target.kind() == SubjectKind::Member && self.config.bootstrap_member == Some(target.id()) {
+            bootstrap
+        } else {
+            candidate
+        };
+        Ok((proof, endpoint))
+    }
+
+    fn validate_reply(&self, reply: &wire::Reply, flow: FlowKey, wall: u64) -> Result<(VerifiedProof, SocketAddr)> {
+        let (proof, candidate) = self.verified_target(reply, wall)?;
+        let family = if flow.destination.is_ipv4() { 4 } else { 6 };
         let local = self.config.address_for(family).ok_or_else(bad)?;
         if proof.initiator().subject().public() != self.identity.public()
             || proof.initiator().subject().kind() != SubjectKind::Guest
@@ -1646,16 +1691,7 @@ impl Runtime {
             return;
         }
         let result = (|| -> Result<(VerifiedProof, IpAddr, SocketAddr)> {
-            let proof_bytes = reply.proof.ok_or_else(bad)?;
-            let candidate = reply.candidate.ok_or_else(bad)?;
-            let outer = if candidate.is_ipv4() { 4 } else { 6 };
-            if candidate.ip().is_unspecified() || !self.config.bootstraps.contains_key(&outer) {
-                return Err(bad());
-            }
-            let proof = self.trust.verify(&proof_bytes, wall)?;
-            if proof.issuer() != reply.issuer {
-                return Err(bad());
-            }
+            let (proof, candidate) = self.verified_target(reply, wall)?;
             let family = pending.query.family;
             let local = self.config.address_for(family).ok_or_else(bad)?;
             let target = proof.target();

@@ -26,9 +26,10 @@ bee guest run [--policy FILE] [--json] <config>
 | --- | --- |
 | `identity_file` | Guest 本地私钥绝对路径 |
 | `network`、`roots` | 独立核验的 NetworkID 与 Authority 公钥，分别使用 12 位和 64 位小写十六进制 |
-| `bind` | 可选外层 UDP 绑定（字面 `IP:PORT`）；带 `--policy FILE` 时必须与策略声明的 UDP listener 一致，并复用同一 socket 完成注册、发现与跨网转发 |
+| `bind` | Linux 直连模式可指定一张网卡，如 `wlP1p1s0:14797`。套接字只在该设备收发，由内核选择当前源地址。也可指定字面 `IP:PORT`。使用 `--policy FILE` 时只能省略或填写策略声明的精确监听地址，不能改用网卡名。注册、发现和跨网转发复用同一套接字。 |
 | `address` 或 `addresses` | 一个地址，或 IPv4/IPv6 各至多一个地址；必须由当前治理的 Guest 地址绑定且 ACTIVE |
 | `bootstrap` | 可信 Member 的既有 `bind` 地址，可写单个地址、地址数组或 `{ ipv4 = "...", ipv6 = "..." }` |
+| `bootstrap_member` | 可选，入口 Member 的 64 位十六进制 NodeID，不是治理根公钥。仅当授权证明中的目标是该成员时，Guest 使用对应地址族的 `bootstrap` 端点建连和续期。适用于入口在 NAT 后、监听地址从 Guest 侧不可达的情况；其他目标仍使用签名回复中的候选地址。 |
 | `routes` | 本网授权目标前缀；仅需跨网或仅入站时可空或省略 |
 | `peering_routes` | 本地授权跨网前缀；不与其他路由或本机地址重叠，禁止默认路由 |
 | `names` | 可选，精确名称到目标地址的映射；仅本网 `routes`，首次包按名称查询 |

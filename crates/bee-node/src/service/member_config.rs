@@ -956,7 +956,7 @@ fn alias_config(value: Option<Field<'_>>) -> Result<String> {
     Ok(alias.to_owned())
 }
 
-fn bind_declaration(text: &str, listen_port: u16) -> Option<bind_plan::BindDeclaration> {
+pub(super) fn bind_declaration(text: &str, listen_port: u16) -> Option<bind_plan::BindDeclaration> {
     if let Ok(address) = text.parse() {
         return Some(bind_plan::BindDeclaration::Address(address));
     }

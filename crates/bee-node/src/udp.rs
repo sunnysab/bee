@@ -165,6 +165,20 @@ mod socket {
             Ok(Self::Owned(PermitUdp::bind(permit, local)?))
         }
 
+        #[cfg(target_os = "linux")]
+        pub(crate) fn bind_device(name: &str, local: SocketAddr) -> Result<Self> {
+            use socket2::{Domain, Protocol, Socket, Type};
+
+            let socket = Socket::new(Domain::for_address(local), Type::DGRAM, Some(Protocol::UDP))?;
+            if local.is_ipv6() {
+                socket.set_only_v6(true)?;
+            }
+            // 先限制设备再监听；地址由内核随网卡变化选择，不能回退到其他网卡。
+            socket.bind_device(Some(name.as_bytes()))?;
+            socket.bind(&local.into())?;
+            Ok(Self::Owned(PermitUdp::from_socket(None, socket.into())?))
+        }
+
         pub(crate) fn shared(sender: PermitUdpSender) -> Self {
             Self::Shared(sender)
         }
@@ -387,16 +401,15 @@ mod socket {
                         return Err(Error::Invalid("NATIVE_UDP_PORT_ZERO"));
                     }
                     permit.check()?;
-                    let socket = platform::bind(permit, local)?;
-                    socket.set_nonblocking(true)?;
-                    socket
+                    platform::bind(permit, local)?
                 }
-                None => {
-                    let socket = UdpSocket::bind(local)?;
-                    socket.set_nonblocking(true)?;
-                    socket
-                }
+                None => UdpSocket::bind(local)?,
             };
+            Self::from_socket(permit, socket)
+        }
+
+        fn from_socket(permit: Option<Permit>, socket: UdpSocket) -> Result<Self> {
+            socket.set_nonblocking(true)?;
             let local = socket.local_addr()?;
             Ok(Self {
                 inner: Arc::new(PermitUdpInner {
