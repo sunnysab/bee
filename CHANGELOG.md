@@ -2,6 +2,16 @@
 
 本文件记录面向用户的变更，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。更早的打包记录见 [packaging/debian/changelog](packaging/debian/changelog)。
 
+## [0.6.6](https://github.com/sunnysab/bee/releases/tag/v0.6.6) - 2026-12-27
+
+### 安全修复
+
+- 修复 0.6.5 中受管网络的服务写入未检查治理权限的问题。成员发布服务或修改策略时必须具备相应权限，治理状态不可用时拒绝写入。建议运行 0.6.5 的节点尽快升级。
+
+### 修复
+
+- 修复成员配置三个及以上有效监听地址时启动失败的问题。Linux 上同机运行多个成员实例时，系统分别为其分配 Guest 网关隧道设备，避免设备名冲突。
+
 ## [0.6.5](https://github.com/sunnysab/bee/releases/tag/v0.6.5) - 2026-12-27
 
 ### 升级注意

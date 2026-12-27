@@ -1,3 +1,10 @@
+bee (0.6.6) unstable; urgency=high
+
+  * 恢复受管网络的服务发布与策略写入权限检查，治理状态不可用时拒绝写入。
+  * 修复多个监听地址导致的启动失败及同机多实例的 Guest 网关隧道设备名冲突。
+
+ -- Bee Mesh contributors <i@sunnysab.cn>  Sun, 27 Dec 2026 10:52:18 +0800
+
 bee (0.6.5) unstable; urgency=medium
 
   * Guest 网络接入统一复用 Member 既有 UDP bind 监听，支持受限三层、双边访问规则、精确目标/名称解析和跨网 Guest Peering；移除旧 Guest TCP 服务代理、Grant/Consent/capability 与独立 guest_bind/guest_l3_bind 配置。
