@@ -21,6 +21,7 @@ use std::{
 const PROBE_INTERVAL_MS: u64 = 1_000;
 const PROBE_TIMEOUT_MS: u64 = 3_000;
 const PROBE_SMALL_PACKET: u16 = 128;
+const PROBE_MISS_LIMIT: u8 = 3;
 const PROBE_RTT_ALPHA_DENOMINATOR: u32 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -71,6 +72,12 @@ struct PathEntry {
     monotonic_expires: u64,
     next_mtu_probe_seq: u64,
     applied_mtu_probe_seq: u64,
+    // 只用最新的有序结果判断连续超时，迟到的旧回复不能复活已失效路径。
+    health_nonce: u64,
+    missed: u8,
+    first_ack: Option<u64>,
+    stable: bool,
+    underlay: Option<(usize, SocketAddr)>,
 }
 
 struct PendingProbe {
@@ -104,7 +111,7 @@ impl PeeringPaths {
                 continue;
             };
             if let Some(entry) = self.entries.get_mut(&pending.path) {
-                note_probe_lost(entry);
+                note_probe_lost(entry, nonce);
             }
         }
     }
@@ -157,7 +164,7 @@ impl PeeringPaths {
         if now.saturating_sub(sent_ms) >= PROBE_TIMEOUT_MS {
             self.pending.remove(&nonce);
             if let Some(entry) = self.entries.get_mut(&path) {
-                note_probe_lost(entry);
+                note_probe_lost(entry, nonce);
             }
             return false;
         }
@@ -169,6 +176,12 @@ impl PeeringPaths {
             return false;
         }
         self.pending.remove(&nonce);
+        if nonce > entry.health_nonce {
+            entry.health_nonce = nonce;
+            entry.missed = 0;
+            let first = *entry.first_ack.get_or_insert(now);
+            entry.stable = now.saturating_sub(first) >= PROBE_TIMEOUT_MS;
+        }
         let sample = now.saturating_sub(sent_ms).saturating_mul(1_000);
         let sample = u32::try_from(sample).unwrap_or(u32::MAX);
         entry.metrics.rtt_us = Some(match entry.metrics.rtt_us {
@@ -200,7 +213,15 @@ impl PeeringPaths {
     }
 }
 
-fn note_probe_lost(entry: &mut PathEntry) {
+fn note_probe_lost(entry: &mut PathEntry, nonce: u64) {
+    if nonce > entry.health_nonce {
+        entry.health_nonce = nonce;
+        entry.missed = entry.missed.saturating_add(1);
+        if entry.missed >= PROBE_MISS_LIMIT {
+            entry.first_ack = None;
+            entry.stable = false;
+        }
+    }
     entry.metrics.probes_lost = entry.metrics.probes_lost.saturating_add(1);
     entry.metrics.loss_ppm = loss_ppm(entry.metrics.probes_recv, entry.metrics.probes_lost);
 }
@@ -278,6 +299,28 @@ impl Node {
         }
         let Some(entry) = self.peering.paths.entries.get_mut(&path) else {
             return;
+        };
+        let underlay = address.map(|address| (socket, address));
+        if entry.underlay != underlay {
+            entry.underlay = underlay;
+            entry.first_ack = None;
+            entry.stable = false;
+            entry.missed = 0;
+            entry.metrics.rtt_us = None;
+            entry.metrics.mtu = None;
+            entry.wall_expires = 0;
+            entry.monotonic_expires = 0;
+            self.peering.paths.pending.retain(|_, probe| probe.path != path);
+        }
+        if entry.missed >= PROBE_MISS_LIMIT {
+            self.peering_path_withdraw(path);
+            return;
+        }
+        // 新直连先作为备用；加密探测应答跨过一个完整超时窗口后才能优先于已可用的转送路径。
+        let priority = if entry.meta.kind == PathKind::Direct && !entry.stable {
+            2
+        } else {
+            priority
         };
         let requested = now.saturating_add(remaining_ms);
         let expires_at = if entry.monotonic_expires != 0 && expires_wall <= entry.wall_expires {
@@ -410,6 +453,11 @@ impl Node {
                 monotonic_expires: 0,
                 next_mtu_probe_seq: 0,
                 applied_mtu_probe_seq: 0,
+                health_nonce: 0,
+                missed: 0,
+                first_ack: None,
+                stable: false,
+                underlay: None,
             });
             if entry.meta != meta {
                 continue;
@@ -491,6 +539,11 @@ impl Node {
                 monotonic_expires: 0,
                 next_mtu_probe_seq: 0,
                 applied_mtu_probe_seq: 0,
+                health_nonce: 0,
+                missed: 0,
+                first_ack: None,
+                stable: false,
+                underlay: None,
             });
             if entry.meta != meta {
                 continue;
@@ -609,6 +662,7 @@ impl Node {
                 if let Some(entry) = self.peering.paths.entries.get(&path)
                     && entry.meta.kind == PathKind::Relayed
                     && entry.meta.via == gateway
+                    && entry.missed < PROBE_MISS_LIMIT
                     && entry.wall_expires > wall
                     && entry.monotonic_expires > now
                 {
@@ -696,7 +750,7 @@ impl Node {
             .values()
             .filter(|entry| entry.meta.relation == relation)
         {
-            if entry.wall_expires > wall && entry.monotonic_expires > now {
+            if entry.missed < PROBE_MISS_LIMIT && entry.wall_expires > wall && entry.monotonic_expires > now {
                 ready = ready.saturating_add(1);
                 if matches!(entry.meta.kind, PathKind::Forwarded | PathKind::Relayed) {
                     forwarded = forwarded.saturating_add(1);
@@ -720,7 +774,28 @@ impl Node {
         }
     }
 
+    pub(super) fn peering_direct_failed(&mut self, relation: PeeringRelationId, peer: NodeId, now: u64) {
+        self.peering_path_invalidate(path_id(relation, peer, peer, PathKind::Direct), now);
+    }
+
+    pub(super) fn peering_direct_unhealthy(&self, relation: PeeringRelationId, peer: NodeId) -> bool {
+        self.peering
+            .paths
+            .entries
+            .get(&path_id(relation, peer, peer, PathKind::Direct))
+            .is_some_and(|entry| entry.missed >= PROBE_MISS_LIMIT)
+    }
+
     pub(crate) fn peering_path_invalidate(&mut self, path: PathId, now: u64) {
+        if let Some(entry) = self.peering.paths.entries.get_mut(&path)
+            && entry.meta.kind != PathKind::Forwarded
+        {
+            entry.missed = PROBE_MISS_LIMIT;
+            entry.first_ack = None;
+            entry.stable = false;
+            entry.health_nonce = self.peering.paths.next_nonce;
+            entry.metrics.last_probe_ms = now;
+        }
         if let Some(enrollment) = self.enrollment.as_mut() {
             enrollment.controller.peering_path_invalidate(path, now);
         }
@@ -743,7 +818,7 @@ impl Node {
             if now.saturating_sub(metrics.last_probe_ms) < PROBE_INTERVAL_MS {
                 continue;
             }
-            let mtu_probe = metrics.mtu.is_none() || metrics.probe_cycle % 5 == 0;
+            let mtu_probe = metrics.probe_cycle % 5 == 0 || (metrics.mtu.is_none() && metrics.probes_lost == 0);
             let packet_size = if mtu_probe {
                 u16::try_from(self.transports.tun_mtu.clamp(
                     usize::from(PROBE_SMALL_PACKET),

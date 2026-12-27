@@ -1399,7 +1399,9 @@ impl Node {
         let (handshake, inner) = self.relation_handshake_initiator(relation, peer, wall)?;
         let frame = self.wrap_relation_frame(gateway_route, &inner)?;
         self.peering_wire_frame_fits(socket, frame.len(), 0)?;
-        self.send_udp_checked(socket, None, endpoint, &frame)?;
+        if self.send_udp_checked(socket, None, endpoint, &frame)? != frame.len() {
+            return Err(Error::Invalid("RELATION_HANDSHAKE_SHORT_WRITE"));
+        }
         self.peering.enforcement.relation_wire.pending.insert(
             key,
             RelationPending {
@@ -1868,9 +1870,13 @@ impl Node {
             seal_relation_transport_frame(relation, &mut session.transport, packet)?
         };
         let frame = self.wrap_relation_frame(gateway_route, &frame)?;
-        if let Err(error) = self.send_udp_checked(socket, None, address, &frame) {
+        let sent = self.send_udp_checked(socket, None, address, &frame);
+        if !matches!(sent, Ok(bytes) if bytes == frame.len()) {
             self.peering_cancel_admission(admission);
-            return Err(error);
+            self.peering_direct_failed(relation, peer, now);
+            return Err(sent
+                .err()
+                .unwrap_or(Error::Transport(bee_core::TransportError::PartialDatagram)));
         }
         self.peering_forwarded(admission.0, packet.len());
         Ok(())

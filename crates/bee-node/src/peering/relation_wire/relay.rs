@@ -733,6 +733,113 @@ impl Node {
         Ok(Some(packet_size))
     }
 
+    /// 每轮每关系最多尝试一个目标。仅使用对本机签发的目录和目标网中继的端到端身份，
+    /// 不向中继转交候选，不从隐私会话提取身份或地址。既有流仍绑定原网关。
+    pub(crate) fn peering_retry_relayed_direct(&mut self, relation: PeeringRelationId, wall: u64) {
+        let wire = &self.peering.enforcement.relation_wire;
+        if !wire.relayed_sessions.keys().any(|(id, _)| *id == relation)
+            || self.privacy_relay_borrow_configured(relation, wall)
+            || !self.peering_forward_endpoint_allowed(relation, wall)
+        {
+            return;
+        }
+        let Some(directory) = self.peering_directory_cached(relation, wall) else {
+            return;
+        };
+        if directory.fields & DISCOVERY_FIELD_CANDIDATES == 0 {
+            return;
+        }
+        let wire = &self.peering.enforcement.relation_wire;
+        for (&(id, peer), relay) in &wire.relayed_sessions {
+            let session = &relay.session;
+            if id != relation
+                || session.expires <= wall
+                || session.peer_credential.is_guest()
+                || wire.direct_attempts.contains_key(&(relation, peer))
+                || self.peering_relation_session_ready(relation, peer, wall)
+                || !self.peering_session_endpoint_discovery_allowed(relation, peer, &session.peer_credential, wall)
+                || self
+                    .relation_session_credentials_permitted(
+                        relation,
+                        &session.local_credential,
+                        &session.peer_credential,
+                    )
+                    .is_err()
+                || !directory
+                    .members
+                    .iter()
+                    .any(|member| member.node == peer && !member.subject.is_guest())
+            {
+                continue;
+            }
+            self.peering_try_directory_direct(relation, peer, &directory, wall);
+            break;
+        }
+    }
+
+    /// 控制回执与目标网中继共用同一握手预算；候选只取本机受众的签名目录。
+    pub(crate) fn peering_try_directory_direct(
+        &mut self,
+        relation: PeeringRelationId,
+        peer: NodeId,
+        directory: &DirectoryRecord,
+        wall: u64,
+    ) {
+        if self
+            .peering
+            .enforcement
+            .relation_wire
+            .direct_attempts
+            .contains_key(&(relation, peer))
+            || self.peering_relation_session_ready(relation, peer, wall)
+            || directory.relation != relation
+            || directory.expires <= wall
+            || directory.fields & DISCOVERY_FIELD_CANDIDATES == 0
+            || self.privacy_relay_borrow_configured(relation, wall)
+        {
+            return;
+        }
+        // 直发握手也会暴露本机源地址。对端属于受众之外，本机还必须是允许发布的目标。
+        let Some(state) = self.management_state() else {
+            return;
+        };
+        let Some(local) = state.member(&self.id(), wall).filter(|member| member.data) else {
+            return;
+        };
+        let Some(discovery) = state.peering_discovery(&relation.bytes()) else {
+            return;
+        };
+        if !discovery.policy.targets.matches(&PeeringMemberInfo {
+            node: self.id(),
+            group: local.group.map(|group| group.get()),
+            active: true,
+        }) {
+            return;
+        }
+        let endpoints = directory
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.node == peer)
+            .filter_map(|candidate| {
+                self.transports
+                    .udp_local_for_family(candidate.endpoint.is_ipv6())
+                    .map(|(socket, _)| (socket, candidate.endpoint))
+            })
+            .take(PEER_ENDPOINT_LIMIT)
+            .collect::<Vec<_>>();
+        if endpoints.is_empty() {
+            return;
+        }
+        let index = (wall / DIRECT_ATTEMPT_TTL_SECS) as usize % endpoints.len();
+        let (socket, endpoint) = endpoints[index];
+        self.peering_relation_note_direct_attempt(relation, peer, wall);
+        if let Err(error) = self.peering_relation_connect(relation, peer, socket, endpoint, wall)
+            && !matches!(error, Error::Rpc(RpcFailure::Conflict))
+        {
+            self.record_drop(error);
+        }
+    }
+
     /// A 在直连目标不可达时，经目录中可见且可达的 B 发起 A-C 端到端关系握手。
     pub(crate) fn peering_relation_relay_ensure(
         &mut self,
@@ -745,7 +852,8 @@ impl Node {
         if !self.peering_relation_relay_relation_active(relation, wall) || target == self.id() || target == [0; 32] {
             return Err(Error::Rpc(RpcFailure::PeeringDenied));
         }
-        if self.peering_relation_session_ready(relation, target, wall)
+        if (self.peering_relation_session_ready(relation, target, wall)
+            && !self.peering_direct_unhealthy(relation, target))
             || self.peering_relation_relay_session(relation, target, wall).is_some()
         {
             return Ok(());
@@ -804,30 +912,35 @@ impl Node {
         if !target_visible {
             return Err(Error::Rpc(RpcFailure::PeeringDenied));
         }
-        let fixed = self
+        let ingress = self
             .peering
             .enforcement
             .endpoints
-            .fixed_snapshot()
+            .select_sendable(relation, wall, &self.peering_endpoint_generations(), 1)
             .into_iter()
-            .filter(|(entry, _, _)| *entry == relation)
-            .map(|(_, socket, address)| (socket, address))
-            .collect::<Vec<_>>();
+            .next();
         let gateway = directory
             .members
             .iter()
-            .filter(|member| member.node != self.id() && member.node != target)
+            .filter(|member| member.node != self.id() && member.node != target && !member.subject.is_guest())
             .map(|member| member.node)
-            .find(|gateway| {
-                self.peering_relation_session_ready(relation, *gateway, wall)
-                    || self.peering_relation_peer_endpoint(relation, *gateway, wall).is_some()
-                    || !fixed.is_empty()
+            .filter(|gateway| !self.peering_direct_unhealthy(relation, *gateway))
+            .filter_map(|gateway| {
+                let rank = if self.peering_relation_session_ready(relation, gateway, wall) {
+                    0
+                } else if self.peering_relation_peer_endpoint(relation, gateway, wall).is_some() {
+                    1
+                } else {
+                    ingress?;
+                    2
+                };
+                Some((rank, gateway))
             })
-            .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
+            .min_by_key(|(rank, _)| *rank)
+            .map(|(_, gateway)| gateway)
+            .ok_or(Error::Path(bee_core::PathError::PolicyNoRelayPath))?;
         if !self.peering_relation_session_ready(relation, gateway, wall) {
-            let Some((socket, endpoint)) = self
-                .peering_relation_peer_endpoint(relation, gateway, wall)
-                .or_else(|| fixed.first().copied())
+            let Some((socket, endpoint)) = self.peering_relation_peer_endpoint(relation, gateway, wall).or(ingress)
             else {
                 return Err(Error::Rpc(RpcFailure::PeeringNotReady));
             };

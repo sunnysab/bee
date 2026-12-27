@@ -451,6 +451,8 @@ pub(crate) struct ForwardState {
     pub(crate) credentials: BTreeMap<(PeeringRelationId, NodeId), PeeringMemberCredential>,
     pub(crate) pending: VecDeque<PendingForward>,
     pub(crate) relay_windows: BTreeMap<PeeringRelationId, (u64, u64)>,
+    // 只保留已实际发出的访问控制请求，不保存外层地址。
+    introductions: BTreeMap<AccessRequest, (NodeId, u64)>,
     next_fragment_id: u32,
     fragments: BTreeMap<(PeeringRelationId, NodeId, NodeId, u8, u8, u32), FragmentAssembly>,
 }
@@ -502,6 +504,8 @@ impl ForwardState {
         self.credentials.retain(|_, credential| credential.expires > wall);
         self.pending
             .retain(|pending| wall.saturating_sub(pending.queued_wall) < PENDING_FORWARD_TTL_SECS);
+        self.introductions
+            .retain(|_, (_, sent)| wall.saturating_sub(*sent) < PENDING_FORWARD_TTL_SECS);
         self.fragments.retain(|_, assembly| assembly.expires > wall);
         self.relay_windows
             .retain(|_, (started, _)| wall.saturating_sub(*started) < 10);
@@ -512,6 +516,7 @@ impl ForwardState {
         self.credentials.retain(|(entry, _), _| *entry != relation);
         self.pending.retain(|pending| pending.relation != relation);
         self.fragments.retain(|(entry, _, _, _, _, _), _| *entry != relation);
+        self.introductions.retain(|request, _| request.relation != relation);
         self.relay_windows.remove(&relation);
     }
 
@@ -920,6 +925,10 @@ impl Node {
             let encoded = fragment.encode_member()?;
             self.peering_forward_send_member_to(forwarder, &encoded, wall, now)?;
         }
+        let pending = &mut self.peering.forward.introductions;
+        if pending.len() < PENDING_FORWARD_LIMIT || pending.contains_key(&request) {
+            pending.insert(request, (forwarder, wall));
+        }
         Ok(())
     }
 
@@ -1239,7 +1248,7 @@ impl Node {
                 return Err(Error::Rpc(RpcFailure::PeeringDenied));
             }
             self.peek_forwarder_member(outer_peer, wall)?;
-            self.peering_forward_member_response(envelope, wall, now)?;
+            self.peering_forward_member_response(outer_peer, envelope, wall, now)?;
         }
         Ok(true)
     }
@@ -1327,7 +1336,13 @@ impl Node {
         )
     }
 
-    fn peering_forward_member_response(&mut self, envelope: ForwardEnvelope, wall: u64, now: u64) -> Result<()> {
+    fn peering_forward_member_response(
+        &mut self,
+        forwarder: NodeId,
+        envelope: ForwardEnvelope,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
         let relation = envelope.relation;
         let (remote_network, remote_root, _) = self.relation_context(relation, wall)?;
         let sender_matches = self.peering_directory_cached(relation, wall).is_some_and(|directory| {
@@ -1372,7 +1387,32 @@ impl Node {
         match (envelope.kind, envelope.payload_kind) {
             (ForwardKind::ControlResponse, PAYLOAD_CONTROL) => {
                 if payload.starts_with(b"PAC1") {
+                    let grant = bee_core::peering::authorization::PeeringAccessCredential::decode(&payload)?;
+                    if grant.relation != relation
+                        || grant.target != envelope.sender
+                        || grant.subject != self.id()
+                        || grant.destination != envelope.sender_address
+                        || grant.source != envelope.target_address
+                    {
+                        return Err(Error::Rpc(RpcFailure::PeeringDenied));
+                    }
                     self.access_credential_datagram(&payload, wall)?;
+                    let matched = self
+                        .peering
+                        .forward
+                        .introductions
+                        .iter()
+                        .find_map(|(request, &(via, sent))| {
+                            (via == forwarder
+                                && wall >= sent
+                                && wall - sent < PENDING_FORWARD_TTL_SECS
+                                && grant.matches_request(request, wall))
+                            .then_some(*request)
+                        });
+                    if let Some(request) = matched {
+                        self.peering.forward.introductions.remove(&request);
+                        self.peering_coordinate_forwarded(request, wall);
+                    }
                 } else if payload.starts_with(b"PDR1") {
                     self.directory_record_datagram(&payload, wall)?;
                 } else {
@@ -1411,6 +1451,33 @@ impl Node {
             _ => return Err(Error::Rpc(RpcFailure::PeeringDenied)),
         }
         Ok(())
+    }
+
+    /// 仅在第三方转送的双端授权完成后尝试直连，不要求已有业务流或中继会话。
+    fn peering_coordinate_forwarded(&mut self, request: AccessRequest, wall: u64) {
+        let relation = request.relation;
+        let peer = request.target;
+        if !self.peering_forward_endpoint_allowed(relation, wall)
+            || !self.peering_access_credential_current(&request, wall, 0)
+            || self.peering_access_plan(relation, request, wall).is_err()
+            || !self.peering_forward_node_owns_address(self.id(), request.initiator_address, wall)
+        {
+            return;
+        }
+        let Some(directory) = self.peering_directory_cached(relation, wall) else {
+            return;
+        };
+        let Some(credential) = self.peering.forward.credentials.get(&(relation, peer)) else {
+            return;
+        };
+        if !credential.is_guest()
+            && directory.members.iter().any(|member| {
+                member.node == peer && !member.subject.is_guest() && member.addresses.contains(&request.target_address)
+            })
+            && self.peering_session_endpoint_discovery_allowed(relation, peer, credential, wall)
+        {
+            self.peering_try_directory_direct(relation, peer, &directory, wall);
+        }
     }
 
     fn peering_relay_inner_valid(inner: &[u8]) -> bool {

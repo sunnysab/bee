@@ -26,7 +26,7 @@ const UDP_ACCESS_MAX: usize = 1200;
 const ACCESS_REQUEST_THROTTLE_SECS: u64 = 2;
 const ACCESS_CREDENTIAL_RENEW_BEFORE_SECS: u64 = 10;
 
-struct PeeringAccessPlan {
+pub(super) struct PeeringAccessPlan {
     local_network: bee_core::NetworkId,
     generation: u64,
     member_group: Option<u32>,
@@ -169,6 +169,7 @@ impl Node {
                     self.peering_ensure_member_credential(relation, wall, now)?;
                     self.privacy_relay_tick(relation, wall)?;
                     self.peering_paths_tick(relation, wall, now)?;
+                    self.peering_retry_relayed_direct(relation, wall);
                     let gateway_tcp_active = {
                         let flows = self.peering.enforcement.flows.keys().copied().collect::<Vec<_>>();
                         flows.into_iter().any(|flow| {
@@ -315,7 +316,7 @@ impl Node {
         })
     }
 
-    fn peering_access_plan(
+    pub(super) fn peering_access_plan(
         &mut self,
         relation: PeeringRelationId,
         request: AccessRequest,
@@ -610,11 +611,12 @@ impl Node {
             return self.peering_relation_demand_relayed(request, wall, now, reply);
         };
         let session_ready = self.peering_relation_session_ready(relation, request.target, wall);
-        if !session_ready
-            && (self.peering_relation_direct_stalled(relation, request.target, wall)
-                || self
-                    .peering_relation_relay_session(relation, request.target, wall)
-                    .is_some())
+        if self.peering_direct_unhealthy(relation, request.target)
+            || !session_ready
+                && (self.peering_relation_direct_stalled(relation, request.target, wall)
+                    || self
+                        .peering_relation_relay_session(relation, request.target, wall)
+                        .is_some())
         {
             return self.peering_relation_demand_relayed(request, wall, now, reply);
         }

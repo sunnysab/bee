@@ -735,8 +735,14 @@ impl Bridge {
                 None => {
                     if let Some((relation, peer)) = node.peering_relation_destination(destination, wall) {
                         let request = relation_request(relation, node.id(), peer, &queued.flow);
-                        let _ = node.peering_relation_demand(request, wall, now);
-                        keep = Some(queued);
+                        match node.peering_relation_demand(request, wall, now) {
+                            Err(error @ Error::Path(bee_core::PathError::PolicyNoRelayPath)) => {
+                                self.stats.relation_queue.invalidated += 1;
+                                self.stats.dropped += 1;
+                                node.record_drop(error);
+                            }
+                            _ => keep = Some(queued),
+                        }
                     } else {
                         self.stats.relation_queue.invalidated += 1;
                         self.stats.dropped += 1;
