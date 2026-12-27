@@ -33,7 +33,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y debhelper
+          sudo apt-get install -y build-essential debhelper
           cd packaging
           install -m755 ../target/release/bee debian/bee-prebuilt-amd64
           install -m644 "$RUNNER_TEMP/THIRD-PARTY" debian/bee-prebuilt-notices
