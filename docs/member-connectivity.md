@@ -43,7 +43,7 @@ Linux 服务每秒复查已绑定的非回环 UDP 源地址和接口 MTU。链�
 
 使用 Native 许可、`connectivity`（STUN、DHT、端口映射）、TCP 载体、路由、启用需要逐包检查的跨网关系、显式数据面后端或指定 `local_addr` 的固定端口映射时，按启动配置严格校验，需要按新地址核对配置并重启。
 
-DHT 查询与公告跟随所选 Mesh 监听的 IPv4 地址。地址改变时，服务撤销旧查询结果与公告许可，关闭原 DHT 监听，按现有配置重新绑定并查询。指定的 DHT 监听端口保持不变。未指定 `source_socket` 且无法确定唯一 IPv4 来源时，暂停发现。重新公告仍需有效的外部地址证明，已在外部网络发布的旧记录可能暂时保留。
+DHT 查询与公告跟随所选 Mesh 监听的 IPv4 或 IPv6 地址。地址改变时，服务撤销旧查询结果与公告许可，关闭原 DHT 监听，按现有配置重新绑定并查询。指定的 DHT 监听端口保持不变。未指定 `source_socket` 时，同一地址族有多个出口地址会造成选源歧义；请显式指定出口。重新公告仍需有效的外部地址证明，已在外部网络发布的旧记录可能暂时保留。
 
 原地址恢复时，成员可以立即探测和使用该出口。自动选路时，若有其他同样得到双方链路公告确认的可用出口，前 2 秒优先沿用稳定出口。仅有一个可用出口或策略限定地址族时，无需等待这段时间。
 
@@ -103,15 +103,15 @@ announce = false
 
 | 配置 | DirectPolicy | 带主机策略的 HostPermit |
 | --- | --- | --- |
-| `bootstrap` | 字面 IPv4 或 `HOST:PORT`（后台只取 IPv4；合计最多 8 项），对等模式可为空 | 非空且仅字面 IPv4 |
+| `bootstrap` | `IPv4:PORT`、`[IPv6]:PORT` 或 `HOST:PORT`（解析去重后合计最多 8 项），对等模式可为空 | 非空且仅限许可内的字面地址 |
 | `read_only` | 缺省 `false`；`true` 不应答其他节点，仍可按授权查询和公告，要求非空 bootstrap | 固定生效为 `true`，显式 `false` 拒绝 |
-| `listen_port`、`public_ip`、`public_endpoint` | 可选非零 DHT 端口、IPv4 自报地址或待核验的公网 Mesh tuple | 拒绝 |
+| `listen_port`、`public_ip`、`public_endpoint` | 可选非零 DHT 端口、IPv4 或 IPv6 自报地址或待核验的公网 Mesh tuple | 拒绝 |
 
 对等模式空 `bootstrap` 不自动使用公共路由器；从公共节点以动态端口加入时可先保持 Adaptive，证实可达再应答。应答模式不授予 Bee 自身的公告权。`announce` 缺省关闭。公告还要求当前成员、有效来源代次和本机可信的 Mesh tuple：映射是一个来源；DirectPolicy 也接受配置的 `public_endpoint` 经同 socket/generation 的 STUN 或 bootstrap 反射确认外部 IP，或该 tuple 就是本地字面公网绑定。未配置 endpoint 时，非映射路径需至少两个不同目标 IP 的 STUN 样本一致、外部端口等于本地端口，且无冲突反射。KRPC 投票不能单独授权公告。策略撤销、成员失效、socket 替换和观测过期停止后续发布；已经发出的请求不可撤回。
 
 #### 用两个固定入口发现动态地址
 
-以下用文档保留地址示意 DirectPolicy 配置。DHT 不会向这些示例网段发包。私网联调时换成实际可达的私有 IPv4 地址，保持 DHT 和 Mesh 使用不同的 UDP 端口。两台固定主机在各自的 DHT 配置中互填对方的地址，例如第一台：
+以下用文档保留地址示意 DirectPolicy 配置。DHT 不会向这些示例网段发包。私网联调时换成实际可达的私有单播地址，保持 DHT 和 Mesh 使用不同的 UDP 端口。两台固定主机在各自的 DHT 配置中互填对方的地址，例如第一台：
 
 ```toml
 [connectivity.dht]
@@ -141,7 +141,7 @@ mode = "announce"
 
 停用固定的 Mesh 对端地址前，先确认两端都能访问独立的 DHT UDP 端口，公告方的 `dht_announce_success_total` 增长且查询方取得候选。移除动态地址后重新启动双方，核实 `bee member show` 中的认证路径并验证双向业务。跨网握手使用独立的[关系 DHT 入口发现](peering.md#关系-dht-入口发现)，不复用同网 DHT 的密钥、种子或查询结果。
 
-关系入口发现使用自身的关系 DHT 绑定：由治理 `put-discovery --dht` 授权、由 `bee peering set-dht` 绑定本机 Mesh socket、关系发现密钥和引导路由器，具体配置与限制见[跨网 peering](peering.md#关系-dht-入口发现)。它不读取 `[connectivity.dht]` 的密钥、种子、模式或监听，也不把查询结果送入同网成员发现。
+关系入口发现使用自身的关系 DHT 绑定：由治理 `put-discovery --dht` 授权、由 `bee peering set-dht` 一次指定 IPv4 和 IPv6 中的一族或两族 Mesh 出口、关系发现密钥和引导路由器，具体配置与限制见[跨网 peering](peering.md#关系-dht-入口发现)。它不读取 `[connectivity.dht]` 的密钥、种子、模式或监听，也不把查询结果送入同网成员发现。
 
 ### TCP 同时打开
 
@@ -185,6 +185,10 @@ MTU 降级观察只作用于对应邻接、socket 代次和 Hop Epoch；邻接�
 4. 用端到端业务往返配合两端路径、流绑定与收发计数确认实际选择。不要把本机 ACK、发送计数、映射成功或 DHT 提示当成交付。测试拓扑及独立验证入口见[集成工具](../scripts/harness/README.md)。
 
 `bee member connectivity --json` 的 `punch[].candidates` 列出该轮已发过探测的组合：`socket` 和 `generation` 标识本地 socket，`address` 是实际探测的远端地址。`bee member show` 的 `已验证轮数` 统计其中至少一个组合收到有效签名应答的轮数。通过 Tailscale 的应答也计入。
+
+只看一个成员时，运行 `bee member show work`（把 `work` 换成成员名或完整节点 ID）。检查配置地址、已验证端点、打洞收发计数、公告拒绝和活动路径。收不到回应不能证明远端拒绝了探测；公告拒绝也可能来自早先的轮次。加 `--json` 后返回 `event=member`；不指定成员仍返回完整的 `event=status`。
+
+本机账号有控制套接字访问权、没有配置读取权时，可用 `bee doctor --instance NAME --target IP --tcp PORT`，或以 `--socket PATH` 指定授权入口。命令不向目标发包，也不验证无法读取的 ACL、票据或宿主防火墙。显式提供 `--config` 且配置不可读时，须另给对应的 `--socket`，避免误查默认实例。
 
 `bee member show` 按对端列出已报告的已安装路径，每条标明直连或转发首跳、承载、本地地址、下一跳端点和应用探测 RTT。按首跳成员、端点、套接字及承载匹配时，还会显示首跳邻居探测 RTT；它不是端到端 RTT。下一跳端点在中继路径上属于首跳，不是最终对端的端点；直连描述 Bee 下一跳，不证明底层公网直连。邻居的“已验证邻居端点”是当前有效的已验证地址集合，不表示每个端点都在使用。名称优先使用已授权治理视图中的成员 DNS 名，网络域单独显示；本地配置名单独标注，不冒充治理名。治理视图不可用或本机治理成员资格无效时不沿用旧名称；未声明域时不推断默认域。成员以 NodeID 首尾摘要标识，完整 ID 可从 `show --json` 获取。已安装路径不等于当前流量选择，“观测流量（累计）”只反映已有计数，不能证明当前请求经过该路径；没有计数记录或 RTT 样本时明确显示未知。路径明细可能截断，查看提示的总数并用业务往返和计数增量核实。`show --json` 保留原有 status 字段，`governance_dns` 仅包含治理域和同时具有当前信任及治理成员资格的对端名称；治理视图不可用或本机治理成员资格无效时为 null。
 

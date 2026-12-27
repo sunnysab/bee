@@ -45,7 +45,18 @@ bee peering set-rendezvous-endpoint --relation "$RELATION" \
 
 `--relation` 是 32 字节关系 ID 的 64 位小写十六进制；`--bind-socket` 是本机 UDP 绑定索引，不是管理 socket。`set-bootstrap-endpoint` 按关系、绑定 socket 和地址登记管理员固定入口；`remove-bootstrap-endpoint` 精确移除该固定声明，与动态来源共用的同一地址不会被一并删除。单条关系的候选总数上限为 32，每轮目录查询最多发送 8 个入口。会合密钥为 32 字节原始文件，只用于本网索引和有界密文存取，不交给提供者。
 
-固定入口声明、关系 DHT 本地绑定、签发委托、会合配置和访问凭据保存在与治理状态同目录的 `peering-control` 文件（由 `management.state_file` 派生，如 `management.peering-control`，权限 `0600`），当前版本为 2。文件保存管理员声明与本机绑定，其中关系 DHT 绑定只记录密钥文件路径和密钥代次，不包含密钥内容；DHT 查询结果、签发服务返回地址和入口确认状态只在内存中。重启时，委托、会合材料和访问凭据只恢复仍通过当前治理关系、有效期、权限与撤销水位验证的条目，固定入口声明和关系 DHT 本地绑定按声明加载。旧版本 1 控制文件不加载，节点以 `PEERING_CONTROL_VERSION` 拒绝启动。
+固定入口声明、关系 DHT 本地绑定、签发委托、会合配置和访问凭据保存在与治理状态同目录的 `peering-control` 文件（由 `management.state_file` 派生，如 `management.peering-control`，权限 `0600`），当前版本为 3。文件保存管理员声明与本机绑定，其中关系 DHT 绑定只记录密钥文件路径和密钥代次，不包含密钥内容；DHT 查询结果、签发服务返回地址和入口确认状态只在内存中。重启时，委托、会合材料和访问凭据只恢复仍通过当前治理关系、有效期、权限与撤销水位验证的条目，固定入口声明和关系 DHT 本地绑定按声明加载。旧版文件不能直接启动。节点不会自动转换或覆盖它们。
+
+#### 从 v2 离线升级
+
+每台节点分别核对原 Mesh UDP 监听顺序，不能根据引导地址推断监听族。离线节点也要在首次启动新版前转换。以下命令在仓库根目录用 Python 3 执行，示例假定旧配置的 socket 0 为 IPv4、socket 1 为 IPv6：
+
+```bash
+python3 scripts/migrate-peering-control.py management.peering-control management.peering-control.v3 \
+  --family ipv4 --family ipv6
+```
+
+输入必须是权限为 `0600` 的 v2 普通文件，输出路径必须不存在。脚本仅将原出口写入对应的 `ipv4_socket` 或 `ipv6_socket`，另一族留空；不读取密钥文件，也不代替节点检查治理授权。核对输出的版本、关系和监听索引后，在节点离线期间由管理员将新文件安装到原控制文件位置，保留原文件供旧程序使用。没有旧控制文件的节点无需转换。v1 不能使用此工具。
 
 普通成员不需要手工配置上述材料。成员通过已认证的本网管理直邻发送签名的 `PSQ1`，签发服务依据当前治理状态返回 `PSR1` 材料，并随成功响应下发远程目录入口和关系会合材料。申请按关系、用途和请求内容合并，失败后重新申请；已有有效材料在服务暂时不可用时继续使用到自身截止期限。
 
@@ -54,17 +65,19 @@ bee peering set-rendezvous-endpoint --relation "$RELATION" \
 关系入口发现使用公共 Mainline DHT，独立于同网的 `[connectivity.dht]`。治理策略 `put-discovery --dht off|lookup|announce` 给出关系 DHT 权限上限；`--dht` 是必填参数，且属于整条发现策略，更新时必须提交完整的可见级别、受众、目标、字段掩码和有效期，不能把它当作只修改 DHT 的局部补丁。需要本机承担查询或公告的节点再登记关系 DHT 绑定：
 
 ```bash
-bee peering set-dht --relation "$RELATION" --bind-socket 0 \
+bee peering set-dht --relation "$RELATION" --ipv4-socket 0 --ipv6-socket 1 \
   --mode announce --key-file /secure/relation-discovery.key --key-generation 1 \
-  --bootstrap 198.51.100.7:6881 \
+  --bootstrap 198.51.100.7:6881 --bootstrap '[2001:db8::7]:6881' \
   --socket /run/bee/member.sock --admin-key /secure/admin.key
 ```
+
+示例中的文档地址需换成实际引导节点。每次设置都提交完整出口集合，即使 `off` 也要指定至少一族。两族不能使用同一索引；只填写一族会撤下另一族。更新前同步升级管理客户端。关系身份、发现密钥和候选总数按关系管理，每个出口独立查询、取得公告证明和重试。
 
 本机绑定模式与治理 DHT 权限取交集，任何一层都不能提升另一层：任一层为 `off` 时关闭；`lookup` 只查询对端入口；`announce` 同时查询并公告本侧入口。本机执行还要求持有本关系发现用途的签发能力（本机治理签名者或已安装含发现用途的 `PID1` 委托），否则不执行并报告 `DHT_ISSUER_NOT_DELEGATED`。公告还要求承接关系的本机 Mesh UDP socket 已由 STUN 或端口映射证明有效的外部地址；缺少证明时有效模式降为 `lookup`，查询仍可按授权运行，但不会公告。公告的仍是 Mesh UDP 端口，不是 DHT 监听端口；只有关系本机 DHT 绑定为 `announce`、有效模式为 `announce` 且 `announce_ready` 时，目录策略和查询都允许候选字段的节点才会把该绑定 socket 上经 STUN 或端口映射证明的外部 Mesh 地址作为本机候选随 `PDR1` 返回；其他 socket、其他关系或缺少证明的地址不会进入目录。
 
 `--bootstrap` 可重复给出最多 8 个引导路由器 `host:port`；省略时沿用已有绑定的列表，列表为空时使用公共 Mainline 默认路由器。`--mode off` 不要求重新提供密钥文件，关闭本机执行会保留已有绑定的 `key_file`、`key_generation` 和 `bootstrap` 声明；`lookup` 或 `announce` 省略 `--key-file`、`--key-generation` 时沿用已有值，首次启用必须显式提供。密钥文件为恰好 32 字节的原始密钥，Unix 权限必须为 `0600`；节点只读取该文件，密钥内容不进入状态、日志、错误或审计。普通成员不持有关系发现密钥，仍通过本网签发服务取得目录查询材料；签发服务返回的具体入口作为 60 秒有效的提示直接用于发送 `PDQ1`，不写回控制文件。
 
-DHT 只产生候选地址提示。DHT 查询结果只接受非保留、非受保护地址的 IPv4 单播提示，丢弃 0 端口和受保护地址。DHT 候选须先用关系发现密钥完成 `PEV1`/`PER1` 入口确认，之后才允许向该地址发送 `PDQ1`；固定入口和签发服务返回的入口直接发送。未确认候选每 5 秒至多重试一次确认，DHT 候选本地有效期为 60 秒。查询结果、确认状态和失败退避只保存在内存候选集合中；每轮目录查询按最久未尝试的候选先试、同等条件下优先最近验证候选的顺序选择，最多发送 8 个入口，单关系候选上限 32；发送失败同样计为一次尝试，避免失效固定入口长期饿死其他来源。公共 DHT 结果不构成身份或访问授权；入口确认只证明对端持有同一关系发现密钥，不能代替成员身份验证。目录回复、凭据、会话和访问规则仍分别核验。
+DHT 只产生候选地址提示。DHT 查询结果只接受非保留、非受保护地址的 IPv4 或 IPv6 单播提示，丢弃 0 端口和受保护地址。DHT 候选须先用关系发现密钥完成 `PEV1`/`PER1` 入口确认，之后才允许向该地址发送 `PDQ1`；固定入口和签发服务返回的入口直接发送。未确认候选每 5 秒至多重试一次确认，DHT 候选本地有效期为 60 秒。查询结果、确认状态和失败退避只保存在内存候选集合中；每轮目录查询按最久未尝试的候选先试、同等条件下优先最近验证候选的顺序选择，最多发送 8 个入口，单关系候选上限 32；发送失败同样计为一次尝试，避免失效固定入口长期饿死其他来源。公共 DHT 结果不构成身份或访问授权；入口确认只证明对端持有同一关系发现密钥，不能代替成员身份验证。目录回复、凭据、会话和访问规则仍分别核验。
 
 目录查询的来源地址不直接成为可用入口。直接收到的 `PDR1` 仅在候选列表只指向同一成员时，把到达源地址记为该成员的首选传输提示用于后续建链尝试；该提示不写入认证回程候选、不更新入口验证时间，也不构成身份或地址证明。`PDR1` 不携带可验证的请求唯一标识，延迟旧回复不能证明当前入口可达。所有目录发送尝试（包括失败）都记录候选尝试。只有真正完成的关系成员身份握手才能把对应已存在候选入口记为最近验证；回程候选仍须经授权观察与 `RLH1` 成员身份往返确认。
 
@@ -72,7 +85,7 @@ DHT 只产生候选地址提示。DHT 查询结果只接受非保留、非受保
 
 关系发现密钥文件路径必须是绝对路径，避免服务进程工作目录与 CLI 不同造成误读。节点在运行调度时读取并校验密钥文件（普通文件、恰好 32 字节、Unix 权限 `0600`），失败时报告对应的 `blocked_reason` 且不执行该关系 DHT。
 
-关系 DHT 仅支持 IPv4，且不支持 Native 许可。未启用 `connectivity-dht` 的构建或非 Linux 平台不能执行本机关系 DHT，状态以 `blocked_reason` 报告 `DHT_UNSUPPORTED`；Native 许可下报告 `DHT_NATIVE_UNSUPPORTED`。其他本地条件缺失时也以 `blocked_reason` 区分（见[运维](operations.md#跨网关系故障排查)）；这些节点仍可作为普通成员经签发服务取得具体入口。当前入口来源为管理员固定入口、关系 DHT 与签发服务返回地址，尚未实现域名或指定解析器入口。
+每条关系通过 `--ipv4-socket` 和 `--ipv6-socket` 选择一族或两族出口，分别使用同族引导节点。关系 DHT 不支持 Native 许可。未启用 `connectivity-dht` 的构建或非 Linux 平台不能执行本机关系 DHT，状态以 `blocked_reason` 报告 `DHT_UNSUPPORTED`；Native 许可下报告 `DHT_NATIVE_UNSUPPORTED`。其他本地条件缺失时也以 `blocked_reason` 区分（见[运维](operations.md#跨网关系故障排查)）；这些节点仍可作为普通成员经签发服务取得具体入口。当前入口来源为管理员固定入口、关系 DHT 与签发服务返回地址，尚未实现域名或指定解析器入口。
 
 ## 关系和四类策略
 
@@ -166,7 +179,7 @@ Linux 桥接在 TUN 出站时按目录或凭据索引选择关系目标，并按
 - 本机转发计数与目标最终交付（没有远端回执时保持未知）；
 - 缺失环节和拒绝原因。
 
-每项关系的 `dht` 字段报告关系 DHT 状态：`configured_mode`（发现策略已启用且有效时取其 DHT 权限，否则为 `off`）、`local_mode`（本机绑定模式，未绑定为 `off`）、`effective_mode`（两层交集及运行条件后的有效模式）、`blocked_reason`、`bootstrap_ready`、`has_announce_proof`、`fixed_endpoints`、`dht_candidates`、`service_candidates`、`confirmed_candidates`、`last_lookup_error`、`last_lookup_age_ms`、`last_announce_error`、`announced_external` 和 `announce_renewals`。模式值为 `off`、`lookup` 或 `announce`；候选计数只统计当前有效来源，`announced_external` 是本机最近成功公告的外部 Mesh 地址，`announce_renewals` 是同一外部地址的续期次数；状态不暴露关系发现密钥或完整 DHT 索引。未启用 `connectivity-dht` 的构建或非 Linux 平台报告 `effective_mode` 为 `off`、`blocked_reason` 为 `DHT_UNSUPPORTED`。
+每项关系的 `dht` 字段报告关系 DHT 状态：`configured_mode`（发现策略已启用且有效时取其 DHT 权限，否则为 `off`）、`local_mode`（本机绑定模式，未绑定为 `off`）、`effective_mode`（两层交集及运行条件后的有效模式）、`blocked_reason`、`partial`、`fixed_endpoints`、`dht_candidates`、`service_candidates` 和 `confirmed_candidates`。`ipv4` 和 `ipv6` 分别报告监听、生命周期、`bootstrap_ready`、`has_announce_proof`、`last_lookup_error`、`last_lookup_age_ms`、`last_announce_error`、`announced_external` 和 `announce_renewals`。模式值为 `off`、`lookup` 或 `announce`；候选计数只统计当前有效来源，`announced_external` 是本机最近成功公告的外部 Mesh 地址，`announce_renewals` 是同一外部地址的续期次数；状态不暴露关系发现密钥或完整 DHT 索引。未启用 `connectivity-dht` 的构建或非 Linux 平台报告 `effective_mode` 为 `off`、`blocked_reason` 为 `DHT_UNSUPPORTED`。
 
 `bee member status --json` 的 `peering.relations[]` 给出同一份状态。API 返回的队列、计数和批准事实不等于对端应用已经收到数据；端到端验收必须在两端应用层核对实际收发。Apiary 的“诊断 → 跨网管理”展示同一份关系、用途、材料、路径与交付状态，并提供治理草稿表单。
 

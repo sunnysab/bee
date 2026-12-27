@@ -77,7 +77,7 @@ member_socket = "/run/bee/office/member.sock"
 
 `missing[]` 使用固定类别解释缺少的环节：`member_session` 表示没有已建立的关系成员或隐私内层成员会话，`path_unavailable` 表示路径控制器尚无就绪路径，`member_credential` 表示尚无有效本网成员凭据，`peer_access_credential` 表示尚无有效对端访问凭据；中继已批准但既无临时凭据会话也无提供方注册时同时报告 `privacy_relay_credential` 与 `relay_registration`。列表不会暴露远端真实成员、虚拟地址或提供者的临时身份映射。`selected_path` 只由活跃业务流或该关系路径发送字节形成，已建立会话本身不算已选路；`target_delivered` 没有远端回执时省略。`forwarded_frames` 与 `forwarded_bytes` 是本机成功检查并转发的计数，治理提交、`active` 或本地计数都不证明目标应用已经收包。
 
-每项关系的 `dht` 对象报告关系 DHT 的配置与运行状态：`configured_mode`（发现策略已启用且有效时取其 DHT 权限，否则为 `off`）、`local_mode`（本机绑定模式，未绑定为 `off`）、`effective_mode`（两层交集及运行条件后的有效模式）、`blocked_reason`、`bootstrap_ready`、`has_announce_proof`、`fixed_endpoints`、`dht_candidates`、`service_candidates`、`confirmed_candidates`、`last_lookup_error`、`last_lookup_age_ms`、`last_announce_error`、`announced_external` 和 `announce_renewals`。模式值为 `off`、`lookup` 或 `announce`；`blocked_reason` 使用 `DHT_UNSUPPORTED`、`DHT_NATIVE_UNSUPPORTED`、`DHT_POLICY_DENIED`、`DHT_LOCAL_OFF`、`DHT_ISSUER_NOT_DELEGATED`、`DHT_SOCKET_UNAVAILABLE`、`DHT_KEY_*` 或 `DHT_WAN_UNVERIFIED` 等短码。候选计数只统计当前有效来源；`last_lookup_error` 与 `last_lookup_age_ms` 是最近一次查询的错误和距今毫秒数，`last_announce_error` 是最近公告错误，`announced_external` 为最近成功公告的外部 Mesh 地址，`announce_renewals` 为同一外部地址的续期次数。状态不包含关系发现密钥或完整 DHT 索引。
+每项关系的 `dht` 对象报告关系 DHT 的配置与运行状态：`configured_mode`（发现策略已启用且有效时取其 DHT 权限，否则为 `off`）、`local_mode`（本机绑定模式，未绑定为 `off`）、`effective_mode`（两层交集及运行条件后的有效模式）、`blocked_reason`、`partial`、`fixed_endpoints`、`dht_candidates`、`service_candidates` 和 `confirmed_candidates`。`ipv4`、`ipv6` 各自报告 `socket`、`source`、`local`、`state`、`effective_mode`、`blocked_reason`、`retry_in_ms`、`bootstrap_ready`、`has_announce_proof`、`lookup_results`、`last_lookup_error`、`last_lookup_age_ms`、`last_announce_error`、`last_announce_age_ms`、`announced_external` 和 `announce_renewals`。模式值为 `off`、`lookup` 或 `announce`；`blocked_reason` 使用 `DHT_UNSUPPORTED`、`DHT_NATIVE_UNSUPPORTED`、`DHT_POLICY_DENIED`、`DHT_LOCAL_OFF`、`DHT_ISSUER_NOT_DELEGATED`、`DHT_SOCKET_UNAVAILABLE`、`DHT_KEY_*` 或 `DHT_WAN_UNVERIFIED` 等短码。候选计数只统计当前有效来源；`last_lookup_error` 与 `last_lookup_age_ms` 是最近一次查询的错误和距今毫秒数，`last_announce_error` 是最近公告错误，`announced_external` 为最近成功公告的外部 Mesh 地址，`announce_renewals` 为同一外部地址的续期次数。状态不包含关系发现密钥或完整 DHT 索引。
 
 ### 提交日志的保留窗口
 
@@ -323,17 +323,17 @@ Windows 用户态成员可通过普通控制管道运行 `bee member bench --soc
 - 固定入口：`set_bootstrap_endpoint` 参数 `{relation,socket,endpoint}`，其中 `relation` 是 32 字节关系 ID 的 64 位小写十六进制，`socket` 是本机 UDP 绑定索引的十进制字符串，`endpoint` 是 IPv4 `IP:port` 或 IPv6 `[IP]:port` 字面地址。`remove_bootstrap_endpoint` 使用相同参数，精确移除该固定声明并返回 `{accepted:true,changed}`，同一地址若仍有 DHT 或签发服务提示则保留。
 - 会合：`set_rendezvous_endpoint` 在固定入口参数上增加 `{key}`（32 字节原始会合密钥的标准 Base64），用于在本网成员间派生不透明索引和加解密位置记录；密钥只保存在运行内存，不应交给提供者。
 - 密钥路径：`set_dht` 的 `key_file` 必须是绝对路径；节点在运行调度时读取并校验该文件，失败时报告对应 `blocked_reason` 且不执行该关系 DHT。
-- 关系 DHT：`set_dht` 参数 `{relation,socket,mode,key_file?,key_generation?,bootstrap}`，`mode` 为 `off`、`lookup`、`announce`；`key_file` 是 32 字节原始关系发现密钥文件路径，`key_generation` 为规范十进制字符串，`bootstrap` 为至多 8 个 `host:port` 字符串。`lookup` 或 `announce` 需提供或沿用已有的密钥文件路径和非零代次；`off` 可省略两者并保留已有绑定。`bootstrap` 为空时沿用已有列表，从未配置时使用公共 Mainline 默认路由器。成功返回 `{accepted:true,changed}`。
+- 关系 DHT：`set_dht` 参数 `{relation,ipv4_socket?,ipv6_socket?,mode,key_file?,key_generation?,bootstrap}`，`mode` 为 `off`、`lookup`、`announce`；`key_file` 是 32 字节原始关系发现密钥文件路径，`key_generation` 为规范十进制字符串，`bootstrap` 为至多 8 个 `host:port` 字符串。`lookup` 或 `announce` 需提供或沿用已有的密钥文件路径和非零代次；`off` 可省略两者并保留已有绑定。`bootstrap` 为空时沿用已有列表，从未配置时使用公共 Mainline 默认路由器。成功返回 `{accepted:true,changed}`。
 
 委托、固定入口和会合端点成功返回 `{accepted:true}`；移除固定入口和设置关系 DHT 返回 `{accepted:true,changed}`。管理请求可在 Linux 和 Windows 控制管道上使用；Linux 另提供 `bee peering install-issuer-delegation FILE [--key KEY]`（FILE 为原始二进制 PID1）、`set-bootstrap-endpoint`、`remove-bootstrap-endpoint`、`set-rendezvous-endpoint` 和 `set-dht`。命令形式：
 
 ```bash
 bee peering remove-bootstrap-endpoint --relation HEX --bind-socket N --endpoint ADDR [--key KEY]
-bee peering set-dht --relation HEX --bind-socket N --mode off|lookup|announce \
+bee peering set-dht --relation HEX [--ipv4-socket N] [--ipv6-socket M] --mode off|lookup|announce \
   [--key-file FILE] [--key-generation N] [--bootstrap HOST:PORT ...] [--key KEY]
 ```
 
-`--bootstrap` 可重复，最多 8 项。上述命令均支持管理连接选项 `--socket PATH`、`--instance`、`--admin-key`；`--bind-socket` 是数据面的 UDP 绑定索引，不是管理 socket。`set-bootstrap-endpoint` 为同一关系登记固定入口，单关系候选总数上限为 32，每轮目录查询最多发送 8 个入口；在签发服务节点配置的入口和会合材料会随认证 `PSR1` 响应下发给普通成员，普通成员收到后作为 60 秒有效的服务提示使用。委托、固定入口声明、关系 DHT 本地绑定、会合配置和访问凭据保存到由 `management.state_file` 派生的 `peering-control` 文件（权限 `0600`，版本 2）；其中关系 DHT 本地绑定只记录密钥文件路径和密钥代次，不记录密钥内容，文件也不保存 DHT 查询结果、签发服务返回地址或入口确认状态。旧版本 1 文件不加载（`PEERING_CONTROL_VERSION`）。重启时委托、会合材料和访问凭据只恢复仍通过当前治理关系、有效期、权限和撤销水位验证的条目，固定入口声明和关系 DHT 本地绑定按声明加载；活动会话与临时注册仍在运行内存中重新建立，旧 key 只回读收据。
+`set-dht` 每次替换完整的出口集合，至少指定一族，不能重复使用同一索引。原 `socket` 字段已移除，外部管理客户端须同步升级。`--bootstrap` 可重复，最多 8 项。上述命令均支持管理连接选项 `--socket PATH`、`--instance`、`--admin-key`；`--bind-socket` 是数据面的 UDP 绑定索引，不是管理 socket。`set-bootstrap-endpoint` 为同一关系登记固定入口，单关系候选总数上限为 32，每轮目录查询最多发送 8 个入口；在签发服务节点配置的入口和会合材料会随认证 `PSR1` 响应下发给普通成员，普通成员收到后作为 60 秒有效的服务提示使用。委托、固定入口声明、关系 DHT 本地绑定、会合配置和访问凭据保存到由 `management.state_file` 派生的 `peering-control` 文件（权限 `0600`，版本 3）；其中关系 DHT 本地绑定只记录密钥文件路径和密钥代次，不记录密钥内容，文件也不保存 DHT 查询结果、签发服务返回地址或入口确认状态。旧文件须先[离线转换](peering.md#从-v2-离线升级)。重启时委托、会合材料和访问凭据只恢复仍通过当前治理关系、有效期、权限和撤销水位验证的条目，固定入口声明和关系 DHT 本地绑定按声明加载；活动会话与临时注册仍在运行内存中重新建立，旧 key 只回读收据。
 
 ### 票据
 
