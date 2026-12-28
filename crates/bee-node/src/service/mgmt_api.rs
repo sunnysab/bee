@@ -677,7 +677,18 @@ impl Dispatcher {
         if AuditMethod::from_rpc(method).is_some()
             && !matches!(
                 method,
-                Method::ManagementSubmitOp | Method::MembersAdd | Method::MembersRemove | Method::NodeDisconnect
+                Method::ManagementSubmitOp
+                    | Method::MembersAdd
+                    | Method::MembersRemove
+                    | Method::NodeDisconnect
+                    | Method::NodeBenchStart
+                    | Method::ConnectivityStun
+                    | Method::PeeringInstallAccessCredential
+                    | Method::PeeringInstallIssuerDelegation
+                    | Method::PeeringInstallRevocation
+                    | Method::PeeringSetBootstrapEndpoint
+                    | Method::PeeringRemoveBootstrapEndpoint
+                    | Method::PeeringSetRendezvousEndpoint
             )
         {
             return Err(Error::Rpc(RpcFailure::Unsupported));

@@ -357,9 +357,9 @@ Windows 用户态成员可通过普通控制管道运行 `bee member bench --soc
 
 `peering.install_access_credential` 和 `peering.install_revocation` 是带幂等 key 的本机管理写请求，均需要 `admin_local_operator` 和网络级 `MANAGE_PEERING`。参数分别为 `{credential}` 和 `{revocation}`，字段是原始 PAC1 或 PRV1 字节的标准 Base64 编码。访问凭据只接受关系远端网络根签发的 PAC1；撤销证明可来自关系远端根或本网根，前者约束对端签发材料，后者约束本网成员凭据，节点从已提交关系与治理视图取得信任根并校验签名、关系和网络，不接受请求指定的信任根。访问凭据成功返回 `{accepted:true}`；撤销证明成功返回 `{accepted:true,changed}`，`changed` 表示撤销水位是否推进。相同 key 重放返回原始结果，不同 key 重复提交同一撤销证明返回 `changed:false`。
 
-在线安装可通过上述管理请求完成；Linux 另提供 `bee peering install-access-credential FILE [--key KEY]` 和 `bee peering install-revocation FILE [--key KEY]`，文件为原始二进制，支持 `--socket`、`--instance`、`--admin-key`，结果为 JSON。不指定 key 时客户端生成随机 key。访问凭据只保存在运行中的节点内存；重启后须用新 key 重新安装仍有效的凭据，重放旧 key 只返回原收据，不重新执行安装。撤销水位由节点持久化。
+Linux 和 Windows 均可通过上述管理请求在线安装，也可使用 `bee peering install-access-credential FILE [--key KEY]` 和 `bee peering install-revocation FILE [--key KEY]`，文件为原始二进制，支持 `--socket`、`--instance`、`--admin-key`，结果为 JSON。不指定 key 时客户端生成随机 key。访问凭据只保存在运行中的节点内存；重启后须用新 key 重新安装仍有效的凭据，重放旧 key 只返回原收据，不重新执行安装。撤销水位由节点持久化。
 
-`peering.install_issuer_delegation`、`peering.set_bootstrap_endpoint`、`peering.remove_bootstrap_endpoint`、`peering.set_rendezvous_endpoint` 和 `peering.set_dht` 也是需要幂等 key、`admin_local_operator` 和网络级 `MANAGE_PEERING` 的本机写请求。
+`peering.install_issuer_delegation`、`peering.set_bootstrap_endpoint`、`peering.remove_bootstrap_endpoint`、`peering.set_rendezvous_endpoint` 和 `peering.set_dht`（仅 Linux 服务端支持）也是需要幂等 key、`admin_local_operator` 和网络级 `MANAGE_PEERING` 的本机写请求。
 
 - 委托：参数 `{delegation}` 为原始 PID1 委托的标准 Base64，节点验证本网治理根、已提交关系、有效期及受委托者是否为本节点。
 - 固定入口：`set_bootstrap_endpoint` 参数 `{relation,socket,endpoint}`，其中 `relation` 是 32 字节关系 ID 的 64 位小写十六进制，`socket` 是本机 UDP 绑定索引的十进制字符串，`endpoint` 是 IPv4 `IP:port` 或 IPv6 `[IP]:port` 字面地址。`remove_bootstrap_endpoint` 使用相同参数，精确移除该固定声明并返回 `{accepted:true,changed}`，同一地址若仍有 DHT 或签发服务提示则保留。
@@ -367,7 +367,7 @@ Windows 用户态成员可通过普通控制管道运行 `bee member bench --soc
 - 密钥路径：`set_dht` 的 `key_file` 必须是绝对路径；节点在运行调度时读取并校验该文件，失败时报告对应 `blocked_reason` 且不执行该关系 DHT。
 - 关系 DHT：`set_dht` 参数 `{relation,ipv4_socket?,ipv6_socket?,mode,key_file?,key_generation?,bootstrap}`，`mode` 为 `off`、`lookup`、`announce`；`key_file` 是 32 字节原始关系发现密钥文件路径，`key_generation` 为规范十进制字符串，`bootstrap` 为至多 8 个 `host:port` 字符串。`lookup` 或 `announce` 需提供或沿用已有的密钥文件路径和非零代次；`off` 可省略两者并保留已有绑定。`bootstrap` 为空时沿用已有列表，从未配置时使用公共 Mainline 默认路由器。成功返回 `{accepted:true,changed}`。
 
-委托、固定入口和会合端点成功返回 `{accepted:true}`；移除固定入口和设置关系 DHT 返回 `{accepted:true,changed}`。管理请求可在 Linux 和 Windows 控制管道上使用；Linux 另提供 `bee peering install-issuer-delegation FILE [--key KEY]`（FILE 为原始二进制 PID1）、`set-bootstrap-endpoint`、`remove-bootstrap-endpoint`、`set-rendezvous-endpoint` 和 `set-dht`。命令形式：
+委托、固定入口和会合端点成功返回 `{accepted:true}`；移除固定入口和设置关系 DHT 返回 `{accepted:true,changed}`。Linux 和 Windows 均提供 `bee peering install-issuer-delegation FILE [--key KEY]`（FILE 为原始二进制 PID1）、`set-bootstrap-endpoint`、`remove-bootstrap-endpoint` 和 `set-rendezvous-endpoint`。`set-dht` 仅适用于 Linux 服务端。Windows 服务端对 `peering.set_dht` 返回 `UNSUPPORTED`，这不影响成员自身的 DHT 配置。命令形式：
 
 ```bash
 bee peering remove-bootstrap-endpoint --relation HEX --bind-socket N --endpoint ADDR [--key KEY]
@@ -479,7 +479,9 @@ Guest 网络接入只使用节点级 Guest 地址与精确数据包授权；管�
 
 静态 `admin_audit = true` 启用 keyed 写审计，需要管理端点。Linux 的 `admin_audit_dir` 默认是 `/var/log/bee/management-audit`，审计目录 0700，日志和锁 0600，不能跟随符号链接。Windows 默认使用 `state_dir/management-audit`，要求本地受保护目录和私有 DACL。显式目录须使用规范绝对路径，父目录必须预先存在并受保护。`admin_audit_rotate_segments` 可选 2–8（含活动段）；每段 ≤16 MiB，轮转不删除、不覆盖，达到总容量拒绝新的审计写。启动校验网络、节点、段头、序号、结构和尾部；已有目录里的日志缺失或损坏会拒绝启动，不补建、不截断。应和节点状态整套保存。
 
-Windows 的管理写入目前支持 `management.submit_op`、`members.add`、`members.remove` 和 `node.disconnect`。可用 `requests.get` 核对原请求，查询时重新检查权限。首次创建请求日志时若中断，已有目录缺失 `records.json` 会报 `REQUEST_JOURNAL_MISSING`。审计轮换期间若中断，缺少活动段 `audit.ndjson` 或段头损坏会报 `MANAGEMENT_AUDIT_MISSING` 或 `MANAGEMENT_AUDIT_CORRUPT`。这些情况都会阻止启动。保留现场，核对同一节点的完整状态和日志，从一致的副本恢复。不要清空目录、把暂存文件当成正式记录或重发结果未知的操作。
+Linux 和 Windows 都用 `admin_socket` 和 `admin_public_key` 配置管理端点，两项必须同时提供。Windows 旧配置中的 `admin_public` 须改名为 `admin_public_key`。`admin_local_operator` 默认关闭；显式设为 `true` 也不能替代签名验证和治理授权。
+
+Windows 支持 `management.submit_op`、`members.add`、`members.remove` 和 `node.disconnect`。显式授予本机操作员权限且具有全网 `MANAGE_PEERING` 的管理员还可发起测速和 STUN 探测、安装跨网访问凭据、签发者委派及撤销证明、增删固定引导端点和设置会合端点。可用 `requests.get` 核对原请求，查询时重新检查权限。首次创建请求日志时若中断，已有目录缺失 `records.json` 会报 `REQUEST_JOURNAL_MISSING`。审计轮换期间若中断，缺少活动段 `audit.ndjson` 或段头损坏会报 `MANAGEMENT_AUDIT_MISSING` 或 `MANAGEMENT_AUDIT_CORRUPT`。这些情况都会阻止启动。保留现场，核对同一节点的完整状态和日志，从一致的副本恢复。不要清空目录、把暂存文件当成正式记录或重发结果未知的操作。
 
 记录不含参数、签名和凭证；通过准入的新 keyed 请求先持久化 `attempt`，再记已知 `succeeded`、`failed`、`cancelled` 或 `unknown`，审计终态先于请求日志 outcome。`succeeded` 不等同结果送达或物化，只有 `cancelled` 证明没有交给 owner；缺终态不能断言未执行。`audit.list {cursor?,limit?,after_seq?}` 需全网 `DELEGATE_ADMIN`，只读本机最近持久化的 4096 条内存摘要。`after_seq` 是排他下界的规范十进制字符串；早于窗口返回 `CURSOR_EXPIRED`，关闭审计返回 `UNSUPPORTED`，审计不可读不以空窗口冒充正常。
 

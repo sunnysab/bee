@@ -226,6 +226,7 @@ mod tests {
         let access = AdminAccess {
             network: [1; 6],
             public: identity.public(),
+            local_operator: false,
         };
         let mut server = Server::bind_pair(&member, Some((&admin, access))).unwrap();
 

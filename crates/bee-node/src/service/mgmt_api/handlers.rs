@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(target_os = "linux")]
 fn local_settings(node: &Node, changed: Option<bool>) -> proto::PeeringMaterialAccepted {
     let save_error = node.save_peering_settings();
     proto::PeeringMaterialAccepted {
@@ -172,7 +171,6 @@ impl Dispatcher {
                 Ok(Reply::NodeStatus(wire(status)?))
             }
             Method::NodeStop => Err(BAD),
-            #[cfg(target_os = "linux")]
             Method::NodeBenchStart => {
                 let Operation::NodeBenchStart(p) = params else { return Err(BAD) };
                 let target = p.target.ok_or(BAD)?;
@@ -184,7 +182,10 @@ impl Dispatcher {
                     .map_err(|_| BAD)?;
                 let peer = match target.parse::<std::net::IpAddr>() {
                     Ok(address) if address.to_string() == target => {
-                        context.bridge.bench_resolve(node, address, now)?
+                        #[cfg(target_os = "linux")]
+                        { context.bridge.bench_resolve(node, address, now)? }
+                        #[cfg(windows)]
+                        { node.bench_resolve(address, now)? }
                     }
                     Ok(_) => return Err(BAD),
                     Err(_) => decode::<32>(&target).map_err(|_| BAD)?,
@@ -198,7 +199,6 @@ impl Dispatcher {
                     state: BenchStartState::Started,
                 })?))
             }
-            #[cfg(target_os = "linux")]
             Method::NodeBenchStatus => {
                 let Operation::NodeBenchStatus(p) = params else { return Err(BAD) };
                 let id = u32::from_be_bytes(wire(p.run_id.ok_or(BAD)?)?);
@@ -208,7 +208,6 @@ impl Dispatcher {
                 let view = node.bench_status(id)?;
                 Ok(Reply::NodeBenchStatus(wire(view.status)?))
             }
-            #[cfg(target_os = "linux")]
             Method::PeeringInstallAccessCredential => {
                 let Operation::PeeringInstallAccessCredential(p) = params else { return Err(BAD) };
                 let bytes = p.credential.ok_or(BAD)?;
@@ -223,7 +222,6 @@ impl Dispatcher {
                     accepted: Some(true), changed: None, ..Default::default()
                 }))
             }
-            #[cfg(target_os = "linux")]
             Method::PeeringInstallIssuerDelegation => {
                 let Operation::PeeringInstallIssuerDelegation(p) = params else { return Err(BAD) };
                 let bytes = p.delegation.ok_or(BAD)?;
@@ -232,7 +230,6 @@ impl Dispatcher {
                     accepted: Some(true), changed: None, ..Default::default()
                 }))
             }
-            #[cfg(target_os = "linux")]
             Method::PeeringSetBootstrapEndpoint => {
                 let Operation::PeeringSetBootstrapEndpoint(p) = params else { return Err(BAD) };
                 let relation = bee_core::peering::authorization::PeeringRelationId::from_bytes(
@@ -243,7 +240,6 @@ impl Dispatcher {
                 node.apply_set_bootstrap_endpoint(relation, socket, endpoint, wall)?;
                 Ok(Reply::PeeringSetBootstrapEndpoint(local_settings(node, None)))
             }
-            #[cfg(target_os = "linux")]
             Method::PeeringSetRendezvousEndpoint => {
                 let Operation::PeeringSetRendezvousEndpoint(p) = params else { return Err(BAD) };
                 let relation = bee_core::peering::authorization::PeeringRelationId::from_bytes(
@@ -257,7 +253,6 @@ impl Dispatcher {
                     accepted: Some(true), changed: None, ..Default::default()
                 }))
             }
-            #[cfg(target_os = "linux")]
             Method::PeeringRemoveBootstrapEndpoint => {
                 let Operation::PeeringRemoveBootstrapEndpoint(p) = params else { return Err(BAD) };
                 let relation = bee_core::peering::authorization::PeeringRelationId::from_bytes(
@@ -291,7 +286,6 @@ impl Dispatcher {
                 )?;
                 Ok(Reply::PeeringSetDht(local_settings(node, Some(changed))))
             }
-            #[cfg(target_os = "linux")]
             Method::PeeringInstallRevocation => {
                 let Operation::PeeringInstallRevocation(p) = params else { return Err(BAD) };
                 let bytes = p.revocation.ok_or(BAD)?;
@@ -337,7 +331,6 @@ impl Dispatcher {
             Method::ConnectivityStatus => {
                 Ok(Reply::ConnectivityStatus(wire(connectivity::status(node, now))?))
             }
-            #[cfg(target_os = "linux")]
             Method::ConnectivityStun => {
                 let Operation::ConnectivityStun(p) = params else { return Err(BAD) };
                 let socket = usize::try_from(p.socket.ok_or(BAD)?).map_err(|_| BAD)?;
@@ -900,12 +893,9 @@ pub(super) fn authorize(
     let principal = principal_id(&admin.public);
     let permits = |permission, scope| state.permits(principal, permission, scope, wall);
     let network = |permission| permits(permission, Scope::Network);
-    #[cfg(target_os = "linux")]
     let local = || {
         if admin.local_operator { Ok(()) } else { Err(DENIED) }
     };
-    #[cfg(windows)]
-    let local = || Err(DENIED);
     let permitted = match method {
         Method::NodeDisconnect => permits(MANAGE_PEERING, Scope::Resource(node_resource(&target.peer(params)?))),
         Method::ConnectivityStatus | Method::ManagementConnectivityPolicies | Method::ManagementFirewallRules => {

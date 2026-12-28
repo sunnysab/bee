@@ -1409,23 +1409,7 @@ impl<'a> LinuxPlan<'a> {
             .transpose()?
             .unwrap_or(defaults.control_socket);
         let (admin_socket, packet_acl) = local_options(&cfg)?;
-        let admin_public = match (admin_socket.as_ref(), cfg.optional("admin_public_key")) {
-            (Some(_), Some(field)) => {
-                let public = field.decode::<32>()?;
-                if public == [0; 32] {
-                    return Err(field.invalid());
-                }
-                Some(public)
-            }
-            (Some(_), None) => return Err(cfg.child("admin_public_key").invalid()),
-            (None, Some(field)) => return Err(field.invalid()),
-            (None, None) => None,
-        };
-        let admin_local_operator = match cfg.optional("admin_local_operator") {
-            Some(field) if admin_public.is_some() => field.flag()?,
-            Some(field) => return Err(field.invalid()),
-            None => false,
-        };
+        let (admin_public, admin_local_operator) = cfg.admin_settings()?;
         // 静态开关：只在启动时读取，不参与热重载；启用时才要求本地认证管理员。
         let admin_audit = match cfg.optional("admin_audit") {
             None => false,

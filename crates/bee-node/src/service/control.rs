@@ -326,7 +326,6 @@ impl Drop for SocketGuard {
 pub struct AdminAccess {
     pub network: bee_core::NetworkId,
     pub public: [u8; 32],
-    #[cfg(unix)]
     pub local_operator: bool,
 }
 

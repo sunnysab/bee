@@ -40,7 +40,8 @@ struct Config {
     bind: Vec<WindowsBind>,
     control_socket: PathBuf,
     admin_socket: Option<PathBuf>,
-    admin_public: Option<Hex<32>>,
+    admin_public: Option<[u8; 32]>,
+    admin_local_operator: bool,
     audit: Option<(PathBuf, Option<usize>)>,
     initialize: bool,
     management: Governance,
@@ -73,7 +74,8 @@ fn declarations(cfg: &Field<'_>) -> Result<Config> {
         "bind",
         "control_socket",
         "admin_socket",
-        "admin_public",
+        "admin_public_key",
+        "admin_local_operator",
         "admin_audit",
         "admin_audit_rotate_segments",
         "admin_audit_dir",
@@ -103,6 +105,7 @@ fn declarations(cfg: &Field<'_>) -> Result<Config> {
             endpoints: decode_field(bootstrap.child("endpoints"))?,
         });
     }
+    let (admin_public, admin_local_operator) = cfg.admin_settings()?;
     let enabled = cfg
         .optional("admin_audit")
         .map(decode_field::<bool>)
@@ -117,7 +120,7 @@ fn declarations(cfg: &Field<'_>) -> Result<Config> {
         .map(decode_field::<PathBuf>)
         .transpose()?;
     let audit = if enabled {
-        if cfg.optional("admin_public").is_none() {
+        if admin_public.is_none() {
             return Err(Error::Invalid("ADMIN_AUDIT_REQUIRES_ADMIN_KEY"));
         }
         if segments.is_some_and(|count| !(2..=super::audit::MAX_SEGMENTS).contains(&count)) {
@@ -149,7 +152,8 @@ fn declarations(cfg: &Field<'_>) -> Result<Config> {
         bind: decode_field(cfg.child("bind"))?,
         control_socket: decode_field(cfg.child("control_socket"))?,
         admin_socket: cfg.optional("admin_socket").map(decode_field).transpose()?,
-        admin_public: cfg.optional("admin_public").map(decode_field).transpose()?,
+        admin_public,
+        admin_local_operator,
         initialize,
         management,
         bootstraps,
@@ -397,7 +401,6 @@ fn parse_config(source: &Source) -> Result<WindowsPlan> {
     }
     if !config.state_dir.is_absolute()
         || config.management.state_file.parent() != Some(config.state_dir.as_path())
-        || config.admin_socket.is_some() != config.admin_public.is_some()
         || config.bind.is_empty()
     {
         return Err(BAD_CONFIG);
@@ -644,7 +647,8 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
     }
     let admin = config.admin_public.map(|public| control::AdminAccess {
         network,
-        public: public.into(),
+        public,
+        local_operator: config.admin_local_operator,
     });
 
     let declared_binds = config.bind.clone();

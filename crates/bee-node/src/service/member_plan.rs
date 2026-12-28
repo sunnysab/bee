@@ -120,7 +120,27 @@ pub(super) struct Field<'a> {
     pub(super) path: String,
 }
 impl<'a> Field<'a> {
-    #[cfg(any(target_os = "linux", feature = "connectivity-dht"))]
+    pub(super) fn admin_settings(&self) -> Result<(Option<[u8; 32]>, bool)> {
+        let public = match (self.optional("admin_socket"), self.optional("admin_public_key")) {
+            (Some(_), Some(field)) => {
+                let key = bee_core::encoding::decode::<32>(field.text()?).ok_or_else(|| field.invalid())?;
+                if key == [0; 32] {
+                    return Err(field.invalid());
+                }
+                Some(key)
+            }
+            (Some(_), None) => return Err(self.child("admin_public_key").invalid()),
+            (None, Some(field)) => return Err(field.invalid()),
+            (None, None) => None,
+        };
+        let operator = match self.optional("admin_local_operator") {
+            Some(field) if public.is_some() => field.flag()?,
+            Some(field) => return Err(field.invalid()),
+            None => false,
+        };
+        Ok((public, operator))
+    }
+
     pub(super) fn flag(&self) -> Result<bool> {
         self.value.as_bool().ok_or_else(|| self.invalid())
     }
