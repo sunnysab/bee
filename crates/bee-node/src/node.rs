@@ -189,9 +189,9 @@ pub struct Node {
     pub(crate) alias: String,
     #[cfg(any(target_os = "linux", windows))]
     pub(crate) peer_names: BTreeMap<NodeId, String>,
-    #[cfg(all(
-        target_os = "linux",
-        any(feature = "connectivity-dht", feature = "connectivity-mapping")
+    #[cfg(any(
+        all(any(target_os = "linux", windows), feature = "connectivity-dht"),
+        all(any(target_os = "linux", windows), feature = "connectivity-mapping")
     ))]
     pub(crate) native_member_anchor: std::sync::Mutex<native::member::MemberAnchor>,
     pub(crate) access_gate: AccessGate,
@@ -209,25 +209,25 @@ pub struct Node {
     pub(crate) routing: Option<bee_core::routing::Routes>,
     #[cfg(target_os = "linux")]
     pub(crate) routing_store: Option<bee_platform::floors::FloorStore>,
-    #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
+    #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-mapping"))]
     pub(crate) port_mapping: Option<connectivity::mapping::PortMapping>,
     /// Monotonic generation source of this Node's mapping slots; a new enable never reuses one.
-    #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
+    #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-mapping"))]
     pub(crate) port_mapping_serial: u64,
     /// Latest logical time this Node was polled with, the bound a new mapping slot inherits.
     ///
     /// `enable_port_mapping` has no clock of its own and the backend publishes on its own schedule,
     /// so without this the first tick would date a value that waited out the enable as fresh.
-    #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
+    #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-mapping"))]
     pub(crate) port_mapping_polled_at: u64,
     /// Default-off background discovery; a shared pointer and a join slot only, never an actor.
-    #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+    #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-dht"))]
     pub(crate) discovery: Option<connectivity::discovery::Discovery>,
     /// Outstanding shutdown of the worker above; it borrows no Node state, so a poll can reap it.
-    #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+    #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-dht"))]
     pub(crate) discovery_cleanup: Option<connectivity::discovery::DiscoveryCleanup>,
     /// One mapping fact's first real-time deadline, retained across discovery reconstruction.
-    #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+    #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-dht"))]
     pub(crate) discovery_announcement_windows: [Option<connectivity::discovery::AnnouncementWindow>; 2],
     pub(crate) identity: Identity,
     pub(crate) trust: Trust,
@@ -365,7 +365,10 @@ impl Node {
         self.native_io.peer_address_permitted(peer, address)
     }
 
-    #[cfg(all(target_os = "linux", any(feature = "connectivity", feature = "connectivity-dht")))]
+    #[cfg(any(
+        all(target_os = "linux", feature = "connectivity"),
+        all(windows, any(feature = "connectivity-dht", feature = "connectivity-mapping"))
+    ))]
     pub(crate) fn discovered_peer_address_permitted(&self, peer: NodeId, address: SocketAddr) -> bool {
         self.native_io.discovered_peer_address_permitted(peer, address)
     }

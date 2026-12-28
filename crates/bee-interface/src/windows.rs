@@ -296,6 +296,82 @@ unsafe fn socket_address(ptr: *const SOCKADDR, len: usize) -> io::Result<IpAddr>
     }
 }
 
+/// 确认一个本地 IPv4 地址只属于一张当前可用的网卡。
+pub fn windows_ipv4_owner(local: Ipv4Addr) -> io::Result<WindowsAdapter> {
+    let mut owners = windows_adapters(Instant::now() + Duration::from_millis(500))?
+        .into_iter()
+        .filter(|adapter| {
+            adapter.up
+                && adapter.ipv4_index.is_some()
+                && adapter.addresses.iter().any(|addr| {
+                    addr.ip == IpAddr::V4(local)
+                        && !addr.flags.deprecated
+                        && !addr.flags.duplicate
+                        && !addr.flags.tentative
+                })
+        });
+    owners
+        .next()
+        .filter(|_| owners.next().is_none())
+        .ok_or_else(|| io::ErrorKind::AddrNotAvailable.into())
+}
+
+/// 仅接受指定出口上唯一的默认网关或显式网关，并证明到网关的最长匹配路由直连。
+pub fn windows_gateway(index: u32, pinned: Option<Ipv4Addr>) -> io::Result<Ipv4Addr> {
+    let invalid = || io::Error::from(io::ErrorKind::NetworkUnreachable);
+    let table = routes(AddressFamily::Ipv4, Instant::now() + Duration::from_millis(500))?;
+    let rows = table.iter().filter(|r| r.interface == Some(index));
+    let gateway = match pinned {
+        Some(ip) => ip,
+        None => {
+            let mut defaults = rows.clone().filter(|r| r.prefix_len == 0);
+            let IpAddr::V4(ip) = defaults.next().ok_or_else(invalid)?.next_hop else {
+                return Err(invalid());
+            };
+            if defaults.next().is_some() {
+                return Err(invalid());
+            }
+            ip
+        }
+    };
+    if gateway.is_unspecified() || gateway.is_multicast() || gateway.is_loopback() || gateway.is_broadcast() {
+        return Err(invalid());
+    }
+    let matching = rows.filter(|r| {
+        let IpAddr::V4(dst) = r.destination else {
+            return false;
+        };
+        r.prefix_len > 0 && (u32::from(dst) ^ u32::from(gateway)).leading_zeros() >= u32::from(r.prefix_len)
+    });
+    let longest = matching.clone().map(|r| r.prefix_len).max().ok_or_else(invalid)?;
+    if matching.filter(|r| r.prefix_len == longest).any(|r| r.has_gateway) {
+        return Err(invalid());
+    }
+    Ok(gateway)
+}
+
+/// 固定 IPv4 单播出口；Winsock 要求网络字节序的接口索引。
+pub fn pin_ipv4(socket: &impl std::os::windows::io::AsSocket, index: u32) -> io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    if index == 0 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    // SAFETY: 借用期间套接字有效，选项值是完整的四字节索引。
+    if unsafe {
+        setsockopt(
+            SOCKET(socket.as_socket().as_raw_socket() as usize),
+            IPPROTO_IP.0,
+            IP_UNICAST_IF,
+            Some(&index.to_be_bytes()),
+        )
+    } != 0
+    {
+        // SAFETY: 立即读取当前线程的 Winsock 错误码。
+        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }.0));
+    }
+    Ok(())
+}
+
 struct RouteTable(*mut MIB_IPFORWARD_TABLE2);
 impl Drop for RouteTable {
     fn drop(&mut self) {
@@ -368,6 +444,7 @@ fn parse_routes(
             kind: 0,
             protocol: 0,
             interface,
+            next_hop,
             has_gateway: !next_hop.is_unspecified(),
             has_via: false,
             has_multipath: false,

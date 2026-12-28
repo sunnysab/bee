@@ -527,12 +527,12 @@ impl Node {
         let transports = &mut self.transports;
         let stats = &mut self.stats;
         let policy = &mut self.path_runtime.policy;
-        #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+        #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-dht"))]
         let discovery = &mut self.discovery;
         transports.rebind_confirm(challenge, now, usable && member && roles, stats, |peer, socket| {
-            #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+            #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-dht"))]
             connectivity::discovery::forget_transport(discovery, Some(peer), Some(socket));
-            #[cfg(not(all(target_os = "linux", feature = "connectivity-dht")))]
+            #[cfg(not(all(any(target_os = "linux", windows), feature = "connectivity-dht")))]
             let _ = socket;
             policy.live_neighbors.insert(peer);
         })?;
@@ -752,7 +752,7 @@ impl Node {
             self.pending.remove(&challenge.message_id);
             false
         });
-        #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+        #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-dht"))]
         connectivity::discovery::forget_transport(&mut self.discovery, None, Some(index));
         let mut targets = Vec::new();
         for (&peer, neighbor) in &mut self.transports.neighbors {
@@ -837,7 +837,7 @@ impl Node {
             self.retire_tcp(peer, endpoint);
             return;
         }
-        #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+        #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-dht"))]
         self.discovery_forget_transport(peer, Some(endpoint.socket));
         self.forget_udp_pmtu(|key| key.peer == peer && key.endpoint == endpoint);
         if let Some(neighbor) = self.transports.neighbors.get_mut(&peer) {
@@ -853,7 +853,7 @@ impl Node {
         if let Err(error) = self.withdraw_relay_peer(peer, wall, now) {
             self.record_drop(error);
         }
-        #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+        #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-dht"))]
         self.discovery_forget_transport(peer, None);
         self.path_runtime.paths.observe_time(wall, now / 1000);
         let dead: Vec<_> = self
@@ -949,7 +949,7 @@ impl Node {
         {
             #[cfg(feature = "connectivity-dht")]
             self.withdraw_native_discovery();
-            #[cfg(feature = "connectivity-mapping")]
+            #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
             self.port_mapping_stop_native();
             self.stats.control_errors += 1;
             self.record_drop(error);
@@ -959,14 +959,14 @@ impl Node {
     /// 撤销成员租约时同步清除其会话、转发表和排队流量。
     #[cfg(any(test, feature = "test-support", target_os = "linux", windows))]
     pub(crate) fn retire_member(&mut self, peer: NodeId, wall: u64, now: u64) {
-        #[cfg(all(
-            target_os = "linux",
-            any(feature = "connectivity-dht", feature = "connectivity-mapping")
+        #[cfg(any(
+            all(any(target_os = "linux", windows), feature = "connectivity-dht"),
+            all(any(target_os = "linux", windows), feature = "connectivity-mapping")
         ))]
         if peer == self.id() {
             #[cfg(feature = "connectivity-dht")]
             self.withdraw_native_discovery();
-            #[cfg(feature = "connectivity-mapping")]
+            #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
             self.port_mapping_stop_native();
         }
         #[cfg(any(target_os = "linux", windows))]

@@ -286,9 +286,9 @@ impl Node {
             alias: "bee".to_owned(),
             #[cfg(any(target_os = "linux", windows))]
             peer_names: BTreeMap::new(),
-            #[cfg(all(
-                target_os = "linux",
-                any(feature = "connectivity-dht", feature = "connectivity-mapping")
+            #[cfg(any(
+                all(any(target_os = "linux", windows), feature = "connectivity-dht"),
+                all(any(target_os = "linux", windows), feature = "connectivity-mapping")
             ))]
             native_member_anchor: std::sync::Mutex::new(native::member::MemberAnchor::default()),
             access_gate: AccessGate::new(),
@@ -305,17 +305,17 @@ impl Node {
             routing: None,
             #[cfg(target_os = "linux")]
             routing_store: None,
-            #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
+            #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-mapping"))]
             port_mapping: None,
-            #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
+            #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-mapping"))]
             port_mapping_serial: 0,
-            #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
+            #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-mapping"))]
             port_mapping_polled_at: 0,
-            #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+            #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-dht"))]
             discovery: None,
-            #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+            #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-dht"))]
             discovery_cleanup: None,
-            #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+            #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-dht"))]
             discovery_announcement_windows: [None, None],
             identity,
             trust,

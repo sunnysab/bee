@@ -471,7 +471,7 @@ impl Node {
     pub(crate) fn withdraw_stun_target(&mut self, socket: usize, server: SocketAddr) {
         let _ = self.cancel_stun(socket, server);
         self.stun.observations.remove(&(socket as u32, server));
-        #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+        #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-dht"))]
         self.discovery_revoke_announcement();
     }
 

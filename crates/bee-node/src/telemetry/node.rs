@@ -9,7 +9,7 @@ impl Node {
         let before = self.telemetry.collection_state();
         self.telemetry.set_enabled(enabled);
         if self.telemetry.collection_state() != before {
-            #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
+            #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-mapping"))]
             self.port_mapping_metrics_rebaseline();
             self.telemetry_at = 0;
             self.telemetry_pending_since = None;
@@ -52,7 +52,7 @@ impl Node {
             .set_counter(Counter::RebindProbeSucceeded, self.stats.rebind_commits);
         // A mapping is active only while a publishable answer of this slot exists, and verified only
         // by an inbound authenticated path of that generation; an answer alone proves neither.
-        #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
+        #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-mapping"))]
         {
             let observation = self.port_mapping_observation();
             self.telemetry

@@ -1,7 +1,7 @@
 //! 成员声明只从传入的字节解析。文件权限、接口快照和运行时资源由调用方负责。
 use bee_core::{Error, Result};
 use bee_local_config::toml_config::ConfigValue;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "connectivity-dht"))]
 use std::path::PathBuf;
 use std::{io, net::SocketAddr, path::Path};
 use toml_edit::DocumentMut;
@@ -120,6 +120,30 @@ pub(super) struct Field<'a> {
     pub(super) path: String,
 }
 impl<'a> Field<'a> {
+    #[cfg(any(target_os = "linux", feature = "connectivity-dht"))]
+    pub(super) fn flag(&self) -> Result<bool> {
+        self.value.as_bool().ok_or_else(|| self.invalid())
+    }
+    #[cfg(any(target_os = "linux", feature = "connectivity-dht"))]
+    pub(super) fn file_path(&self) -> Result<PathBuf> {
+        let path = self.text()?;
+        if path.is_empty() || path.as_bytes().contains(&0) {
+            return Err(self.invalid());
+        }
+        Ok(PathBuf::from(path))
+    }
+    #[cfg(any(target_os = "linux", feature = "connectivity-dht"))]
+    pub(super) fn absolute_path(&self) -> Result<PathBuf> {
+        let path = self.file_path()?;
+        if !path.is_absolute() {
+            return Err(self.invalid());
+        }
+        #[cfg(windows)]
+        if !bee_local_config::valid_private_path(&path) {
+            return Err(self.invalid());
+        }
+        Ok(path)
+    }
     pub(super) fn child(&self, key: &str) -> Self {
         Self {
             value: self.value.get(key).unwrap_or(&ConfigValue::Null),
@@ -295,4 +319,16 @@ pub(super) fn with_source<T>(_path: &Path, bytes: &[u8], apply: impl FnOnce(Sour
         }
         error
     })
+}
+
+// DHT 相关的两处路径校验共用同一形状：secret 必填，seeds 可选，都必须是绝对路径。
+#[cfg(feature = "connectivity-dht")]
+pub(super) fn dht_seeds_path(dht: &Field<'_>) -> Result<(PathBuf, Option<PathBuf>)> {
+    let secret = dht.child("secret_file").absolute_path()?;
+    // 可选：声明后 daemon 只用该文件列出的票据作 DHT 种子；未声明时保持旧行为。
+    let seeds = dht
+        .optional("seeds_file")
+        .map(|field| field.absolute_path())
+        .transpose()?;
+    Ok((secret, seeds))
 }

@@ -473,7 +473,7 @@ impl Client {
         factory: Option<Arc<dyn igd_next::aio::controlled::Factory>>,
         route: GatewayRoute,
     ) -> Result<Self, BindingError> {
-        if !cfg!(target_os = "linux") {
+        if !cfg!(any(target_os = "linux", windows)) {
             return Err(e!(BindingError::UnsupportedPlatform));
         }
         // validate before any socket exists

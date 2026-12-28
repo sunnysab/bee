@@ -4,7 +4,7 @@
 pub mod android;
 #[cfg(any(target_os = "linux", windows))]
 pub mod authorization;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod discovery;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod identity;
@@ -28,7 +28,7 @@ pub use protected::open_readonly;
 #[cfg(any(target_os = "linux", windows))]
 pub use protected::{ConfigError, ConfigIssue, protected};
 #[cfg(windows)]
-pub use protected::{ProtectedDir, service_log_dir};
+pub use protected::{ProtectedDir, service_log_dir, valid_private_path};
 pub mod network_config;
 #[cfg(all(test, unix))]
 mod test_support;

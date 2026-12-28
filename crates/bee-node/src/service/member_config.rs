@@ -43,25 +43,8 @@ impl Field<'_> {
     fn backend(&self) -> Result<crate::dco::Preference> {
         crate::dco::Preference::parse(self.value).ok_or_else(|| self.invalid())
     }
-    pub(super) fn flag(&self) -> Result<bool> {
-        self.value.as_bool().ok_or_else(|| self.invalid())
-    }
     pub(super) fn decode<const N: usize>(&self) -> Result<[u8; N]> {
         runtime::decode(self.text()?).map_err(|_| self.invalid())
-    }
-    fn file_path(&self) -> Result<PathBuf> {
-        let path = self.text()?;
-        if path.is_empty() || path.as_bytes().contains(&0) {
-            return Err(self.invalid());
-        }
-        Ok(PathBuf::from(path))
-    }
-    pub(super) fn absolute_path(&self) -> Result<PathBuf> {
-        let path = self.file_path()?;
-        if !path.is_absolute() {
-            return Err(self.invalid());
-        }
-        Ok(path)
     }
     fn socket_path(&self, unsafe_path: &'static str) -> Result<PathBuf> {
         let text = self.text()?;
@@ -77,17 +60,8 @@ impl Field<'_> {
     }
 }
 
-// DHT 相关的两处路径校验共用同一形状：secret 必填，seeds 可选，都必须是绝对路径。
-#[cfg(feature = "connectivity-dht")]
-pub(super) fn dht_seeds_path(dht: &Field<'_>) -> Result<(PathBuf, Option<PathBuf>)> {
-    let secret = dht.child("secret_file").absolute_path()?;
-    // 可选：声明后 daemon 只用该文件列出的票据作 DHT 种子；未声明时保持旧行为。
-    let seeds = dht
-        .optional("seeds_file")
-        .map(|field| field.absolute_path())
-        .transpose()?;
-    Ok((secret, seeds))
-}
+#[cfg(all(test, feature = "connectivity-dht"))]
+use super::member_plan::dht_seeds_path;
 
 pub(super) fn resolve_stun(
     value: Option<&ConfigValue>,

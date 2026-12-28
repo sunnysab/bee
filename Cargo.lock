@@ -1624,6 +1624,7 @@ name = "igd-next"
 version = "0.18.0"
 dependencies = [
  "attohttpc",
+ "bee-interface",
  "bytes",
  "futures",
  "http",
@@ -2525,6 +2526,7 @@ name = "portmapper"
 version = "0.20.0"
 dependencies = [
  "base64",
+ "bee-interface",
  "bytes",
  "derive_more",
  "hyper-util",

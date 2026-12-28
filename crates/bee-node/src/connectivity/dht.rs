@@ -209,12 +209,14 @@ impl DhtBackend {
     }
 
     /// Requests the isolated build may even consider; `check_dht_endpoint` still narrows them.
+    #[cfg(target_os = "linux")]
     fn fixture_target(address: SocketAddr) -> bool {
         public_target(address)
             || (matches!(address.ip(), IpAddr::V4(ip) if matches!(ip.octets(), [11, 0, 0, 1..=3]))
                 && (6881..=6883).contains(&address.port()))
     }
 
+    #[cfg(target_os = "linux")]
     pub(super) fn open_native_guarded(
         permit: crate::permit::HostPermit,
         local: SocketAddr,

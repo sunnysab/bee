@@ -415,9 +415,9 @@ impl Node {
         let (changed, active) = match admission {
             Ok(result) => result,
             Err(error) => {
-                #[cfg(all(
-                    target_os = "linux",
-                    any(feature = "connectivity-dht", feature = "connectivity-mapping")
+                #[cfg(any(
+                    all(any(target_os = "linux", windows), feature = "connectivity-dht"),
+                    all(any(target_os = "linux", windows), feature = "connectivity-mapping")
                 ))]
                 if self
                     .enrollment
@@ -426,7 +426,7 @@ impl Node {
                 {
                     #[cfg(feature = "connectivity-dht")]
                     self.withdraw_native_discovery();
-                    #[cfg(feature = "connectivity-mapping")]
+                    #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
                     self.port_mapping_stop_native();
                 }
                 return Err(error);

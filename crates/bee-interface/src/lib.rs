@@ -29,7 +29,7 @@ pub use classify::classify;
 pub use info::{Address, AddressFlags, InterfaceInfo, LinkFacts, Medium, RawClass};
 pub use kind::InterfaceKind;
 #[cfg(target_os = "windows")]
-pub use windows::{WindowsAdapter, windows_adapters};
+pub use windows::{WindowsAdapter, pin_ipv4, windows_adapters, windows_gateway, windows_ipv4_owner};
 
 /// 平台实现的取数接口。每种受支持的操作系统提供一份实现，返回事实，不返回结论。
 pub trait InterfaceSource {
@@ -88,6 +88,8 @@ pub struct RouteInfo {
     pub kind: u8,
     pub protocol: u8,
     pub interface: Option<u32>,
+    #[cfg(windows)]
+    pub next_hop: IpAddr,
     pub has_gateway: bool,
     pub has_via: bool,
     pub has_multipath: bool,

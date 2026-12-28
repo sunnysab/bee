@@ -233,14 +233,14 @@ impl Node {
         #[cfg(any(target_os = "linux", windows))]
         // shortcut: 授权下限同步落盘；若持久化耗时影响收发，再移出收发线程。
         let enrollment = self.enrollment_tick(wall, now);
-        #[cfg(all(
-            target_os = "linux",
-            any(feature = "connectivity-dht", feature = "connectivity-mapping")
+        #[cfg(any(
+            all(any(target_os = "linux", windows), feature = "connectivity-dht"),
+            all(any(target_os = "linux", windows), feature = "connectivity-mapping")
         ))]
         if enrollment.is_err() {
             #[cfg(feature = "connectivity-dht")]
             self.withdraw_native_discovery();
-            #[cfg(feature = "connectivity-mapping")]
+            #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
             self.port_mapping_stop_native();
         }
         #[cfg(any(target_os = "linux", windows))]
@@ -262,16 +262,16 @@ impl Node {
             self.stats.control_errors += 1;
             self.record_drop(error);
         }
-        #[cfg(all(
-            target_os = "linux",
-            any(feature = "connectivity-dht", feature = "connectivity-mapping")
+        #[cfg(any(
+            all(any(target_os = "linux", windows), feature = "connectivity-dht"),
+            all(any(target_os = "linux", windows), feature = "connectivity-mapping")
         ))]
         if self.native_io.native.is_some() {
             // Preserve the owner's deadline ceiling even without an active consumer.
             let _ = self.native_member_fence(now, wall);
         }
         // Re-reads local mapping authority only; the backend owns all mapping IO and renewal.
-        #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
+        #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-mapping"))]
         self.port_mapping_tick(now);
         if let Some(view) = &mut self.access_gate.management_view {
             let version = view.version.load(std::sync::atomic::Ordering::Acquire);
@@ -538,7 +538,7 @@ impl Node {
                 node.stats.control_errors += 1;
                 node.record_drop(error);
             }
-            #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+            #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-dht"))]
             if let Err(error) = node.discovery_tick(wall, now) {
                 node.stats.control_errors += 1;
                 node.record_drop(error);
@@ -553,9 +553,9 @@ impl Node {
     pub(crate) fn record_drop_count(&mut self, error: Error, count: u64) {
         self.record_drop_class(crate::telemetry::DropReason::from_error(&error), count);
     }
-    #[cfg(all(
-        target_os = "linux",
-        any(feature = "connectivity-dht", feature = "connectivity-mapping")
+    #[cfg(any(
+        all(any(target_os = "linux", windows), feature = "connectivity-dht"),
+        all(any(target_os = "linux", windows), feature = "connectivity-mapping")
     ))]
     pub(crate) fn record_drop_code(&mut self, reason: &'static str, count: u64) {
         self.record_drop_class(crate::telemetry::DropReason::classify(reason), count);
@@ -776,7 +776,7 @@ impl Node {
                 self.punch_auth_finished(h.peer, id, None);
             }
             // A feedback entry belongs only to a started discovery-origin NeighborAuth dial.
-            #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+            #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-dht"))]
             if h.mode == Mode::NeighborAuth
                 && h.initiator
                 && let Some(address) = h.address

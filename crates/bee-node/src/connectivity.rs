@@ -2,7 +2,7 @@
 //! Address observations never grant identity, membership or path authorization.
 #[cfg(feature = "connectivity")]
 mod candidate;
-#[cfg(all(test, feature = "connectivity"))]
+#[cfg(all(test, target_os = "linux", feature = "connectivity"))]
 mod candidate_tests;
 #[cfg(feature = "connectivity-mapping")]
 pub mod mapping;
@@ -30,30 +30,35 @@ pub mod fuzzing {
     }
 }
 
-#[cfg(feature = "connectivity-dht")]
+#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
 mod profile;
-#[cfg(feature = "connectivity-dht")]
+#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
 pub use profile::NetworkProfile;
 #[cfg(feature = "connectivity-dht")]
 pub mod dht;
-#[cfg(all(test, feature = "connectivity-dht"))]
+#[cfg(all(test, target_os = "linux", feature = "connectivity-dht"))]
 mod dht_tests;
 #[cfg(feature = "connectivity-dht")]
 pub mod discovery;
-#[cfg(all(test, feature = "connectivity-dht"))]
+#[cfg(all(test, target_os = "linux", feature = "connectivity-dht"))]
 mod discovery_tests;
-#[cfg(all(test, feature = "connectivity", feature = "connectivity-dht"))]
+#[cfg(all(test, target_os = "linux", feature = "connectivity", feature = "connectivity-dht"))]
 mod join_tests;
-#[cfg(all(test, feature = "connectivity-dht"))]
+#[cfg(all(test, target_os = "linux", feature = "connectivity-dht"))]
 mod rotation_tests;
 #[cfg(feature = "connectivity-dht")]
 pub(crate) mod runtime;
-#[cfg(all(test, feature = "connectivity", feature = "connectivity-dht"))]
+#[cfg(all(test, target_os = "linux", feature = "connectivity", feature = "connectivity-dht"))]
 mod test_fixtures;
-#[cfg(all(test, feature = "connectivity-dht", feature = "isolated-kernel-fixture"))]
+#[cfg(all(
+    test,
+    target_os = "linux",
+    feature = "connectivity-dht",
+    feature = "isolated-kernel-fixture"
+))]
 mod test_support;
 
-#[cfg(all(test, feature = "connectivity-dht"))]
+#[cfg(all(test, target_os = "linux", feature = "connectivity-dht"))]
 fn management_config(
     state_file: std::path::PathBuf,
     governance_public: [u8; 32],

@@ -37,6 +37,16 @@ use windows::{
 mod acl;
 use acl::{Descriptor, Scope, User, creation_descriptor, public_creation_descriptor, safe_acl, system_error};
 
+/// 仅检查本地私有文件的路径形状。实际读取仍须通过 ProtectedDir 验证目录和文件。
+pub fn valid_private_path(path: &Path) -> bool {
+    let mut parts = path.components();
+    matches!(parts.next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_)))
+        && matches!(parts.next(), Some(Component::RootDir))
+        && parts.clone().count() >= 2
+        && parts.all(|part| matches!(part, Component::Normal(name) if valid_component(name)))
+        && !path.as_os_str().to_string_lossy().ends_with(['/', '\\'])
+}
+
 fn valid_component(name: &std::ffi::OsStr) -> bool {
     let Some(name) = name.to_str() else {
         return false;

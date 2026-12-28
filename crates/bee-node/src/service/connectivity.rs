@@ -21,21 +21,22 @@ pub(super) struct Config {
 
 #[cfg(feature = "connectivity-mapping")]
 struct MappingRebind {
-    socket: usize,
-    gateway: crate::connectivity::mapping::Gateway,
-    interface: String,
+    cancelled: bool,
+    request: Mapping,
     cleanup: Option<tokio::task::JoinHandle<Result<()>>>,
     retry_at: u64,
 }
 
 /// One port-mapping request: either a fully pinned binding or a discovered gateway.
 #[cfg(feature = "connectivity-mapping")]
+#[derive(Clone)]
 struct Mapping {
     gateway: MappingGateway,
     source_socket: Option<usize>,
 }
 
 #[cfg(feature = "connectivity-mapping")]
+#[derive(Clone)]
 enum MappingGateway {
     /// Every fact is declared, so the request leaves over exactly this egress.
     Binding(portmapper::GatewayBinding),
@@ -62,7 +63,7 @@ struct Dht {
     source_socket: Option<usize>,
 }
 
-use super::member_config::Field;
+use super::member_plan::Field;
 
 #[cfg(any(feature = "connectivity-mapping", feature = "connectivity-dht"))]
 fn source_socket(config: &Field<'_>) -> Result<Option<usize>> {
@@ -77,14 +78,72 @@ fn source_socket(config: &Field<'_>) -> Result<Option<usize>> {
         .transpose()
 }
 
+#[cfg(feature = "connectivity-mapping")]
+impl Mapping {
+    fn enable(&self, node: &mut Node) -> Result<()> {
+        let handle = tokio::runtime::Handle::current();
+        match &self.gateway {
+            MappingGateway::Binding(binding) => {
+                node.enable_port_mapping_with_source(binding.clone(), self.source_socket, &handle)
+            }
+            MappingGateway::Discovered { gateway, interface } => {
+                node.enable_direct_port_mapping_with_source(*gateway, interface.as_deref(), self.source_socket, &handle)
+            }
+        }
+    }
+}
+
 impl Config {
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn parse(value: Option<&ConfigValue>) -> Result<Self> {
         let mut config = Self::parse_backends(value)?;
         let binds = vec!["127.0.0.1:1".parse().expect("valid address"); crate::MAX_BIND_ADDRESSES];
         let interfaces = vec![None; binds.len()];
         config.stun = super::member_config::resolve_stun(value, &binds, &interfaces)?;
         Ok(config)
+    }
+
+    #[cfg(all(windows, any(feature = "connectivity-dht", feature = "connectivity-mapping")))]
+    pub(super) fn validate_source(
+        &mut self,
+        count: usize,
+        _literal: impl Fn(usize) -> Option<SocketAddr>,
+    ) -> Result<()> {
+        #[cfg(feature = "connectivity-mapping")]
+        if self
+            .mapping
+            .as_ref()
+            .and_then(|mapping| mapping.source_socket)
+            .is_some_and(|index| index >= count)
+        {
+            return Err(super::member_plan::diagnostic(
+                "BAD_SERVICE_CONFIG_OR_COMMAND",
+                "$.connectivity.mapping.source_socket",
+            ));
+        }
+        #[cfg(feature = "connectivity-dht")]
+        if let Some(dht) = &mut self.dht
+            && let Some(index) = dht.source_socket
+        {
+            let invalid =
+                || super::member_plan::diagnostic("BAD_SERVICE_CONFIG_OR_COMMAND", "$.connectivity.dht.source_socket");
+            if index >= count {
+                return Err(invalid());
+            }
+            let fixed = _literal(index).map(|addr| addr.is_ipv6());
+            let required =
+                crate::connectivity::discovery::source_family(&dht.options, &dht.bootstrap, &dht.bootstrap_names);
+            if fixed.zip(required).is_some_and(|(actual, expected)| actual != expected) {
+                return Err(invalid());
+            }
+            dht.options.fixed_source_ipv6 = fixed;
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn stun_targets(&self) -> &[(usize, SocketAddr)] {
+        &self.stun
     }
 
     pub(super) fn set_stun(&mut self, stun: Vec<(usize, SocketAddr)>) {
@@ -170,7 +229,7 @@ impl Config {
                     _ => return Err(dht.child("mode").invalid()),
                 };
                 let source_socket = source_socket(&dht)?;
-                let (secret_file, seeds_file) = super::member_config::dht_seeds_path(&dht)?;
+                let (secret_file, seeds_file) = super::member_plan::dht_seeds_path(&dht)?;
                 let seed_ids = dht
                     .value
                     .get("seed_ids")
@@ -210,6 +269,8 @@ impl Config {
                     return Err(dht.child("public_endpoint").invalid());
                 }
                 let options = DhtOptions {
+                    #[cfg(windows)]
+                    fixed_source_ipv6: None,
                     read_only,
                     listen_port,
                     public_ip,
@@ -258,6 +319,7 @@ impl Config {
         Ok(config)
     }
 
+    #[cfg(target_os = "linux")]
     pub(super) fn preflight_reload(
         &self,
         node: &Node,
@@ -285,6 +347,7 @@ impl Config {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     pub(super) fn take_reload(&mut self, candidate: &mut Self, changes: ReloadFields, node: &mut Node) {
         if changes.stun {
             for &(socket, server) in &self.stun {
@@ -309,6 +372,7 @@ impl Config {
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub(super) fn needs_management(&self) -> bool {
         #[cfg(feature = "connectivity-mapping")]
         let mapping = self.mapping.is_some();
@@ -323,15 +387,28 @@ impl Config {
 
     pub(super) fn start(&mut self, node: &mut Node, now: u64) -> Result<()> {
         #[cfg(feature = "connectivity-mapping")]
-        if let Some(Mapping { gateway, source_socket }) = self.mapping.take() {
-            let handle = tokio::runtime::Handle::current();
-            match gateway {
-                MappingGateway::Binding(binding) => {
-                    node.enable_port_mapping_with_source(binding, source_socket, &handle)?;
+        if let Some(request) = &self.mapping {
+            #[cfg(target_os = "linux")]
+            request.enable(node)?;
+            #[cfg(windows)]
+            match request.enable(node) {
+                Ok(()) => {}
+                Err(
+                    Error::Invalid("PORT_MAPPING_BAD_PORT" | "PORT_MAPPING_SOURCE_SOCKET")
+                    | Error::PortMapping(
+                        bee_core::PortMappingError::NoGateway
+                        | bee_core::PortMappingError::NoInterface
+                        | bee_core::PortMappingError::PolicyPending,
+                    ),
+                ) => {
+                    self.rebinding = Some(MappingRebind {
+                        cancelled: false,
+                        request: request.clone(),
+                        cleanup: None,
+                        retry_at: now.saturating_add(1000),
+                    });
                 }
-                MappingGateway::Discovered { gateway, interface } => {
-                    node.enable_direct_port_mapping_with_source(gateway, interface.as_deref(), source_socket, &handle)?;
-                }
+                Err(error) => return Err(error),
             }
         }
         #[cfg(feature = "connectivity-dht")]
@@ -388,6 +465,7 @@ impl Config {
     }
 
     #[cfg(feature = "connectivity-mapping")]
+    #[cfg(target_os = "linux")]
     pub(super) fn refresh_mapping(&mut self, node: &mut Node, binds: &[SocketAddr], now: u64) {
         if let Some((socket, gateway, interface)) = node
             .port_mapping
@@ -396,9 +474,14 @@ impl Config {
         {
             // 同步撤销旧公告，后台等待网关清理，期间 Mesh 继续转发。
             self.rebinding = Some(MappingRebind {
-                socket,
-                gateway,
-                interface,
+                cancelled: false,
+                request: Mapping {
+                    source_socket: Some(socket),
+                    gateway: MappingGateway::Discovered {
+                        gateway,
+                        interface: Some(interface),
+                    },
+                },
                 cleanup: Some(tokio::spawn(node.disable_port_mapping())),
                 retry_at: now,
             });
@@ -406,21 +489,52 @@ impl Config {
     }
 
     #[cfg(feature = "connectivity-mapping")]
+    #[cfg(windows)]
+    pub(super) fn retire_mapping(&mut self, node: &mut Node, index: usize, now: u64) {
+        if node.port_mapping.as_ref().is_some_and(|slot| slot.owns_socket(index))
+            && let Some(request) = self.mapping.clone()
+        {
+            self.rebinding = Some(MappingRebind {
+                cancelled: false,
+                request,
+                cleanup: Some(tokio::spawn(node.disable_port_mapping())),
+                retry_at: now,
+            });
+        }
+    }
+
+    #[cfg(all(windows, feature = "connectivity-mapping"))]
+    pub(super) async fn finish_rebind(&mut self) -> Result<()> {
+        if let Some(task) = self.rebinding.take().and_then(|request| request.cleanup) {
+            task.await
+                .map_err(|_| Error::Invalid("PORT_MAPPING_SHUTDOWN_FAILED"))??;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "connectivity-mapping")]
     pub(super) async fn poll_mapping(&mut self, node: &mut Node, now: u64) {
+        #[cfg(windows)]
+        if self.rebinding.is_none()
+            && let Some(index) = node.port_mapping.as_ref().and_then(|slot| slot.invalid_auto_source())
+        {
+            self.retire_mapping(node, index, now);
+        }
         let Some(request) = &mut self.rebinding else {
             return;
         };
-        match node.mapping_rebind_allowed(now) {
-            Ok(true) => {}
-            Ok(false) => return,
-            Err(error) => {
-                self.rebinding = None;
-                super::output::emit_level("warn", || super::NodeEvent::MappingRebindCancelled {
-                    error: error.to_string(),
-                });
-                return;
-            }
-        }
+        // 撤权只取消后续申请。旧映射的清理仍由此处或退出路径确认，不能脱离任务。
+        let allowed = !request.cancelled
+            && match node.mapping_rebind_allowed(now) {
+                Ok(allowed) => allowed,
+                Err(error) => {
+                    request.cancelled = true;
+                    super::output::emit_level("warn", || super::NodeEvent::MappingRebindCancelled {
+                        error: error.to_string(),
+                    });
+                    false
+                }
+            };
         if request.cleanup.as_ref().is_some_and(|task| !task.is_finished()) {
             return;
         }
@@ -433,21 +547,28 @@ impl Config {
             });
             return;
         }
-        if now < request.retry_at || !node.transports.udp_available(request.socket) {
+        if request.cancelled {
+            self.rebinding = None;
             return;
         }
-        let result = node.enable_direct_port_mapping_with_source(
-            request.gateway,
-            Some(&request.interface),
-            Some(request.socket),
-            &tokio::runtime::Handle::current(),
-        );
+        if !allowed {
+            return;
+        }
+        if now < request.retry_at
+            || request
+                .request
+                .source_socket
+                .is_some_and(|index| !node.transports.udp_available(index))
+        {
+            return;
+        }
+        let result = request.request.enable(node);
         if matches!(
             &result,
             Err(error)
                 if matches!(
                     error,
-                    Error::PortMapping(
+                    Error::Invalid("PORT_MAPPING_BAD_PORT" | "PORT_MAPPING_SOURCE_SOCKET") | Error::PortMapping(
                         bee_core::PortMappingError::NoGateway
                             | bee_core::PortMappingError::NoInterface
                             | bee_core::PortMappingError::PolicyPending
@@ -467,6 +588,7 @@ impl Config {
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub(super) fn network_changed(&mut self, node: &mut Node) {
         for &(socket, server) in &self.stun {
             node.withdraw_stun_target(socket, server);
@@ -480,6 +602,7 @@ impl Config {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Default)]
 pub(super) struct ReloadFields {
     pub stun: bool,
@@ -487,6 +610,7 @@ pub(super) struct ReloadFields {
     pub dht: bool,
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn stop_changed(
     node: &mut Node,
     fields: ReloadFields,
@@ -595,7 +719,7 @@ pub(super) fn status(node: &mut Node, now: u64) -> ConnectivitySummary {
     crate::status::connectivity_summary(node, now, dht, mapping)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     #[cfg(feature = "connectivity-dht")]
     use super::ConfigValue as Value;

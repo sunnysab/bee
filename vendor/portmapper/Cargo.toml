@@ -193,3 +193,6 @@ check-cfg = [
     "cfg(iroh_docsrs)",
     "cfg(skip_patchbay)",
 ]
+
+[target.'cfg(windows)'.dependencies.bee-interface]
+path = "../../crates/bee-interface"

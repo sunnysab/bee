@@ -9,7 +9,7 @@ use netwatch::interfaces::State;
 use tokio::sync::watch;
 use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", windows, test))]
 use crate::ACTIVE;
 use crate::{GatewayBinding, GatewayRoute};
 
@@ -134,6 +134,7 @@ fn matches(binding: &GatewayBinding, state: &State, routes: &str, route: Gateway
 
 /// Check whether the thread's route table reaches the declared gateway directly on its device.
 /// This performs no network I/O and does not grant authority to use that device or gateway.
+#[cfg(not(windows))]
 pub fn gateway_on_link(binding: &GatewayBinding) -> bool {
     use std::io::Read;
 
@@ -1243,7 +1244,75 @@ mod tests;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::start;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn windows_binding(binding: &GatewayBinding, route: GatewayRoute) -> Option<(String, u32)> {
+    let owner = bee_interface::windows_ipv4_owner(binding.local_addr).ok()?;
+    let index = owner.ipv4_index?;
+    if owner.name != binding.interface || binding.local_addr == binding.gateway_addr {
+        return None;
+    }
+    let pinned = matches!(route, GatewayRoute::Pinned).then_some(binding.gateway_addr);
+    let gateway = bee_interface::windows_gateway(index, pinned).ok()?;
+    (gateway == binding.gateway_addr).then_some((owner.stable_id, index))
+}
+
+/// 同一网卡上的显式 IPv4 网关必须直连。
+#[cfg(windows)]
+pub fn gateway_on_link(binding: &GatewayBinding) -> bool {
+    windows_binding(binding, GatewayRoute::Pinned).is_some()
+}
+
+// 独立于节点轮询复核绑定。只要出口或其身份发生变化就先撤销旧版本。
+#[cfg(windows)]
+pub(crate) fn start(
+    binding: Arc<GatewayBinding>,
+    route: GatewayRoute,
+    state: watch::Sender<BindingState>,
+    active: Arc<AtomicU8>,
+    tasks: Option<&TaskTracker>,
+    _direct_io: bool,
+) -> std::io::Result<Listener> {
+    use std::sync::atomic::Ordering;
+    let revoke = RevokeOnDrop(state.clone());
+    Ok(Listener::spawn(
+        async move {
+            let _revoke = revoke;
+            let mut previous = None;
+            while active.load(Ordering::Acquire) == ACTIVE {
+                let target = binding.clone();
+                let revision = state.borrow().revision;
+                if revision == u64::MAX {
+                    break;
+                }
+                let current = tokio::task::spawn_blocking(move || windows_binding(&target, route))
+                    .await
+                    .ok()
+                    .flatten();
+                if active.load(Ordering::Acquire) != ACTIVE {
+                    break;
+                }
+                state.send_if_modified(|value| {
+                    if value.revision != revision {
+                        return false;
+                    }
+                    if current.is_none() && revision == 0 || value.valid && current != previous {
+                        value.invalidate();
+                    } else if !value.valid && current.is_some() {
+                        value.valid = true;
+                    } else {
+                        return false;
+                    }
+                    true
+                });
+                previous = current;
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        },
+        tasks,
+    ))
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 pub(crate) fn start(
     _binding: Arc<GatewayBinding>,
     _route: GatewayRoute,

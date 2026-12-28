@@ -194,6 +194,25 @@ async fn send_request(
         return Ok(String::from_utf8(bytes)?);
     }
 
+    #[cfg(windows)]
+    if let Some(binding) = binding {
+        let parsed = url::Url::parse(url).map_err(|_| unsupported("invalid gateway URL"))?;
+        let addr = SocketAddr::new(binding.gateway_addr.into(), parsed.port_or_known_default().unwrap_or(0));
+        let target = endpoint::target(addr, url).map_err(|_| unsupported("invalid gateway URL"))?;
+        let request = HttpRequest {
+            target: target.addr,
+            method: Method::Post,
+            path_and_query: target.path_and_query,
+            headers: vec![
+                (HEADER_NAME.into(), action.into()),
+                ("Content-Type".into(), "text/xml".into()),
+            ],
+            body: body.as_bytes().to_vec(),
+        };
+        let bytes = timeout(DEFAULT_REQUEST_TIMEOUT, bound_http(binding, request)).await??;
+        return Ok(String::from_utf8(bytes)?);
+    }
+
     let client = Client::builder(hyper_util::rt::TokioExecutor::new()).build(connector(binding));
 
     let body = body.to_string();
@@ -460,7 +479,28 @@ fn bind_to_device(socket: &std::net::UdpSocket, interface: &str) -> std::io::Res
     socket2::SockRef::from(socket).bind_device(Some(interface.as_bytes()))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn bind_to_device(socket: &std::net::UdpSocket, interface: &str) -> std::io::Result<()> {
+    let IpAddr::V4(local) = socket.local_addr()?.ip() else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
+    let index = verified_interface(local, interface)?;
+    bee_interface::pin_ipv4(socket, index)?;
+    socket2::SockRef::from(socket).set_multicast_if_v4(&local)
+}
+
+#[cfg(windows)]
+fn verified_interface(local: std::net::Ipv4Addr, interface: &str) -> std::io::Result<u32> {
+    let owner = bee_interface::windows_ipv4_owner(local)?;
+    if owner.name != interface {
+        return Err(std::io::ErrorKind::AddrNotAvailable.into());
+    }
+    owner
+        .ipv4_index
+        .ok_or_else(|| std::io::ErrorKind::AddrNotAvailable.into())
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 fn bind_to_device(_socket: &std::net::UdpSocket, _interface: &str) -> std::io::Result<()> {
     Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
@@ -536,6 +576,61 @@ fn handle_broadcast_resp(from: &SocketAddr, data: &[u8]) -> Result<(SocketAddr, 
     Ok((addr, root_url))
 }
 
+async fn descriptor_get(
+    target: &endpoint::Endpoint,
+    binding: Option<&GatewayBinding>,
+    guard: Option<&super::RequestGuard>,
+) -> Result<Vec<u8>, SearchError> {
+    let resp = if let Some(guard) = guard.filter(|guard| guard.io().is_some()) {
+        controlled_request(
+            binding,
+            guard,
+            HttpRequest {
+                target: target.addr,
+                method: Method::Get,
+                path_and_query: target.path_and_query.clone(),
+                headers: vec![],
+                body: vec![],
+            },
+            // Discovery never belongs to a mapping attempt: keep a future mapping scope off it.
+            None,
+        )
+        .await
+        .map_err(controlled_http_error)?
+    } else if let Some(binding) = binding.filter(|_| cfg!(windows)) {
+        bound_http(
+            binding,
+            HttpRequest {
+                target: target.addr,
+                method: Method::Get,
+                path_and_query: target.path_and_query.clone(),
+                headers: vec![],
+                body: vec![],
+            },
+        )
+        .await
+        .map_err(|_| SearchError::InvalidResponse)?
+    } else if crate::common::linklocal::is_scoped_link_local(&target.addr) {
+        raw_http_request(target.addr, "GET", &target.path_and_query, &[], None)
+            .await
+            .map_err(|_| SearchError::InvalidResponse)?
+    } else {
+        let uri = match target.transport_url().parse() {
+            Ok(uri) => uri,
+            Err(err) => return Err(SearchError::from(err)),
+        };
+
+        debug!("requesting gateway descriptor from: {uri}");
+        let client: Client<_, Empty<Bytes>> =
+            Client::builder(hyper_util::rt::TokioExecutor::new()).build(connector(binding));
+
+        read_body(client.get(uri).await?.into_body())
+            .await
+            .map_err(|_| SearchError::InvalidResponse)?
+    };
+    Ok(resp)
+}
+
 async fn get_control_urls(
     addr: &SocketAddr,
     path: &str,
@@ -553,40 +648,7 @@ async fn get_control_urls(
         })?;
     }
     let target = endpoint::target(*addr, path)?;
-    let resp = if let Some(guard) = guard.filter(|guard| guard.io().is_some()) {
-        controlled_request(
-            binding,
-            guard,
-            HttpRequest {
-                target: target.addr,
-                method: Method::Get,
-                path_and_query: target.path_and_query.clone(),
-                headers: vec![],
-                body: vec![],
-            },
-            // Discovery never belongs to a mapping attempt: keep a future mapping scope off it.
-            None,
-        )
-        .await
-        .map_err(controlled_http_error)?
-    } else if crate::common::linklocal::is_scoped_link_local(&target.addr) {
-        raw_http_request(target.addr, "GET", &target.path_and_query, &[], None)
-            .await
-            .map_err(|_| SearchError::InvalidResponse)?
-    } else {
-        let uri = match target.transport_url().parse() {
-            Ok(uri) => uri,
-            Err(err) => return Err(SearchError::from(err)),
-        };
-
-        debug!("requesting control url from: {uri}");
-        let client: Client<_, Empty<Bytes>> =
-            Client::builder(hyper_util::rt::TokioExecutor::new()).build(connector(binding));
-
-        read_body(client.get(uri).await?.into_body())
-            .await
-            .map_err(|_| SearchError::InvalidResponse)?
-    };
+    let resp = descriptor_get(&target, binding, guard).await?;
 
     debug!("handling control response from: {addr}");
     let mut urls = parsing::parse_device_urls(std::io::Cursor::new(&resp))?;
@@ -610,40 +672,7 @@ async fn get_control_schemas(
         })?;
     }
     let target = endpoint::target(*addr, control_schema_url)?;
-    let resp = if let Some(guard) = guard.filter(|guard| guard.io().is_some()) {
-        controlled_request(
-            binding,
-            guard,
-            HttpRequest {
-                target: target.addr,
-                method: Method::Get,
-                path_and_query: target.path_and_query.clone(),
-                headers: vec![],
-                body: vec![],
-            },
-            // Discovery never belongs to a mapping attempt: keep a future mapping scope off it.
-            None,
-        )
-        .await
-        .map_err(controlled_http_error)?
-    } else if crate::common::linklocal::is_scoped_link_local(&target.addr) {
-        raw_http_request(target.addr, "GET", &target.path_and_query, &[], None)
-            .await
-            .map_err(|_| SearchError::InvalidResponse)?
-    } else {
-        let uri = match target.transport_url().parse() {
-            Ok(uri) => uri,
-            Err(err) => return Err(SearchError::from(err)),
-        };
-
-        debug!("requesting control schema from: {uri}");
-        let client: Client<_, Empty<Bytes>> =
-            Client::builder(hyper_util::rt::TokioExecutor::new()).build(connector(binding));
-
-        read_body(client.get(uri).await?.into_body())
-            .await
-            .map_err(|_| SearchError::InvalidResponse)?
-    };
+    let resp = descriptor_get(&target, binding, guard).await?;
 
     debug!("handling schema response from: {addr}");
     let c = std::io::Cursor::new(&resp);
@@ -755,6 +784,32 @@ async fn raw_http_request(
         body: body.unwrap_or_default().into_bytes(),
     };
     http_exchange(stream, request).await
+}
+
+// Windows 的 HTTP 请求与 SSDP 使用同一出口，禁止仅凭源地址选择默认路由。
+async fn bound_http(binding: &GatewayBinding, request: HttpRequest) -> Result<Vec<u8>, RequestError> {
+    #[cfg(windows)]
+    {
+        if request.target.ip() != IpAddr::V4(binding.gateway_addr) {
+            return Err(unsupported("unexpected gateway address").into());
+        }
+        let index = verified_interface(binding.local_addr, &binding.interface)?;
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        bee_interface::pin_ipv4(&socket, index)?;
+        socket.bind(SocketAddr::new(binding.local_addr.into(), 0))?;
+        let stream = socket.connect(request.target).await?;
+        if stream.local_addr()?.ip() != IpAddr::V4(binding.local_addr)
+            || verified_interface(binding.local_addr, &binding.interface)? != index
+        {
+            return Err(unsupported("gateway interface changed").into());
+        }
+        http_exchange(stream, request).await
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (binding, request);
+        Err(unsupported("unsupported gateway transport").into())
+    }
 }
 
 async fn http_exchange<S>(stream: S, request: HttpRequest) -> Result<Vec<u8>, RequestError>

@@ -317,7 +317,7 @@ impl Node {
         {
             return Err(Error::Invalid("HANDSHAKE_SOCKET_CHANGED"));
         }
-        #[cfg(not(all(target_os = "linux", feature = "connectivity-dht")))]
+        #[cfg(not(all(any(target_os = "linux", windows), feature = "connectivity-dht")))]
         let _ = udp_arrival;
         let limits = self.peering.member_limits(&self.limits);
         match &e.payload {
@@ -574,22 +574,22 @@ impl Node {
                     };
                     self.session_engine.bind_pmtu(key, None, Some(maximum));
                 }
-                // 消费这份握手效果的两处都在 Linux：DHT 的成员就绪通知与映射的入向证据。
-                #[cfg(all(
-                    target_os = "linux",
-                    any(feature = "connectivity-dht", feature = "connectivity-mapping")
+                // 成员发现和 Linux 端口映射共用握手结果。
+                #[cfg(any(
+                    all(any(target_os = "linux", windows), feature = "connectivity-dht"),
+                    all(any(target_os = "linux", windows), feature = "connectivity-mapping")
                 ))]
                 let h = effects.handshake.expect("committed READY");
-                #[cfg(not(all(
-                    target_os = "linux",
-                    any(feature = "connectivity-dht", feature = "connectivity-mapping")
+                #[cfg(not(any(
+                    all(any(target_os = "linux", windows), feature = "connectivity-dht"),
+                    all(any(target_os = "linux", windows), feature = "connectivity-mapping")
                 )))]
                 let _ = effects.handshake;
                 if publish_route {
                     self.path_runtime.routes.insert(e.origin, e.origin);
                 }
                 if mode == Mode::NeighborAuth {
-                    #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+                    #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-dht"))]
                     if h.initiator
                         && let Some(remote) = h.address
                         && let Payload::SessionReady { epoch, .. } = &e.payload
@@ -627,7 +627,7 @@ impl Node {
                     }
                 }
                 // Only a peer-initiated path arriving on the mapping's socket proves ingress.
-                #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
+                #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-mapping"))]
                 if !h.initiator
                     && mode == Mode::NeighborAuth
                     && udp_arrival

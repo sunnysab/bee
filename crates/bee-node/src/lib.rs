@@ -52,7 +52,10 @@ mod bench;
 mod bind;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod bind_plan;
-#[cfg(all(target_os = "linux", any(feature = "connectivity", feature = "connectivity-dht")))]
+#[cfg(any(
+    all(target_os = "linux", feature = "connectivity"),
+    all(windows, any(feature = "connectivity-dht", feature = "connectivity-mapping"))
+))]
 pub mod connectivity;
 #[cfg(any(target_os = "linux", windows))]
 pub mod control_types;
@@ -102,6 +105,13 @@ mod metrics_tests;
 mod mtu_tests;
 #[cfg(target_os = "linux")]
 mod native;
+#[cfg(all(windows, any(feature = "connectivity-dht", feature = "connectivity-mapping")))]
+mod native {
+    #[cfg(feature = "connectivity-dht")]
+    #[path = "dht_status.rs"]
+    pub(crate) mod dht;
+    pub(crate) mod member;
+}
 #[cfg(any(target_os = "linux", windows))]
 pub(crate) mod udp;
 

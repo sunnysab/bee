@@ -530,8 +530,12 @@ impl NativeIo {
             .is_ok()
     }
 
-    #[cfg(all(target_os = "linux", any(feature = "connectivity", feature = "connectivity-dht")))]
+    #[cfg(any(
+        all(target_os = "linux", feature = "connectivity"),
+        all(windows, any(feature = "connectivity-dht", feature = "connectivity-mapping"))
+    ))]
     pub(super) fn discovered_peer_address_permitted(&self, peer: NodeId, address: SocketAddr) -> bool {
+        #[cfg(target_os = "linux")]
         if let Some(permit) = &self.native {
             // An isolated DHT role only admits explicitly declared peers.
             if permit.core().isolated_dht_role() {

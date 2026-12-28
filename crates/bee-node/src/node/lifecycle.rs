@@ -183,11 +183,14 @@ impl Node {
             self.service_plane = None;
             self.clear_guest_gateway();
         }
-        #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+        #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-dht"))]
         {
             // Dropping the handle only signals; the worker closes its own actor thread.
             self.discovery = None;
             self.discovery_cleanup = None;
+        }
+        #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+        {
             self.peering.enforcement.relation_dht = None;
             self.peering.enforcement.relation_dht_keys.clear();
             self.peering.enforcement.relation_dht_status.clear();

@@ -3,7 +3,7 @@ use super::*;
 
 impl Node {
     pub(super) fn local_mapping_fingerprint(&self, now: u64) -> Option<MappingFingerprint> {
-        #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
+        #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-mapping"))]
         {
             if self.transports.tcp_only || !self.transports.require_hop_auth || self.trust.member(&self.id()).is_err() {
                 return None;
@@ -19,6 +19,7 @@ impl Node {
                 return None;
             }
             Some(MappingFingerprint {
+                #[cfg(target_os = "linux")]
                 native: if self.native_io.native.is_some() {
                     Some(self.port_mapping.as_ref()?.announcement_owner()?)
                 } else {
@@ -37,7 +38,7 @@ impl Node {
                 deadline: observation.validation_deadline_ms,
             })
         }
-        #[cfg(not(all(target_os = "linux", feature = "connectivity-mapping")))]
+        #[cfg(not(all(any(target_os = "linux", windows), feature = "connectivity-mapping")))]
         {
             let _ = now;
             None

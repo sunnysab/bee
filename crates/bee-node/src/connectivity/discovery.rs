@@ -19,10 +19,10 @@
 //! generation are void at once) and the caller gets a ticket that owns nothing of the Node, so
 //! business polling never waits for the SDK's blocking join.
 use bee_core::RpcFailure;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "batch_tests.rs"]
 mod batch_tests;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "membership_tests.rs"]
 mod membership_tests;
 mod recovery;
@@ -85,7 +85,7 @@ pub(super) fn timed<T>(label: &str, step: impl FnOnce() -> T) -> T {
 
 /// Report one close-path measurement of `timed`; disabled builds keep the call site free of `cfg`.
 pub(super) fn close_trace(_label: &str, _took: Duration) {
-    #[cfg(all(test, feature = "connectivity-mapping"))]
+    #[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
     eprintln!("DHT_CLOSE_TRACE {} {}us", _label, _took.as_micros());
 }
 
@@ -111,6 +111,9 @@ const SEED_COOLDOWN_MS: u64 = 2_000;
 /// Optional DHT actor settings.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DhtOptions {
+    /// 显式指定固定监听槽时保留声明的地址族，动态接口不从当前地址推断。
+    #[cfg(windows)]
+    pub fixed_source_ipv6: Option<bool>,
     /// Force query-only participation; HostPermit requires it, even when unset.
     pub read_only: Option<bool>,
     pub listen_port: Option<u16>,
@@ -166,19 +169,29 @@ pub(super) fn fixture_resolution(name: &str) -> Option<Result<SocketAddr>> {
 impl Config {
     // 只有同一族的明示地址才限定来源；主机名由工作线程解析。
     fn source_family(&self) -> Option<bool> {
-        if let Some(ip) = self.options.public_ip {
-            return Some(ip.is_ipv6());
-        }
-        if let Some(endpoint) = self.options.public_endpoint {
-            return Some(endpoint.is_ipv6());
-        }
-        if !self.bootstrap_names.is_empty() {
-            return None;
-        }
-        let ipv6 = self.bootstrap.first()?.is_ipv6();
-        self.bootstrap.iter().all(|addr| addr.is_ipv6() == ipv6).then_some(ipv6)
+        source_family(&self.options, &self.bootstrap, &self.bootstrap_names)
     }
+}
 
+pub(crate) fn source_family(options: &DhtOptions, bootstrap: &[SocketAddr], names: &[String]) -> Option<bool> {
+    #[cfg(windows)]
+    if let Some(ipv6) = options.fixed_source_ipv6 {
+        return Some(ipv6);
+    }
+    if let Some(ip) = options.public_ip {
+        return Some(ip.is_ipv6());
+    }
+    if let Some(endpoint) = options.public_endpoint {
+        return Some(endpoint.is_ipv6());
+    }
+    if !names.is_empty() {
+        return None;
+    }
+    let ipv6 = bootstrap.first()?.is_ipv6();
+    bootstrap.iter().all(|addr| addr.is_ipv6() == ipv6).then_some(ipv6)
+}
+
+impl Config {
     fn validate(&self, trust: &Trust, own: NodeId) -> Result<()> {
         if self
             .source_socket
@@ -405,7 +418,7 @@ pub(super) struct Batch {
 pub(super) struct Snapshot {
     pub(super) families: [Batch; 2],
     // 空查询保留有效批次时，仅测试记录查询进度，批次序号和过期时间不变。
-    #[cfg(all(test, feature = "connectivity-mapping"))]
+    #[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
     pub(super) retained_sequence: u64,
     pub(super) sequence: u64,
     pub(super) generation: u64,
@@ -565,7 +578,7 @@ pub(crate) struct AnnouncementWindow {
     expires: Instant,
 }
 
-#[cfg(all(test, feature = "connectivity-mapping"))]
+#[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct TestApproval {
     generation: u64,
@@ -573,7 +586,7 @@ pub(super) struct TestApproval {
     pub(super) external: SocketAddr,
 }
 
-#[cfg(all(test, feature = "connectivity-mapping"))]
+#[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
 #[derive(Clone)]
 pub(super) struct TestCycleHandle {
     worker: Arc<()>,
@@ -587,7 +600,7 @@ pub(super) struct TestCycleHandle {
     queued: bool,
 }
 
-#[cfg(all(test, feature = "connectivity-mapping"))]
+#[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum TestAnnounceOutcome {
     Succeeded,
@@ -598,7 +611,7 @@ pub(super) enum TestAnnounceOutcome {
     WorkerStopped,
 }
 
-#[cfg(all(test, feature = "connectivity-mapping"))]
+#[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TestAnnounceResult {
     id: u64,
@@ -609,6 +622,7 @@ struct TestAnnounceResult {
 enum Command {
     Stop,
     Wake,
+    #[cfg(target_os = "linux")]
     Rotate(u64),
     /// Mirror the Node's trusted seed selection on the worker control stream.
     ReplaceSeeds(Vec<NodeId>),
@@ -618,9 +632,9 @@ enum Command {
     /// back by a later cycle.
     Revoke,
     /// Test-only: run one cycle instead of waiting out the production period.
-    #[cfg(all(test, feature = "connectivity-mapping"))]
+    #[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
     Cycle,
-    #[cfg(all(test, feature = "connectivity-mapping"))]
+    #[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
     TrackedCycle(u64),
 }
 
@@ -944,7 +958,9 @@ fn member_generation_current(
 
 #[derive(Clone)]
 struct NativeContext {
+    #[cfg(target_os = "linux")]
     permit: crate::permit::HostPermit,
+    #[cfg(target_os = "linux")]
     source: SocketAddr,
     member: Arc<Mutex<MemberFence>>,
 }
@@ -1041,15 +1057,15 @@ pub(crate) struct Discovery {
     /// Generation and sequence already diagnosed; never count one failure on every poll.
     reported: Option<(u64, u64)>,
     completion: Arc<Completion>,
-    #[cfg(all(test, feature = "connectivity-mapping"))]
+    #[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
     test_announce: Arc<Mutex<Option<TestAnnounceResult>>>,
-    #[cfg(all(test, feature = "connectivity-mapping"))]
+    #[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
     test_next_id: u64,
-    #[cfg(all(test, feature = "connectivity-mapping"))]
+    #[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
     test_worker: Arc<()>,
-    #[cfg(all(test, feature = "connectivity-mapping"))]
+    #[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
     test_pending: Option<u64>,
-    #[cfg(all(test, feature = "connectivity-mapping"))]
+    #[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
     test_binding: Option<BindingFence>,
 }
 
@@ -1270,6 +1286,10 @@ impl Discovery {
         telemetry: Arc<crate::telemetry::Registry>,
         native: Option<NativeContext>,
     ) -> Self {
+        // Windows 的接口槽可在重绑时切换地址族，不能把首次解析结果固定为配置。
+        #[cfg(windows)]
+        let source_family = config.source_family();
+        #[cfg(target_os = "linux")]
         let source_family = config.source_family().or_else(|| {
             config
                 .source_socket
@@ -1284,7 +1304,7 @@ impl Discovery {
         let started = Instant::now();
         let member = native.as_ref().map(|native| Arc::clone(&native.member));
         let read_only = native.is_some() || config.options.read_only == Some(true);
-        #[cfg(all(test, feature = "connectivity-mapping"))]
+        #[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
         let test_announce = Arc::new(Mutex::new(None));
         let admission = Admission::new();
         let scope = Arc::new(Scope::default());
@@ -1330,13 +1350,13 @@ impl Discovery {
                 approval: None,
                 permit_epoch: Arc::clone(&permit_epoch),
                 telemetry: Arc::clone(&telemetry),
-                #[cfg(all(test, feature = "connectivity-mapping"))]
+                #[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
                 forced: false,
-                #[cfg(all(test, feature = "connectivity-mapping"))]
+                #[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
                 test_announce: Arc::clone(&test_announce),
-                #[cfg(all(test, feature = "connectivity-mapping"))]
+                #[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
                 test_cycle_id: None,
-                #[cfg(all(test, feature = "connectivity-mapping"))]
+                #[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
                 test_cycle_result: None,
                 #[cfg(test)]
                 empty_result_barrier: None,
@@ -1347,7 +1367,7 @@ impl Discovery {
                     None
                 },
             };
-            if local[index] != Source::Disabled {
+            if local[index] != Source::Disabled || cfg!(windows) && source_family.is_none() {
                 workers.push(worker);
             }
             Family {
@@ -1397,15 +1417,15 @@ impl Discovery {
             started,
             reported: None,
             completion,
-            #[cfg(all(test, feature = "connectivity-mapping"))]
+            #[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
             test_announce,
-            #[cfg(all(test, feature = "connectivity-mapping"))]
+            #[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
             test_next_id: 0,
-            #[cfg(all(test, feature = "connectivity-mapping"))]
+            #[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
             test_worker: Arc::new(()),
-            #[cfg(all(test, feature = "connectivity-mapping"))]
+            #[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
             test_pending: None,
-            #[cfg(all(test, feature = "connectivity-mapping"))]
+            #[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
             test_binding: None,
         }
     }
@@ -1502,7 +1522,7 @@ impl Discovery {
         // The worker voids the approval by generation; this mirror owns nothing any more either.
         self.revoke();
         self.request_stop();
-        #[cfg(all(test, feature = "connectivity-mapping"))]
+        #[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
         eprintln!("discovery_withdraw caller={}", std::panic::Location::caller());
     }
 
@@ -1604,7 +1624,7 @@ impl Discovery {
             family.queued = false;
         }
         if !family.queued {
-            #[cfg(all(test, feature = "connectivity-mapping"))]
+            #[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
             {
                 self.test_binding = candidate.binding.clone();
             }
@@ -1704,9 +1724,9 @@ impl Drop for Discovery {
     }
 }
 
-#[cfg(all(test, feature = "connectivity-mapping"))]
+#[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
 type ObservedBatchMetadata = (u64, u64, usize, usize);
-#[cfg(all(test, feature = "connectivity-mapping"))]
+#[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
 type TestDiscoveryStatus = (
     bool,
     bool,
@@ -1719,7 +1739,7 @@ type TestDiscoveryStatus = (
 
 /// Fixture hooks of the announcement side: they enqueue exactly the control messages the Node
 /// would, so the worker path stays the production one and no entry point is widened for tests.
-#[cfg(all(test, feature = "connectivity-mapping"))]
+#[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
 impl Discovery {
     /// Offer the approval a mapping answer would produce. `generation` is explicit so a stale one
     /// can be exercised; the worker starts at generation 1. The binding here is synthetic too:
@@ -2051,13 +2071,13 @@ struct Worker {
     /// The Node's fixed-shape registry; every write here is one relaxed atomic add.
     telemetry: Arc<crate::telemetry::Registry>,
     /// Test-only: run the next loop iteration as if the period had elapsed.
-    #[cfg(all(test, feature = "connectivity-mapping"))]
+    #[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
     forced: bool,
-    #[cfg(all(test, feature = "connectivity-mapping"))]
+    #[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
     test_announce: Arc<Mutex<Option<TestAnnounceResult>>>,
-    #[cfg(all(test, feature = "connectivity-mapping"))]
+    #[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
     test_cycle_id: Option<u64>,
-    #[cfg(all(test, feature = "connectivity-mapping"))]
+    #[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
     test_cycle_result: Option<(TestApproval, TestAnnounceOutcome)>,
     #[cfg(test)]
     empty_result_barrier: Option<Arc<std::sync::Barrier>>,
@@ -2067,6 +2087,7 @@ struct Worker {
 
 enum Woke {
     Stop,
+    #[cfg(target_os = "linux")]
     Rotate(u64),
     Timeout,
     Gone,
@@ -2081,7 +2102,7 @@ impl Worker {
         let clean = timed("worker.work", || {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.work())).unwrap_or(false)
         });
-        #[cfg(all(test, feature = "connectivity-mapping"))]
+        #[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
         self.finish_test_cycle();
         let reaped = timed("worker.close", || self.close());
         clean && reaped
@@ -2115,6 +2136,7 @@ impl Worker {
                 && revision.load(Ordering::Acquire) == binding
         });
         self.load_key()?;
+        #[cfg(target_os = "linux")]
         if let Some(native) = &self.native {
             if native.source.ip() != local {
                 return Err(Error::Invalid("DISCOVERY_SOURCE_SOCKET"));
@@ -2150,6 +2172,7 @@ impl Worker {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     fn rotate(&mut self, overlap: u64) {
         let now = self.now();
         let mut keys = lock(&self.scope.keys);
@@ -2171,6 +2194,7 @@ impl Worker {
         let mut due = self.started;
         let mut retry = 0;
         let mut last_attempt = None;
+        #[cfg(target_os = "linux")]
         let mut pending_rotate = None;
         loop {
             if self.stopping.load(Ordering::Acquire) {
@@ -2246,10 +2270,11 @@ impl Worker {
             }
             let mut wait = PARK_MS;
             if actor == Some(generation) && self.current(generation) {
+                #[cfg(target_os = "linux")]
                 if let Some(overlap) = pending_rotate.take() {
                     self.rotate(overlap);
                 }
-                #[cfg(all(test, feature = "connectivity-mapping"))]
+                #[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
                 if std::mem::take(&mut self.forced) {
                     due = Instant::now();
                 }
@@ -2301,6 +2326,7 @@ impl Worker {
                         };
                         match self.command(command) {
                             Woke::Stop | Woke::Gone => return self.close(),
+                            #[cfg(target_os = "linux")]
                             Woke::Rotate(overlap) => self.rotate(overlap),
                             Woke::Timeout => {}
                         }
@@ -2340,12 +2366,13 @@ impl Worker {
                     wait = wait.min(due.saturating_duration_since(Instant::now()).as_millis() as u64);
                 }
             }
-            #[cfg(all(test, feature = "connectivity-mapping"))]
+            #[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
             if !self.forced {
                 self.finish_test_cycle();
             }
             match self.wait(wait) {
                 Woke::Stop | Woke::Gone => break,
+                #[cfg(target_os = "linux")]
                 Woke::Rotate(overlap) => pending_rotate = Some(overlap),
                 Woke::Timeout => {}
             }
@@ -2402,7 +2429,7 @@ impl Worker {
         }
     }
 
-    #[cfg(all(test, feature = "connectivity-mapping"))]
+    #[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
     fn finish_test_cycle(&mut self) {
         if let Some(id) = self.test_cycle_id.take() {
             let (approval, outcome) = match self.test_cycle_result.take() {
@@ -2540,7 +2567,7 @@ impl Worker {
                         ..Snapshot::default()
                     });
                 }
-                #[cfg(all(test, feature = "connectivity-mapping"))]
+                #[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
                 if retain {
                     slot.as_mut().expect("retained batch").retained_sequence = self.sequence;
                 }
@@ -2561,7 +2588,7 @@ impl Worker {
         (!key.rotated && secret.current().is_ok_and(|current| *current.as_bytes() == key.bytes))
             || matches!(secret.previous(self.now()),Ok(Some(previous)) if *previous.as_bytes()==key.bytes)
     }
-    #[cfg(all(test, feature = "connectivity-mapping"))]
+    #[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
     fn announce(&mut self, secret: &DiscoverySecret, generation: u64, key: CycleKey) -> bool {
         !self.key_live(secret, key)
             || self
@@ -2601,7 +2628,7 @@ impl Worker {
         };
         #[cfg(feature = "connectivity-mapping")]
         let binding = approval.binding.clone();
-        #[cfg(all(test, feature = "connectivity-mapping"))]
+        #[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
         let test_approval = TestApproval {
             generation: approval.generation,
             epoch: approval.epoch,
@@ -2639,7 +2666,7 @@ impl Worker {
         // a public announcement from relying on the DHT's untrusted KRPC majority vote.
         let outcome = backend.announce_with(key.bytes, approval.external, Some(approval.external.ip()), Some(guard));
         let busy = matches!(outcome, Err(Error::Dht(bee_core::DhtError::Busy)));
-        #[cfg(all(test, feature = "connectivity-mapping"))]
+        #[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
         if self.test_cycle_id.is_some() {
             self.test_cycle_result = Some((
                 test_approval,
@@ -2746,6 +2773,7 @@ impl Worker {
         match command {
             Command::Stop => Woke::Stop,
             Command::Wake => Woke::Timeout,
+            #[cfg(target_os = "linux")]
             Command::Rotate(overlap) => Woke::Rotate(overlap),
             Command::ReplaceSeeds(seeds) => {
                 if self.seeds != seeds {
@@ -2767,12 +2795,12 @@ impl Worker {
                 self.approval = None;
                 Woke::Timeout
             }
-            #[cfg(all(test, feature = "connectivity-mapping"))]
+            #[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
             Command::Cycle => {
                 self.forced = true;
                 Woke::Timeout
             }
-            #[cfg(all(test, feature = "connectivity-mapping"))]
+            #[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
             Command::TrackedCycle(id) => {
                 self.test_cycle_id = Some(id);
                 self.forced = true;
@@ -2987,6 +3015,7 @@ impl Node {
         if !self.transports.require_hop_auth || self.transports.tcp_only {
             return Err(Error::Discovery(bee_core::DiscoveryError::Unsupported));
         }
+        #[cfg(target_os = "linux")]
         let (local, native) = if let Some(permit) = &self.native_io.native {
             if permit.network_id() != trust.network
                 || permit.local_node_id() != self.id()
@@ -3033,7 +3062,17 @@ impl Node {
                 None,
             )
         };
-        if !local.iter().any(|s| s.ip().is_some()) {
+        #[cfg(windows)]
+        let (local, native) = {
+            if self.native_io.native.is_some() {
+                return Err(Error::Discovery(bee_core::DiscoveryError::Unsupported));
+            }
+            (
+                self.discovery_sources(config.source_socket, config.source_family())?,
+                None,
+            )
+        };
+        if !local.iter().any(|s| s.ip().is_some()) && !(cfg!(windows) && local.contains(&Source::Missing)) {
             return Err(Error::Invalid("DISCOVERY_SOURCE_SOCKET"));
         }
         config.validate(trust, self.id())?;
@@ -3234,6 +3273,7 @@ impl Node {
     /// Queue a secret rotation; the worker alone touches the record.
     ///
     /// The window is validated here so an out-of-range value never reaches the worker.
+    #[cfg(target_os = "linux")]
     pub fn rotate_discovery_secret(&mut self, overlap_ms: u64) -> Result<()> {
         if overlap_ms > super::DISCOVERY_OVERLAP_MS_MAX {
             return Err(bee_core::DecodeError::OutOfRange {
@@ -3585,6 +3625,7 @@ impl Node {
 
     /// Native discovery needs the exact socket, not just its IP, to check the owned FD and select
     /// the separately registered DHT source. Only inspect other sockets when no index was named.
+    #[cfg(target_os = "linux")]
     fn discovery_native_source(
         &self,
         permit: &crate::permit::HostPermit,
@@ -3613,6 +3654,7 @@ impl Node {
         let Some(current) = &self.discovery else {
             return;
         };
+        #[cfg(target_os = "linux")]
         if self.native_io.native.is_some() {
             return;
         }
@@ -3648,7 +3690,9 @@ impl Node {
         Ok(std::array::from_fn(|index| {
             let ipv6 = index == 1;
             if family.is_some_and(|f| f != ipv6)
-                || declared.is_some() && listeners.first().is_some_and(|(_, addr, _)| addr.is_ipv6() != ipv6)
+                || !cfg!(windows)
+                    && declared.is_some()
+                    && listeners.first().is_some_and(|(_, addr, _)| addr.is_ipv6() != ipv6)
             {
                 Source::Disabled
             } else {
@@ -3937,16 +3981,16 @@ pub(crate) fn forget_transport(discovery: &mut Option<Discovery>, peer: Option<N
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "announce_tests.rs"]
 mod announce_tests;
 
 /// A tiny budget needs no public option: the private `wait_for` is enough to prove the bound, and
 /// the ticket is built here so no production entry point is widened for tests.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod wait_tests;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod rebind_proof_tests {
     use super::*;
     use crate::connectivity::discovery_tests::{Scratch, protected_key};

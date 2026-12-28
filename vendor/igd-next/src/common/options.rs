@@ -126,15 +126,24 @@ impl GatewayBinding {
     ///
     /// Public so a caller can reject a binding before it creates any socket.
     pub fn validate(&self) -> Result<(), &'static str> {
-        if !cfg!(target_os = "linux") {
-            return Err("a gateway binding is only supported on Linux");
+        if !cfg!(any(target_os = "linux", windows)) {
+            return Err("unsupported gateway binding platform");
         }
         for addr in [self.local_addr, self.gateway_addr] {
             if addr.is_unspecified() || addr.is_multicast() || addr == Ipv4Addr::BROADCAST {
                 return Err("a gateway binding needs unicast local and gateway addresses");
             }
         }
+        #[cfg(windows)]
+        if self.interface.trim().is_empty()
+            || self.interface.encode_utf16().count() > 256
+            || self.interface.contains(char::is_control)
+        {
+            return Err("invalid Windows interface name");
+        }
+        #[cfg(not(windows))]
         let interface = self.interface.as_bytes();
+        #[cfg(not(windows))]
         if interface.is_empty()
             || interface.len() > MAX_INTERFACE_NAME_LEN
             || interface.iter().any(|byte| *byte == 0 || *byte == b'/')

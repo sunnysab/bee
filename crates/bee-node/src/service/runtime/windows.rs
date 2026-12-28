@@ -1,4 +1,5 @@
 //! Windows 的成员配置、前台循环和命名管道入口。
+use super::connectivity;
 use super::host::{self, Host};
 use super::{NodeEvent, PublishedEvent};
 use crate::{Limits, Node, enrollment, local_control as control};
@@ -273,7 +274,14 @@ impl WindowsBindings {
         now.saturating_add(delay.saturating_mul(1000))
     }
 
-    fn refresh(&mut self, node: &mut Node, adapters: &[bee_interface::WindowsAdapter], now: u64) -> Result<()> {
+    fn refresh(
+        &mut self,
+        node: &mut Node,
+        _connectivity: &mut connectivity::Config,
+        adapters: &[bee_interface::WindowsAdapter],
+        now: u64,
+    ) -> Result<()> {
+        let mut changed = false;
         for index in 0..self.declared.len() {
             let current = self.declared[index]
                 .resolve(adapters)
@@ -282,6 +290,9 @@ impl WindowsBindings {
                 continue;
             }
             if self.active[index].take().is_some() {
+                changed = true;
+                #[cfg(feature = "connectivity-mapping")]
+                _connectivity.retire_mapping(node, index, now);
                 let _ = node.retire_direct_socket(index, now);
             }
             if let Some((address, identity)) = current {
@@ -295,6 +306,7 @@ impl WindowsBindings {
                 })();
                 match result {
                     Ok(()) => {
+                        changed = true;
                         self.active[index] = Some((address, identity));
                         self.failures.remove(&index);
                     }
@@ -309,6 +321,10 @@ impl WindowsBindings {
                 }
             }
         }
+        if changed {
+            #[cfg(feature = "connectivity-dht")]
+            node.refresh_discovery_source();
+        }
         self.publish(node);
         Ok(())
     }
@@ -319,7 +335,7 @@ struct WindowsPlan {
     level: u8,
     statistics: crate::telemetry::config::Config,
     dns: Option<SocketAddr>,
-    targets: Vec<(usize, SocketAddr)>,
+    connectivity: connectivity::Config,
 }
 
 fn parse_config(source: &Source) -> Result<WindowsPlan> {
@@ -328,9 +344,11 @@ fn parse_config(source: &Source) -> Result<WindowsPlan> {
         path: "$".into(),
     };
     let config = declarations(&cfg)?;
-    if let Some(connectivity) = cfg.optional("connectivity") {
-        connectivity.keys(&["stun"])?;
-    }
+    let mut connectivity = connectivity::Config::parse_backends(source.value.get("connectivity"))?;
+    #[cfg(any(feature = "connectivity-dht", feature = "connectivity-mapping"))]
+    connectivity.validate_source(config.bind.len(), |index| {
+        config.bind.get(index).and_then(WindowsBind::literal)
+    })?;
     let dns = member_plan::dns_config(cfg.optional("dns"))?;
     if config.initialize || config.management.initialize {
         return Err(Error::Invalid("WINDOWS_MEMBER_JOIN_REQUIRED"));
@@ -399,12 +417,13 @@ fn parse_config(source: &Source) -> Result<WindowsPlan> {
         }
         targets.push((socket, server));
     }
+    connectivity.set_stun(targets);
     Ok(WindowsPlan {
         config,
         level: plan.log_level,
         statistics,
         dns: plan.dns,
-        targets,
+        connectivity,
     })
 }
 
@@ -421,7 +440,7 @@ fn load_config(path: &Path) -> Result<WindowsPlan> {
     member_plan::with_source(path, &bytes, |source| parse_config(&source))
 }
 
-fn wall() -> Result<u64> {
+pub(super) fn wall() -> Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| Error::Rpc(bee_core::RpcFailure::ProvisionClock))?
@@ -517,7 +536,7 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
         level,
         statistics,
         dns,
-        targets,
+        mut connectivity,
     } = load_config(config_path)?;
     super::output::set_log_level(level);
     if mode == Mode::Host
@@ -613,8 +632,7 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
     )?;
     node.attach_peering_floor_file(&peering_floor)?;
     node.attach_peering_control_file(&peering_control, initial)?;
-    let stun = targets;
-    for &(_, server) in &stun {
+    for &(_, server) in connectivity.stun_targets() {
         if node
             .transport_policy()
             .check_endpoint(bee_core::native::Protocol::Udp, server)
@@ -657,11 +675,12 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
         }
     match crate::permit::interface::snapshot() {
         Ok(adapters) => {
-            bindings.refresh(&mut node, &adapters, 0)?;
+            bindings.refresh(&mut node, &mut connectivity, &adapters, 0)?;
         }
         Err(error) if crate::permit::interface::is_snapshot_unavailable(&error) => {}
         Err(error) => return Err(error),
     }
+    connectivity.start(&mut node, 0)?;
     emit(NodeEvent::WindowsReady {
         node: hex(&node.id()),
         public: hex(&node.identity.public()),
@@ -676,7 +695,6 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
 
     let start = Instant::now();
         let mut next_targets = 0;
-        let mut next_stun = 0;
         loop {
             server.check().await?;
             let now = start.elapsed().as_millis() as u64;
@@ -819,14 +837,16 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
             let wall = self::wall()?;
             match crate::permit::interface::snapshot() {
                 Ok(adapters) => {
-                    if let Err(error) = bindings.refresh(&mut node, &adapters, now) {
+                    if let Err(error) = bindings.refresh(&mut node, &mut connectivity, &adapters, now) {
                         node.record_drop(error);
                     }
                 }
                 Err(error) if crate::permit::interface::is_snapshot_unavailable(&error) => {}
                 Err(error) => return Err(error),
             }
-            node.poll_stun_servers(&stun, &mut next_stun, now);
+            #[cfg(feature = "connectivity-mapping")]
+            connectivity.poll_mapping(&mut node, now).await;
+            connectivity.poll(&mut node, now)?;
             if let Err(error) = node.poll(wall, now) {
                 if WindowsBindings::recoverable(&error) {
                     node.record_drop(error);
@@ -871,6 +891,9 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
     if host.is_some() {
         node.withdraw_address_forwarding();
     }
+    let discovery_result = connectivity::shutdown(&mut node).await;
+    #[cfg(feature = "connectivity-mapping")]
+    let discovery_result = discovery_result.and(connectivity.finish_rebind().await);
     let management_result = node.shutdown_management().await;
     drop(node);
     let host_result = match host {
@@ -882,9 +905,15 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
         (Err(error), _) | (_, Err(error)) => Err(error),
         _ => Ok(()),
     };
-    let result = [control_result, dns_result, management_result, host_result]
-        .into_iter()
-        .fold(result, combine);
+    let result = [
+        control_result,
+        dns_result,
+        discovery_result,
+        management_result,
+        host_result,
+    ]
+    .into_iter()
+    .fold(result, combine);
     if let Some(pending) = stop_reply {
         match pending {
             WindowsStop::Local { reply, id } => {
@@ -912,11 +941,7 @@ fn status_view(
     mode: Mode,
     host: Option<&Host>,
 ) -> Result<crate::member_status::MemberStatus> {
-    let dht = crate::status::DhtStatus::Unsupported(crate::status::DhtUnsupported {
-        enabled: false,
-        feature_available: false,
-    });
-    let connectivity_summary = crate::status::connectivity_summary(node, now, dht, None);
+    let connectivity_summary = connectivity::status(node, now);
     let paths = node.mesh_path_views(now);
     let relations = node.peering_relation_status(wall, now);
     let peering = crate::status::PeeringStatus {

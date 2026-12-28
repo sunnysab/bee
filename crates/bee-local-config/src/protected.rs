@@ -14,7 +14,7 @@ mod windows;
 #[cfg(windows)]
 pub(crate) use windows::SharedDir;
 #[cfg(windows)]
-pub use windows::{ProtectedDir, open_readonly, protected, service_log_dir};
+pub use windows::{ProtectedDir, open_readonly, protected, service_log_dir, valid_private_path};
 
 /// A protected file failed validation, or could not be read.
 #[derive(Debug, thiserror::Error)]

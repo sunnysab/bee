@@ -50,8 +50,6 @@ bee-control-json = { path = "../bee-control-json" }
 bee-provision = { path = "../bee-provision" }
 socket2 = { version = "0.6.7", features = ["all"] }
 nix = { version = "0.32.0", features = ["net"], optional = true }
-mainline = { path = "../../vendor/mainline", default-features = false, features = ["async"], optional = true }
-portmapper = { path = "../../vendor/portmapper", optional = true }
 tun-rs.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
@@ -84,6 +82,8 @@ bee-provision = { path = "../bee-provision", features = ["test-support"] }
 igd-next = { version = "=0.18.0", path = "../../vendor/igd-next", features = ["aio_tokio"] }
 
 [target.'cfg(any(target_os = "linux", windows))'.dependencies]
+portmapper = { path = "../../vendor/portmapper", optional = true }
+mainline = { path = "../../vendor/mainline", default-features = false, features = ["async"], optional = true }
 bee-control-protocol = { path = "../bee-control-protocol" }
 
 [target.'cfg(any(target_os = "linux", windows))'.dev-dependencies]

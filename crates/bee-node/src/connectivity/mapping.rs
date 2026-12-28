@@ -160,7 +160,7 @@ pub(crate) struct PortMapping {
     /// Local monotonic time of the previous watch read, which lower-bounds how long a value seen
     /// only now may already have waited. Inherited from the Node at enable, never reset to `now`.
     looked_at: u64,
-    #[cfg(all(test, feature = "connectivity-dht"))]
+    #[cfg(all(test, target_os = "linux", feature = "connectivity-dht"))]
     pub(super) suspend_permit_checkpoint: Option<(Arc<std::sync::atomic::AtomicU64>, u64)>,
 }
 
@@ -173,6 +173,21 @@ enum Policy {
 }
 
 impl PortMapping {
+    #[cfg(windows)]
+    pub(crate) fn invalid_auto_source(&self) -> Option<usize> {
+        if self.disabled || self.gateway != Some(Gateway::Auto) {
+            return None;
+        }
+        let state = self.client.as_ref()?.binding_state();
+        // 初始状态尚未验证；只在 SDK 已明确否定当前出口后重新选路。
+        (!state.valid && state.revision != 0 && state.revision != u64::MAX).then_some(self.socket)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn owns_socket(&self, socket: usize) -> bool {
+        !self.disabled && self.socket == socket
+    }
+
     pub(crate) fn pins_source(&self, socket: usize) -> bool {
         self.socket == socket && self.gateway.is_none()
     }
@@ -261,7 +276,7 @@ impl PortMapping {
         if let Some(factory) = &self.native {
             factory.revoke();
         }
-        #[cfg(all(test, feature = "connectivity-dht"))]
+        #[cfg(all(test, target_os = "linux", feature = "connectivity-dht"))]
         if let Some((epoch, previous)) = self.suspend_permit_checkpoint.take() {
             assert_ne!(
                 epoch.load(Ordering::Acquire),
@@ -605,7 +620,7 @@ impl Node {
             self.port_mapping_epoch()
         };
         #[cfg(not(target_os = "linux"))]
-        let policy_at = 0;
+        let policy_at = self.port_mapping_epoch();
         let member_expires = match self.port_mapping_policy(policy_at)? {
             Policy::Allow { member_expires } => member_expires,
             // No confirmed authority, so no new lease may be requested for a candidate.
@@ -706,7 +721,7 @@ impl Node {
             observation: None,
             observation_revision: 0,
             looked_at,
-            #[cfg(all(test, feature = "connectivity-dht"))]
+            #[cfg(all(test, target_os = "linux", feature = "connectivity-dht"))]
             suspend_permit_checkpoint: None,
         });
         Ok(())
@@ -1236,7 +1251,7 @@ impl Drop for PortMapping {
 }
 
 /// Same watch injection as the mapping fixtures, after the ordinary owner and gates are created.
-#[cfg(all(test, feature = "connectivity-dht"))]
+#[cfg(all(test, target_os = "linux", feature = "connectivity-dht"))]
 pub(super) fn injected_discovery_watch(
     node: &mut Node,
     runtime: &tokio::runtime::Runtime,
@@ -1260,6 +1275,6 @@ pub(super) fn injected_discovery_watch(
     Ok(tests::injected_watch(node, runtime))
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "mapping_tests.rs"]
 pub(crate) mod tests;

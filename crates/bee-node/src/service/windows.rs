@@ -10,6 +10,7 @@ mod flow;
 mod host;
 pub(crate) mod output;
 pub use output::{PublishedEvent, set_event_writer};
+mod connectivity;
 #[path = "local_protocol.rs"]
 mod local_protocol;
 mod member_plan;

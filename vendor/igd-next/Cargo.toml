@@ -183,3 +183,6 @@ version = "0.12"
 [dev-dependencies.tokio]
 version = "1"
 features = ["full"]
+
+[target.'cfg(windows)'.dependencies.bee-interface]
+path = "../../crates/bee-interface"

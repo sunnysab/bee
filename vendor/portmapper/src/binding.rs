@@ -7,7 +7,7 @@
 use std::{io, net::Ipv4Addr};
 
 use igd_next::aio::controlled::{Datagram, Factory, Protocol, Purpose};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use netwatch::BindOptions;
 use netwatch::UdpSocket;
 
@@ -113,7 +113,21 @@ fn bind_bound(binding: &GatewayBinding) -> io::Result<UdpSocket> {
     UdpSocket::bind_with((binding.local_addr, 0), options)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn bind_bound(binding: &GatewayBinding) -> io::Result<UdpSocket> {
+    let local = binding.local_addr;
+    let interface = binding.interface.clone();
+    let options = BindOptions::new().configure_socket(move |socket, _| {
+        let owner = bee_interface::windows_ipv4_owner(local)?;
+        if owner.name != interface {
+            return Err(io::ErrorKind::AddrNotAvailable.into());
+        }
+        bee_interface::pin_ipv4(&socket, owner.ipv4_index.ok_or(io::ErrorKind::AddrNotAvailable)?)
+    });
+    UdpSocket::bind_with((local, 0), options)
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 fn bind_bound(_binding: &GatewayBinding) -> io::Result<UdpSocket> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,

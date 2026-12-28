@@ -16,14 +16,17 @@
 //! only an address table names a device for an address. Nothing here opens a mapping socket, and
 //! the resulting binding is validated again by `portmapper` before any request leaves the host.
 
+#[cfg(target_os = "linux")]
 use crate::netif;
 use bee_core::{Error, Result};
 use portmapper::GatewayBinding;
 use std::net::{Ipv4Addr, SocketAddrV4};
 
 /// RTF_UP and RTF_GATEWAY, the two flags a default route needs to be usable.
+#[cfg(target_os = "linux")]
 const USABLE_ROUTE: u16 = 0x0003;
 /// `AF_INET` route table of this thread's namespace.
+#[cfg(target_os = "linux")]
 const ROUTE_FILE: &str = "/proc/thread-self/net/route";
 
 /// How a deployment named the gateway of one Node socket.
@@ -36,6 +39,7 @@ pub enum Gateway {
 }
 
 /// One default route as the kernel reports it.
+#[cfg(target_os = "linux")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DefaultRoute {
     pub(crate) gateway: Ipv4Addr,
@@ -47,6 +51,7 @@ pub(crate) struct DefaultRoute {
 /// A missing or unusable default route is reported as such: an automatic mapping never falls
 /// back to a guess, because a mapping requested through the wrong gateway describes a tuple this
 /// host does not own.
+#[cfg(target_os = "linux")]
 fn default_route() -> Result<DefaultRoute> {
     let text =
         std::fs::read_to_string(ROUTE_FILE).map_err(|_| Error::PortMapping(bee_core::PortMappingError::NoGateway))?;
@@ -54,6 +59,7 @@ fn default_route() -> Result<DefaultRoute> {
 }
 
 /// Parses the IPv4 route table, accepting only a usable default route.
+#[cfg(target_os = "linux")]
 fn parse_default_route(text: &str) -> Result<DefaultRoute> {
     for line in text.lines().skip(1) {
         let fields: Vec<&str> = line.split_whitespace().collect();
@@ -84,6 +90,7 @@ fn parse_default_route(text: &str) -> Result<DefaultRoute> {
 /// The one device this host owns `address` on, from the kernel's live address table.
 ///
 /// The lookup proves which device owns the address, not that the device can carry traffic.
+#[cfg(target_os = "linux")]
 pub(crate) fn interface_for(address: Ipv4Addr) -> Result<String> {
     netif::interface_for(std::net::IpAddr::V4(address))
 }
@@ -94,6 +101,7 @@ pub(crate) fn interface_for(address: Ipv4Addr) -> Result<String> {
 /// listens on. An explicit gateway keeps that local address; the automatic path additionally
 /// requires the socket to live on the device that carries the declared interface, because a
 /// mapping requested from another address would describe a tuple this Node never uses.
+#[cfg(target_os = "linux")]
 pub(crate) fn resolve(gateway: Gateway, local: SocketAddrV4, interface: Option<&str>) -> Result<GatewayBinding> {
     if local.port() == 0 || local.ip().is_unspecified() {
         return Err(Error::Invalid("PORT_MAPPING_BAD_PORT"));
@@ -136,7 +144,35 @@ pub(crate) fn resolve(gateway: Gateway, local: SocketAddrV4, interface: Option<&
     Ok(binding)
 }
 
-#[cfg(test)]
+#[cfg(windows)]
+pub(crate) fn resolve(gateway: Gateway, local: SocketAddrV4, interface: Option<&str>) -> Result<GatewayBinding> {
+    use bee_core::PortMappingError;
+    let missing = Error::PortMapping(PortMappingError::NoInterface);
+    let owner = bee_interface::windows_ipv4_owner(*local.ip()).map_err(|_| missing)?;
+    if interface.is_some_and(|name| name != owner.name) {
+        return Err(Error::PortMapping(PortMappingError::BindingMismatch));
+    }
+    let pinned = match gateway {
+        Gateway::Auto => None,
+        Gateway::Explicit(addr) => Some(addr),
+    };
+    let index = owner
+        .ipv4_index
+        .ok_or(Error::PortMapping(PortMappingError::NoInterface))?;
+    let gateway_addr =
+        bee_interface::windows_gateway(index, pinned).map_err(|_| Error::PortMapping(PortMappingError::NoGateway))?;
+    let binding = GatewayBinding {
+        local_addr: *local.ip(),
+        gateway_addr,
+        interface: owner.name,
+    };
+    binding
+        .validate()
+        .map_err(|_| Error::PortMapping(PortMappingError::BindingMismatch))?;
+    Ok(binding)
+}
+
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use bee_core::PortMappingError;

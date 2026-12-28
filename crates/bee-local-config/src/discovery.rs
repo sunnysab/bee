@@ -3,19 +3,22 @@
 //! Secret material, derived keys and the seed collection do not implement `Debug`, `Display` or
 //! serde. Nothing here logs, counts or exports credentials.
 use bee_core::RpcFailure;
+#[cfg(unix)]
+use bee_core::random;
 use bee_core::{
     Error, NetworkId, NodeId, Result, StoreError,
     identity::node_id,
     membership::{TICKET_LEN, Ticket},
-    random,
 };
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
+use std::{fs::File, io::Read, path::Path};
+#[cfg(unix)]
 use std::{
-    fs::{File, OpenOptions},
-    io::{Read, Write},
+    fs::OpenOptions,
+    io::Write,
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 use zeroize::Zeroizing;
 
@@ -39,7 +42,9 @@ impl DiscoveryKey20 {
 
 /// One protected record plus the stable lock held for the manager's whole lifetime.
 pub struct DiscoverySecret {
+    #[cfg(unix)]
     path: PathBuf,
+    #[cfg(unix)]
     dir: PathBuf,
     network: NetworkId,
     current: Zeroizing<[u8; 32]>,
@@ -52,11 +57,12 @@ pub struct DiscoverySecret {
     /// Locked on a stable sidecar: `rotate` replaces the record by rename, so locking the record
     /// inode would let a second manager in afterwards.
     _lock: File,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fail_dir_sync: bool,
 }
 impl DiscoverySecret {
     /// Creates exactly one record; an existing record is never replaced.
+    #[cfg(unix)]
     pub fn create(path: &Path, network: NetworkId) -> Result<Self> {
         let (dir, lock) = open_lock(path)?;
         let secret = Zeroizing::new(random::<32>()?);
@@ -78,12 +84,13 @@ impl DiscoverySecret {
             previous: None,
             poisoned: false,
             _lock: lock,
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             fail_dir_sync: false,
         })
     }
 
     /// Copy this validated secret to a new protected record without replacing an existing file.
+    #[cfg(unix)]
     pub fn copy_to(&self, path: &Path) -> Result<()> {
         self.check()?;
         let (dir, _lock) = open_lock(path)?;
@@ -102,25 +109,30 @@ impl DiscoverySecret {
 
     /// Reads an existing record. A missing or corrupt one is an error and is never recreated.
     pub fn load(path: &Path, network: NetworkId) -> Result<Self> {
-        let (dir, lock) = open_lock(path)?;
-        let mut file = private().open(path)?;
-        check_private_file(&file)?;
+        let (mut file, lock) = open_record(path)?;
         let current = read_record(&mut file, network)?;
         Ok(Self {
+            #[cfg(unix)]
             path: path.to_path_buf(),
-            dir,
+            #[cfg(unix)]
+            dir: path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."))
+                .to_owned(),
             network,
             current,
             previous: None,
             poisoned: false,
             _lock: lock,
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             fail_dir_sync: false,
         })
     }
 
     /// Publishes a fresh CSPRNG secret; the replaced one stays announceable for at most
     /// `overlap_ms`. An out-of-range window is rejected instead of being clamped.
+    #[cfg(unix)]
     pub fn rotate(&mut self, now: u64, overlap_ms: u64) -> Result<()> {
         self.check()?;
         if overlap_ms > DISCOVERY_OVERLAP_MS_MAX {
@@ -159,12 +171,13 @@ impl DiscoverySecret {
     }
 
     /// Test-only: model a rename the next directory fsync does not confirm.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn fail_next_dir_sync(&mut self) {
         self.fail_dir_sync = true;
     }
 
     /// Persists `secret` before anything in memory changes.
+    #[cfg(unix)]
     fn persist(&mut self, secret: &[u8; 32]) -> Result<()> {
         let mut temp = Temp::create(&self.path)?;
         write_record(&mut temp.file, self.network, secret)?;
@@ -172,7 +185,7 @@ impl DiscoverySecret {
         std::fs::rename(&temp.path, &self.path)?;
         // The rename is already visible; a failing directory fsync means it may not survive a
         // crash, so the caller must not keep announcing the old in-memory key as a success.
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         if std::mem::take(&mut self.fail_dir_sync) {
             self.poisoned = true;
             return Err(Error::Store(StoreError::DiscoverySecretUnpublished));
@@ -206,6 +219,7 @@ const SEEDS_DOMAIN: &[u8] = b"mesh-discovery-seeds-v1\0";
 impl DiscoverySeeds {
     /// Creates a complete protected file without replacing any existing entry. Input tickets are
     /// operator-selected existing grants; signature/lease/local-deny checks happen on the Node.
+    #[cfg(unix)]
     pub fn create(path: &Path, network: NetworkId, owner: NodeId, tickets: &[Ticket]) -> Result<Self> {
         check_seeds(network, owner, tickets)?;
         let mut bytes = Vec::with_capacity(SEEDS_MAX_BYTES);
@@ -241,9 +255,7 @@ impl DiscoverySeeds {
     /// Loads only an existing protected file for this exact network and host; never repairs it.
     /// Holds the same stable sidecar lock as the secret manager until this collection is dropped.
     pub fn load(path: &Path, network: NetworkId, owner: NodeId) -> Result<Self> {
-        let (_, lock) = open_lock(path)?;
-        let mut file = private().open(path)?;
-        check_private_file(&file)?;
+        let (mut file, lock) = open_record(path)?;
         if file.metadata()?.len() > SEEDS_MAX_BYTES as u64 {
             return Err(Error::Invalid("BAD_DISCOVERY_SEEDS_LENGTH"));
         }
@@ -341,10 +353,12 @@ fn check_seeds(network: NetworkId, owner: NodeId, tickets: &[Ticket]) -> Result<
 
 /// Unique temporary record. The guard exists only after `create_new` succeeded, so cleanup can
 /// never delete a file this process did not create.
+#[cfg(unix)]
 struct Temp {
     path: PathBuf,
     file: File,
 }
+#[cfg(unix)]
 impl Temp {
     fn create(base: &Path) -> Result<Self> {
         let mut path = base.as_os_str().to_os_string();
@@ -354,6 +368,7 @@ impl Temp {
         Ok(Self { path, file })
     }
 }
+#[cfg(unix)]
 impl Drop for Temp {
     fn drop(&mut self) {
         // After a successful rename this path is gone and nothing is removed.
@@ -362,6 +377,7 @@ impl Drop for Temp {
 }
 
 /// The one open mode every record, lock and temporary file uses.
+#[cfg(unix)]
 fn private() -> OpenOptions {
     let mut options = OpenOptions::new();
     options
@@ -372,11 +388,13 @@ fn private() -> OpenOptions {
     options
 }
 
+#[cfg(unix)]
 fn euid() -> u32 {
     rustix::process::geteuid().as_raw()
 }
 
 /// Rejects symlinks, FIFOs, devices, foreign owners and any group/world permission bit.
+#[cfg(unix)]
 fn check_private_file(file: &File) -> Result<()> {
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.uid() != euid() || metadata.permissions().mode() & 0o7777 != 0o600 {
@@ -386,6 +404,7 @@ fn check_private_file(file: &File) -> Result<()> {
 }
 
 /// Checks the parent directory and takes the lifetime lock. Returns the directory to fsync.
+#[cfg(unix)]
 fn open_lock(path: &Path) -> Result<(PathBuf, File)> {
     let dir = match path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         Some(dir) => dir.to_path_buf(),
@@ -405,9 +424,31 @@ fn open_lock(path: &Path) -> Result<(PathBuf, File)> {
     Ok((dir, file))
 }
 
+#[cfg(unix)]
 fn sync_dir(dir: &Path) -> Result<()> {
     File::open(dir)?.sync_all()?;
     Ok(())
+}
+
+#[cfg(unix)]
+fn open_record(path: &Path) -> Result<(File, File)> {
+    let (_, lock) = open_lock(path)?;
+    let file = private().open(path)?;
+    check_private_file(&file)?;
+    Ok((file, lock))
+}
+
+// Windows 成员只消费已分发的记录。已验证的句柄禁止删除，锁在管理器退出时释放。
+#[cfg(windows)]
+fn open_record(path: &Path) -> Result<(File, File)> {
+    let (file, _) = crate::open_readonly(path).map_err(|error| match error {
+        crate::ConfigError::Io(error) => Error::Io(error),
+        crate::ConfigError::Invalid(_) => Error::Store(StoreError::UnsafeDiscoverySecretDir),
+    })?;
+    file.try_lock()
+        .map_err(|_| Error::Store(StoreError::DiscoverySecretLocked))?;
+    let lock = file.try_clone()?;
+    Ok((file, lock))
 }
 
 fn checksum(first: &[u8]) -> [u8; 32] {
@@ -419,6 +460,7 @@ fn checksum(first: &[u8]) -> [u8; 32] {
     out
 }
 
+#[cfg(unix)]
 pub(super) fn write_record(writer: &mut impl Write, network: NetworkId, secret: &[u8; 32]) -> Result<()> {
     let mut bytes = Zeroizing::new([0u8; RECORD_BYTES]);
     bytes[..4].copy_from_slice(&MAGIC);
@@ -473,6 +515,6 @@ pub fn derive_key(secret: &[u8; 32], network: NetworkId) -> [u8; 20] {
     *derive(secret, network).as_bytes()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "discovery_tests.rs"]
 mod tests;

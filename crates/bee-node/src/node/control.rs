@@ -1,5 +1,5 @@
 use super::{Datagram, Node, address_fields, ingress::AdmittedControl, socket_address};
-#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+#[cfg(all(any(target_os = "linux", windows), feature = "connectivity-dht"))]
 use bee_core::control::IngressMode;
 use bee_core::{Error, NodeId, PathId, Result, control::Payload, session::Mode};
 use bee_path::{Access, Capacity, Effect, TerminalReport};
@@ -522,7 +522,7 @@ impl Node {
                 if established.is_some_and(|(_, route)| route.next == route.peer) {
                     self.telemetry.add(crate::telemetry::Counter::DirectSuccess, 1);
                 }
-                #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+                #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-dht"))]
                 if let Some((_, route)) = established
                     && route.next == ingress
                     && self.trust.member(&self.id()).is_ok_and(|member| member.data)
