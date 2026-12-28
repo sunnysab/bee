@@ -3,7 +3,19 @@ KDIR ?= /lib/modules/$(shell uname -r)/build
 
 .PHONY: all clean dist
 all:
-	$(MAKE) -C "$(KDIR)" M="$(CURDIR)" modules
+	@set -eu; \
+	config="$(KDIR)/include/config/auto.conf"; \
+	expected=$$(sed -n 's/^CONFIG_RUSTC_VERSION_TEXT=//p' "$$config"); \
+	compiler="$${RUSTC:-rustc}"; \
+	if [ -z "$${RUSTC:-}" ] && command -v rustup >/dev/null && [ "$$(command -v rustc)" -ef "$$(command -v rustup)" ]; then \
+		version=$$(printf '%s\n' "$$expected" | awk '$$1 == "rustc" {print $$2}'); \
+		compiler=$$(rustup which --toolchain "$${version:-stable}" rustc 2>/dev/null || rustup which --toolchain stable rustc); \
+	fi; \
+	actual=$$("$$compiler" --version); \
+	if [ -n "$$expected" ] && [ "$$actual" != "$$expected" ]; then \
+		printf 'bee_dco: 内核要求 %s，当前为 %s。请用 RUSTC 指定匹配的编译器。\n' "$$expected" "$$actual" >&2; exit 1; \
+	fi; \
+	$(MAKE) -C "$(KDIR)" M="$(CURDIR)" RUSTC="$$compiler" HOSTRUSTC="$${HOSTRUSTC:-$$compiler}" modules
 
 clean:
 	$(MAKE) -C "$(KDIR)" M="$(CURDIR)" clean

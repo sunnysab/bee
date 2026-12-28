@@ -18,7 +18,7 @@ make KDIR=/path/to/guest/kernel/build W=1
 modinfo ./bee_dco.ko
 ```
 
-默认 `KDIR` 是当前运行内核的构建目录。加载前须确认模块与目标内核版本和 Rust 元数据匹配；验证和测试使用自有隔离 QEMU 客体，容器和网络命名空间共享宿主内核。
+默认 `KDIR` 是当前运行内核的构建目录。内核模块不使用仓库的用户态 Rust 版本约束。构建时优先使用显式 `RUSTC`；若 `rustc` 是 rustup 代理，按内核 `CONFIG_RUSTC_VERSION_TEXT` 查找已安装的对应版本，找不到时核对本地 stable。不会自动安装工具链。发行版编译器可用 `make KDIR=/path/to/build RUSTC=/path/to/rustc` 指定，DKMS 使用同一 Makefile。加载前须确认模块与目标内核版本和 Rust 元数据匹配；验证和测试使用自有隔离 QEMU 客体，容器和网络命名空间共享宿主内核。
 
 ## 节点自动授权
 
