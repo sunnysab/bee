@@ -53,7 +53,7 @@ fn inspection_result(command: &str, result: Result<(), inspect::Failure>) -> Exi
 
 #[derive(clap::Subcommand)]
 pub(super) enum Command {
-    /// 在前台运行成员，使用本地控制入口或终止信号停止
+    /// 在前台运行成员，默认 userspace，不启动服务；通过本地控制入口或终止信号停止
     Run(run::Options),
     /// 查看节点状态
     Status(Connection),

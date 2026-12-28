@@ -194,22 +194,22 @@ pub(crate) fn hint(code: &str) -> Option<&'static str> {
         | "UNSAFE_CONFIG_OUTPUT_DIRECTORY"
         | "UNSAFE_CONFIG_OUTPUT_FILE" => "请确认文件属于当前用户、权限符合要求且不是符号链接。",
         "BAD_ONBOARDING_PATH" | "BAD_CONFIG_OUTPUT_PATH" => "请使用绝对路径，并确认父目录存在且属于当前用户。",
-        "BAD_ONBOARDING_ARGUMENTS" => "请查看 bee member join --help，选择成员包或票据模式。",
+        "BAD_ONBOARDING_ARGUMENTS" => "请核对入网参数，使用离线成员包时查看 bee join --help。",
         "JOIN_BIND_ADDRESS" => "最多指定四个不同的 --bind IP:PORT 或 --bind IFACE:PORT，地址须符合网络范围。",
         "JOIN_BOOTSTRAP_ADDRESS" => "请核对引导地址是否为合法的单播地址。",
         "JOIN_BOOTSTRAP_IDENTITY_MISMATCH" => "请核对引导票据与网络配置中的公钥和签发机构。",
         "BOOTSTRAP_TICKET_REVOKED" => "引导成员的票据已撤销，请换用有效的引导票据。",
         "BOOTSTRAP_SUBJECT_CONFLICT" => "多份引导票据指向同一成员，请用同一份票据指定该成员的多个地址。",
         "JOIN_DISCOVERY_REQUIRED" => {
-            "请检查本机的 discovery.secret 和 discovery.seeds，详见 bee member discovery --help。"
+            "请检查本机的 discovery.secret 和 discovery.seeds；可在 Linux 上查看 bee member discovery --help。"
         }
         "JOIN_BOOTSTRAP_LIMIT" => "最多指定四张引导票据，每张票据最多四个地址。",
         "SELF_ENDPOINT_HINT" | "SELF_BOOTSTRAP_TICKET" => "请用其他成员的票据和地址作为引导信息。",
         "JOIN_CONTROL_SOCKET" => "请确认成员控制套接字未被占用且路径长度符合限制，也可以使用服务默认入口。",
-        "JOIN_CONFIG_EXISTS" => "请核对配置、票据和状态目录是否已存在；覆盖既有配置前请查看 bee member join --help。",
+        "JOIN_CONFIG_EXISTS" => "请核对配置、票据和状态目录是否已存在；安装成员包请查看 bee join --help。",
         "JOIN_IDENTITY_REQUIRED" => "请选择包含本机原始 identity 文件的状态目录。",
         "JOIN_CERTIFICATE_REQUIRED" | "JOIN_CERTIFICATE_MISMATCH" => {
-            "请使用 invite.tckt 与 member.tckt 匹配的完整成员包，必要时请管理员运行 bee network member refresh。"
+            "请使用 invite.tckt 与 member.tckt 匹配的完整成员包，必要时请管理员在 Linux 上运行 bee network member refresh。"
         }
         "JOIN_TICKET_MISMATCH" => "请核对设备公钥和网络密钥。若票据已撤销或身份不符，请管理员为本机重新签发票据。",
         "UNKNOWN_AUTHORITY" => "票据签发者不是该网络的受信 Authority，请核对网络配置中的 authorities。",
@@ -339,6 +339,14 @@ fn hint_with(code: &str, context: Option<Context>) -> Option<&'static str> {
     match (code, context) {
         ("JOIN_BOOTSTRAP_ADDRESS", Some(Context::Join(JoinMode::Package))) => {
             Some("请为每个 --bootstrap TICKET IP:PORT 指定不同的单播地址，IPv6 地址用方括号括起。")
+        }
+        #[cfg(target_os = "linux")]
+        ("BAD_ONBOARDING_ARGUMENTS", Some(Context::Join(JoinMode::Ticket))) => {
+            Some("请查看 bee member join --help，指定可信网络配置和成员票据。")
+        }
+        #[cfg(target_os = "linux")]
+        ("JOIN_CONFIG_EXISTS", Some(Context::Join(JoinMode::Ticket))) => {
+            Some("请核对配置、票据和状态目录是否已存在；替换前请查看 bee member join --help。")
         }
         ("JOIN_BOOTSTRAP_ADDRESS", Some(Context::Join(JoinMode::Ticket))) => Some(
             "请为 --bootstrap-endpoint 指定一个单播 HOST:PORT，IPv6 地址用方括号括起；省略时使用网络配置中的引导地址。",

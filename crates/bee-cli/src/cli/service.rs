@@ -8,11 +8,11 @@ use std::process::ExitCode;
 
 #[derive(clap::Subcommand)]
 pub(super) enum Command {
-    /// 注册一个网络实例的 Windows 服务
+    /// 注册自动启动的 host 服务，需要管理员权限；立即启动请用 bee service start --instance NAME
     Install(Install),
     /// 停止并移除一个网络实例的 Windows 服务
     Uninstall(InstanceArgs),
-    /// 启动 Windows 服务
+    /// 启动 Windows 服务（host 模式，创建 TUN 并配置宿主路由）
     Start(InstanceArgs),
     /// 停止 Windows 服务
     Stop(InstanceArgs),

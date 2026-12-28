@@ -48,6 +48,18 @@ use clap::{CommandFactory, Parser};
 /// Bee 虚拟网络管理工具
 #[derive(Parser)]
 #[command(name = "bee", disable_help_subcommand = true, args_conflicts_with_subcommands = true)]
+#[cfg_attr(
+    target_os = "linux",
+    command(
+        after_help = "up 和 member run 在前台运行，默认 userspace；接管宿主网络需显式指定 --mode host。随附的 systemd bee@ 服务使用 host。"
+    )
+)]
+#[cfg_attr(
+    windows,
+    command(
+        after_help = "up 和 member run 在前台运行，默认 userspace；接管宿主网络需显式指定 --mode host。Windows 服务使用 host，详见 bee service --help。"
+    )
+)]
 struct Cli {
     /// 显示版本号
     #[arg(short = 'V', long)]
@@ -68,7 +80,7 @@ enum Command {
     #[cfg(any(target_os = "linux", windows))]
     #[command(subcommand)]
     Member(member::Command),
-    /// 管理 Windows 网络实例服务
+    /// 管理 Windows 网络实例服务（host 模式，接管宿主网络）
     #[cfg(windows)]
     #[command(subcommand)]
     Service(service::Command),
