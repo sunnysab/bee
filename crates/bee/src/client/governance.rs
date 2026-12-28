@@ -1,5 +1,27 @@
 use super::*;
 
+impl ClientError {
+    pub(super) fn wait_timeout(wait: p::ManagementWaitCommitRequest, details: Option<p::RpcErrorDetails>) -> Self {
+        use p::rpc_error_details::Detail;
+        let Some(op_id) = wait.op_id.and_then(|id| wire(id).ok()) else {
+            return Self::InvalidResponse;
+        };
+        let status = match details.and_then(|details| details.detail) {
+            Some(Detail::OperationStatus(value)) => {
+                let Ok(status): Result<OperationStatus, _> = wire(value) else {
+                    return Self::InvalidResponse;
+                };
+                if status.op_id != op_id {
+                    return Self::InvalidResponse;
+                }
+                Some(Box::new(status))
+            }
+            Some(Detail::NullValue(_)) | None => None,
+        };
+        Self::WaitTimeout { op_id, status }
+    }
+}
+
 impl Client {
     /// 治理头、提交历史和操作状态查询接口。
     pub fn governance(&self) -> Governance<'_> {

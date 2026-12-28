@@ -92,7 +92,7 @@ impl Signed {
         let result = writer.submit(&client, method, action, writer.wait);
         if client.json
             && let Err(error) = &result
-            && let Some(pending) = unknown_submission(error)
+            && let Some(pending) = pending_operation(error)
         {
             client.output_mutation(&pending)?;
         }
@@ -244,7 +244,28 @@ impl std::fmt::Display for SubmittedId {
         write!(f, " 请用 bee admin governance op-status {} 核对原操作。", self.0)
     }
 }
-fn unknown_submission(error: &anyhow::Error) -> Option<Value> {
+fn pending_operation(error: &anyhow::Error) -> Option<Value> {
+    if let Some(CliError::GovernanceWait {
+        code,
+        target,
+        op_id,
+        committed,
+        receipt,
+        source,
+        ..
+    }) = error.downcast_ref::<CliError>()
+    {
+        let status = match source.as_ref() {
+            bee::ClientError::WaitTimeout { status, .. } => status.as_deref(),
+            _ => None,
+        };
+        return Some(json!({
+            "state": if *committed { "committed" } else { "unknown" },
+            "code": code, "op_id": op_id.to_string(), "wait_for": target,
+            "query": format!("bee admin governance op-status {op_id}"),
+            "receipt": receipt, "status": status,
+        }));
+    }
     let id = error.downcast_ref::<SubmittedId>()?.0;
     if crate::cli::error::describe(error).1 != crate::cli::diagnostic::Exit::Unknown {
         return None;
@@ -352,7 +373,12 @@ impl Writer {
             eprintln!("提案 {id} 已排队，等待外部治理根节点提交。");
         }
         let outcome = if wait {
-            SubmitOutcome::Status(Box::new(client.wait(id, self.timeout, self.wait_materialized)?))
+            SubmitOutcome::Status(Box::new(client.wait(
+                id,
+                self.timeout,
+                self.wait_materialized,
+                Some(&submission),
+            )?))
         } else {
             SubmitOutcome::Submission {
                 submission,
@@ -409,7 +435,16 @@ impl Governance {
                         op_id,
                         timeout,
                         require_materialized,
-                    } => Client::value(&client.wait(op_id, timeout, require_materialized)?)?,
+                    } => {
+                        let result = client.wait(op_id, timeout, require_materialized, None);
+                        if client.json
+                            && let Err(error) = &result
+                            && let Some(pending) = pending_operation(error)
+                        {
+                            client.output_mutation(&pending)?;
+                        }
+                        Client::value(&result?)?
+                    }
                     _ => unreachable!(),
                 };
                 client.output(&result)
@@ -519,9 +554,24 @@ pub(super) fn write_network(signed: Signed, desired: &bee_core::network_config::
             // 等待和刷新治理头都可能失败，不能因此丢弃已经拿到的回执。
             outcomes.push(receipt);
             let outcome = outcomes.last_mut().expect("刚记录的回执");
-            if writer.wait || more {
-                let status = client.wait(id, writer.timeout, writer.wait_materialized)?;
-                *outcome = SubmitOutcome::Status(Box::new(status));
+            if (writer.wait || more)
+                && let SubmitOutcome::Submission { submission, .. } = &*outcome
+            {
+                match client.wait(id, writer.timeout, writer.wait_materialized, Some(submission)) {
+                    Ok(status) => *outcome = SubmitOutcome::Status(Box::new(status)),
+                    Err(error) => {
+                        // 超时详情可能已经确认提交；不能继续把该操作显示为排队中。
+                        if let Some(CliError::GovernanceWait { source, .. }) = error.downcast_ref::<CliError>()
+                            && let bee::ClientError::WaitTimeout {
+                                status: Some(status), ..
+                            } = source.as_ref()
+                            && status.committed
+                        {
+                            *outcome = SubmitOutcome::Status(status.clone());
+                        }
+                        return Err(error);
+                    }
+                }
             }
             if more {
                 let head = client.author_head(&writer.author, &writer.proof)?;
@@ -536,12 +586,30 @@ pub(super) fn write_network(signed: Signed, desired: &bee_core::network_config::
     let remaining = actions.len();
     let unexecuted = &plan.summary.preview[plan.summary.preview.len().saturating_sub(remaining)..];
     if client.json {
-        let operations: Vec<Value> = outcomes.iter().map(SubmitOutcome::value).collect::<Result<_>>()?;
+        let mut operations: Vec<Value> = outcomes.iter().map(SubmitOutcome::value).collect::<Result<_>>()?;
+        let mut in_flight = result.as_ref().err().and_then(pending_operation);
+        // 等待失败时最后一项已有回执；提交本身结果未知时则没有，不能移走前一项。
+        if let Err(error) = &result
+            && let Some(CliError::GovernanceWait { op_id, .. }) = error.downcast_ref::<CliError>()
+            && let Some(last) = outcomes.last().filter(|op| op.op_id() == *op_id)
+            && let Some(Value::Object(mut observation)) = in_flight.take()
+        {
+            if last.committed() {
+                let operation = operations
+                    .last_mut()
+                    .and_then(Value::as_object_mut)
+                    .ok_or_else(CliError::bad_response)?;
+                operation.extend(observation);
+            } else {
+                observation.insert("receipt".into(), operations.pop().ok_or_else(CliError::bad_response)?);
+                in_flight = Some(Value::Object(observation));
+            }
+        }
         let mut report =
             json!({"state":outcomes.last().map(SubmitOutcome::state),"operations":operations,"summary":plan.summary});
         if let Err(error) = &result {
             report["state"] = json!("interrupted");
-            if let Some(pending) = unknown_submission(error) {
+            if let Some(pending) = in_flight {
                 report["in_flight"] = pending;
             }
             report["exit_code"] = json!(crate::cli::error::describe(error).1.code());
@@ -584,8 +652,13 @@ pub(super) fn revoke_member(
         Ok((_, outcome)) if outcome.committed() => outcome.value()?,
         Ok(_) => return Err(CliError::bad_response().into()),
         Err(error) => {
+            let mut governance = pending_operation(&error).unwrap_or_else(|| json!({}));
+            if governance["state"] != "committed" {
+                governance["state"] = json!("not_confirmed");
+            }
+            governance["error"] = json!(crate::cli::error::text(&error));
             client.output_mutation(&json!({
-                "governance":{"state":"not_confirmed","error":crate::cli::error::text(&error)},
+                "governance":governance,
                 "ticket":{"state":"not_attempted"}
             }))?;
             return Err(error);

@@ -13,6 +13,12 @@ pub enum ClientError {
     ViewChanged,
     #[error("MANAGEMENT_BAD_RESPONSE")]
     InvalidResponse,
+    /// 等待期限已到，不代表操作被拒绝。可用原 ID 调用 `Governance::op_status`。
+    #[error("WAIT_TIMEOUT: op_id={op_id}, query=management.op_status")]
+    WaitTimeout {
+        op_id: OpId,
+        status: Option<Box<OperationStatus>>,
+    },
     #[error("MANAGEMENT_REJECTED: {code} {message}")]
     Rejected {
         code: String,
@@ -81,6 +87,11 @@ impl Client {
             DecodedOutcome::Result(outcome) => Ok(*outcome),
             DecodedOutcome::Error(error) => {
                 let code = error.code.as_str().to_owned();
+                if code == "WAIT_TIMEOUT"
+                    && let Some(Operation::ManagementWaitCommit(wait)) = request.operation
+                {
+                    return Err(ClientError::wait_timeout(wait, error.details));
+                }
                 let operation = match code.as_str() {
                     "RESULT_UNKNOWN" => Some(UncertainOperation::Management),
                     "REJOIN_PUBLISH_UNCERTAIN" => Some(UncertainOperation::RejoinPublish),

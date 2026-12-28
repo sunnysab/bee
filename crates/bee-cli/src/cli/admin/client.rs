@@ -1,6 +1,5 @@
 //! 管理命令的分页、业务参数与结果展示。
 use crate::cli::error::CliError;
-use anyhow::Context;
 use bee::{GovernanceHead, GovernanceView, OperationStatus};
 use bee_core::{
     identity::Identity,
@@ -59,6 +58,7 @@ impl Client {
                 .into_iter()
                 .flatten()
                 .chain(value.get("in_flight"))
+                .chain(value.get("governance"))
             {
                 if let Some(id) = receipt["op_id"].as_str() {
                     error = error.context(format!(" (op_id={id})"));
@@ -134,12 +134,44 @@ impl Client {
         Ok(())
     }
 
-    pub(super) fn wait(&self, id: OpId, timeout: u32, materialized: bool) -> anyhow::Result<OperationStatus> {
+    pub(super) fn wait(
+        &self,
+        id: OpId,
+        timeout: u32,
+        materialized: bool,
+        receipt: Option<&bee::Submission>,
+    ) -> anyhow::Result<OperationStatus> {
         self.rpc
             .governance()
             .wait_commit(&id, timeout, materialized)
-            .map_err(CliError::from)
-            .with_context(|| format!("。请用 bee admin governance op-status {id} 查询操作状态。"))
+            .map_err(|source| {
+                let (code, observed) = match &source {
+                    bee::ClientError::WaitTimeout { status, .. } => ("WAIT_TIMEOUT", status.as_deref()),
+                    bee::ClientError::Rejected { .. } if receipt.is_none() => {
+                        return anyhow::Error::new(CliError::from(source))
+                            .context(format!("。请用 bee admin governance op-status {id} 查询操作状态。"));
+                    }
+                    _ => ("WAIT_FAILED", None),
+                };
+                let committed =
+                    observed.is_some_and(|status| status.committed) || receipt.is_some_and(bee::Submission::committed);
+                CliError::GovernanceWait {
+                    code,
+                    target: if materialized { "materialized" } else { "committed" },
+                    progress: if committed && materialized {
+                        "治理已提交，尚未确认本机治理视图就绪。"
+                    } else if committed {
+                        "治理已提交。"
+                    } else {
+                        "尚未确认治理提交。"
+                    },
+                    op_id: id,
+                    committed,
+                    receipt: receipt.cloned().map(Box::new),
+                    source: Box::new(source),
+                }
+                .into()
+            })
     }
 
     pub(super) fn export(&self) -> Result<(String, GovernanceView), CliError> {

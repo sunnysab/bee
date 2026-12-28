@@ -33,6 +33,21 @@ pub(crate) enum CliError {
     #[error("{}", client_text(.0))]
     Client(#[source] Box<bee::ClientError>),
 
+    /// 等待失败不改变原操作的执行结果。
+    #[error(
+        "{code}: 等待 {target} 未完成。{progress}请用 bee admin governance op-status {op_id} 核对原操作，不要重复提交。"
+    )]
+    GovernanceWait {
+        code: &'static str,
+        target: &'static str,
+        progress: &'static str,
+        op_id: bee::OpId,
+        committed: bool,
+        receipt: Option<Box<bee::Submission>>,
+        #[source]
+        source: Box<bee::ClientError>,
+    },
+
     /// 治理操作或本地管理状态返回的错误；文本和退出类别由错误类别决定。
     #[error("{}", core_text(.0))]
     Core(#[source] Box<bee_core::Error>),
@@ -120,6 +135,8 @@ impl CliError {
         match self {
             Self::BadArguments { .. } => Exit::Usage,
             Self::Client(source) => client_exit(source),
+            Self::GovernanceWait { committed: true, .. } => Exit::Incomplete,
+            Self::GovernanceWait { .. } => Exit::Unknown,
             Self::Core(source) => core_exit(source),
             Self::BadResponse
             | Self::Precondition { .. }
@@ -162,7 +179,12 @@ fn client_exit(error: &bee::ClientError) -> Exit {
     match error {
         bee::ClientError::InvalidKey | bee::ClientError::TooLarge => Exit::Usage,
         bee::ClientError::Rejected { .. } | bee::ClientError::ViewChanged => Exit::Rejected,
-        bee::ClientError::Unknown { .. } | bee::ClientError::WriteUnknown { .. } => Exit::Unknown,
+        bee::ClientError::WaitTimeout {
+            status: Some(status), ..
+        } if status.committed => Exit::Incomplete,
+        bee::ClientError::WaitTimeout { .. }
+        | bee::ClientError::Unknown { .. }
+        | bee::ClientError::WriteUnknown { .. } => Exit::Unknown,
         bee::ClientError::Transport(_) | bee::ClientError::InvalidResponse => Exit::Failure,
     }
 }
