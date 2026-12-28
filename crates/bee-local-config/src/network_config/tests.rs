@@ -148,6 +148,18 @@ fn export_parse_and_plan_are_stable_after_compaction() {
             policies: {
                 let mut policies = bee_core::network_config::PolicySet::default();
                 policies.root = Some(root.public());
+                for section in [
+                    "firewall",
+                    "peering_access",
+                    "peering_discovery",
+                    "peering_resources",
+                    "peering_relay",
+                    "peering_relations",
+                ] {
+                    policies
+                        .complete
+                        .insert(section, bee_core::network_config::PolicyScope::All);
+                }
                 let view = state.declarations().unwrap();
                 for (r, op) in view.rules() {
                     policies.versions.insert(format!("acl:{}", r.rule), op);
@@ -157,7 +169,9 @@ fn export_parse_and_plan_are_stable_after_compaction() {
                 }
                 policies
             },
-            clear: ["node_names", "service_names", "guest_addresses"].into_iter().collect(),
+            clear: ["path_policies", "node_names", "service_names", "guest_addresses"]
+                .into_iter()
+                .collect(),
             ..desired
         }
     );
@@ -440,6 +454,18 @@ fn salvaged_export_of_a_latched_state_is_byte_identical_to_a_live_export() {
             policies: {
                 let mut policies = bee_core::network_config::PolicySet::default();
                 policies.root = Some(root.public());
+                for section in [
+                    "firewall",
+                    "peering_access",
+                    "peering_discovery",
+                    "peering_resources",
+                    "peering_relay",
+                    "peering_relations",
+                ] {
+                    policies
+                        .complete
+                        .insert(section, bee_core::network_config::PolicyScope::All);
+                }
                 let view = state.declarations().unwrap();
                 for (r, op) in view.rules() {
                     policies.versions.insert(format!("acl:{}", r.rule), op);
@@ -449,9 +475,15 @@ fn salvaged_export_of_a_latched_state_is_byte_identical_to_a_live_export() {
                 }
                 policies
             },
-            clear: ["node_names", "service_names", "dns_aliases", "guest_addresses"]
-                .into_iter()
-                .collect(),
+            clear: [
+                "path_policies",
+                "node_names",
+                "service_names",
+                "dns_aliases",
+                "guest_addresses"
+            ]
+            .into_iter()
+            .collect(),
             ..desired
         }
     );

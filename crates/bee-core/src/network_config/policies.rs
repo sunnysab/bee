@@ -4,10 +4,34 @@ use super::*;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PolicySet {
     pub root: Option<[u8; 32]>,
+    /// 未列入的节只更新给定行；完整范围内缺项才撤销。
+    pub complete: BTreeMap<&'static str, PolicyScope>,
     pub versions: BTreeMap<String, OpId>,
     /// 已移除规则仍约束重建时的所属关系和最低版本。
     pub removed_access: BTreeMap<RuleId, (PeeringRelationId, u64)>,
     rows: BTreeMap<(&'static str, String), Action>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PolicyScope {
+    All,
+    Selected(BTreeSet<[u8; 32]>),
+}
+
+fn scope_id(action: &Action) -> Option<[u8; 32]> {
+    match action {
+        Action::PutFirewallRule(p) => Some(p.rule.context),
+        _ => relation(action).map(|r| r.bytes()),
+    }
+}
+
+impl PolicyScope {
+    fn covers(&self, action: &Action) -> bool {
+        match self {
+            Self::All => true,
+            Self::Selected(ids) => scope_id(action).is_some_and(|id| ids.contains(&id)),
+        }
+    }
 }
 
 fn key(action: &Action) -> Result<(&'static str, String)> {
@@ -53,6 +77,92 @@ fn relation(action: &Action) -> Option<PeeringRelationId> {
 }
 
 impl PolicySet {
+    // 空导出也有治理根。只有未绑定根且没有版本记录的手写声明按当前视图规划。
+    pub(super) fn has_baseline(&self) -> bool {
+        self.root.is_some() || !self.versions.is_empty()
+    }
+
+    pub(super) fn check_rule_versions(&self, section: &str, current: &BTreeMap<RuleId, OpId>) -> Result<()> {
+        if self.has_baseline() {
+            let prefix = format!("{section}:");
+            let baseline = self.versions.iter().filter(|(key, _)| key.starts_with(&prefix));
+            if baseline.count() != current.len()
+                || current
+                    .iter()
+                    .any(|(id, op)| self.versions.get(&format!("{prefix}{id}")) != Some(op))
+            {
+                return Err(Error::Invalid("NETWORK_CONFIG_STALE_POLICY"));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_versions(&self, current: &Self, paths: bool) -> Result<()> {
+        if !self.has_baseline() {
+            return Ok(());
+        }
+        // 增量只检查声明行。完整范围还要覆盖未列出的行及删除历史，不能只遍历声明的版本表。
+        let mut keys = BTreeSet::new();
+        for (section, id) in self.rows.keys() {
+            keys.insert(format!("{section}:{id}"));
+        }
+        for ((section, id), action) in &current.rows {
+            if self.complete.get(section).is_some_and(|scope| scope.covers(action)) {
+                keys.insert(format!("{section}:{id}"));
+            }
+        }
+        if let Some(PolicyScope::Selected(ids)) = self.complete.get("peering_access") {
+            for (rule, (relation, _)) in self.removed_access.iter().chain(&current.removed_access) {
+                if ids.contains(&relation.bytes()) {
+                    keys.insert(format!("peering_access:{rule}"));
+                }
+            }
+        }
+        let covered = |key: &str| {
+            let Some((section, id)) = key.split_once(':') else {
+                return false;
+            };
+            match self.complete.get(section) {
+                Some(PolicyScope::All) => true,
+                Some(PolicyScope::Selected(ids)) if section != "peering_access" => {
+                    // 防火墙和其余分关系策略的版本键均以范围 ID 开头。
+                    crate::encoding::decode_mixed::<32>(id.split(':').next().unwrap_or_default())
+                        .is_some_and(|scope| ids.contains(&scope))
+                }
+                _ => section == "path_policies" && paths,
+            }
+        };
+        if keys
+            .iter()
+            .chain(
+                self.versions
+                    .keys()
+                    .chain(current.versions.keys())
+                    .filter(|key| covered(key)),
+            )
+            .any(|key| self.versions.get(key) != current.versions.get(key))
+        {
+            return Err(Error::Invalid("NETWORK_CONFIG_STALE_POLICY"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_scopes(&self) -> Result<()> {
+        for (&section, scope) in &self.complete {
+            if let PolicyScope::Selected(ids) = scope
+                && (ids.is_empty() || section == "peering_relations")
+            {
+                return Err(Error::Invalid("NETWORK_CONFIG_POLICY_SCOPE"));
+            }
+        }
+        for ((section, _), action) in &self.rows {
+            if self.complete.get(section).is_some_and(|scope| !scope.covers(action)) {
+                return Err(Error::Invalid("NETWORK_CONFIG_POLICY_SCOPE"));
+            }
+        }
+        Ok(())
+    }
+
     pub fn insert(&mut self, mut action: Action) -> Result<()> {
         *expected(&mut action)? = OpId::NONE;
         action.encode()?;
@@ -103,6 +213,7 @@ pub(super) struct Changes {
     pub restrict: Vec<Action>,
     pub relations: Vec<Action>,
     pub grant: Vec<Action>,
+    pub activate: Vec<Action>,
 }
 
 fn withdraw(action: &Action, expected_op: OpId) -> Option<Action> {
@@ -148,11 +259,23 @@ pub(super) fn plan(
     let old = &current.policies;
     let new = &desired.policies;
     let mut known = BTreeSet::new();
-    let mut scopes = BTreeSet::new();
+    let paths = desired.clear.contains("path_policies") || new.actions().any(|a| matches!(a, Action::PutPathPolicy(_)));
+    new.check_versions(old, paths)?;
     for a in old.actions().chain(new.actions()) {
         if let Action::PutPeeringRelation(p) = a {
             let root = old.root.ok_or(Error::Invalid("NETWORK_CONFIG_ROOT_MISSING"))?;
             known.insert(p.id(current.network, root)?);
+        }
+    }
+    for (&section, scope) in &new.complete {
+        if section != "firewall"
+            && let PolicyScope::Selected(ids) = scope
+        {
+            for id in ids {
+                if !known.contains(&PeeringRelationId::from_bytes(*id)?) {
+                    return Err(GovernanceError::UnknownPeeringRelation.into());
+                }
+            }
         }
     }
     let version = |section: &str, id: &str| old.versions.get(&format!("{section}:{id}")).copied();
@@ -161,12 +284,6 @@ pub(super) fn plan(
             && !known.contains(&r)
         {
             return Err(GovernanceError::UnknownPeeringRelation.into());
-        }
-        if let Action::PutFirewallRule(p) = action {
-            scopes.insert((*section, p.rule.context));
-        }
-        if let Action::PutPeeringAccessRule(p) = action {
-            scopes.insert((*section, p.relation.bytes()));
         }
         let entry = PlanEntry {
             section,
@@ -202,6 +319,8 @@ pub(super) fn plan(
         }
         let bucket = match &next {
             Action::PutPeeringRelation(p) if !p.enabled && before.is_some() => &mut changes.restrict,
+            // 新关系先建立依赖；已有关系最后启用，避免旧授权提前恢复。
+            Action::PutPeeringRelation(_) if before.is_some() => &mut changes.activate,
             Action::PutPeeringRelation(_) => &mut changes.relations,
             Action::PutFirewallRule(p) if p.rule.effect == Effect::Deny => &mut changes.restrict,
             Action::PutPeeringAccessRule(p) if p.effect == Effect::Deny => &mut changes.grant,
@@ -216,12 +335,11 @@ pub(super) fn plan(
         if new.rows.contains_key(&(*section, id.clone())) {
             continue;
         }
-        let scoped = match action {
-            Action::PutFirewallRule(p) => scopes.contains(&(*section, p.rule.context)),
-            Action::PutPeeringAccessRule(p) => scopes.contains(&(*section, p.relation.bytes())),
-            _ => false,
+        let managed = match action {
+            Action::PutPathPolicy(_) => paths,
+            _ => new.complete.get(section).is_some_and(|scope| scope.covers(action)),
         };
-        if !scoped && !desired.clear.contains(section) {
+        if !managed {
             continue;
         }
         let op = version(section, id).ok_or(Error::Invalid("NETWORK_CONFIG_RULE_VERSION_MISSING"))?;

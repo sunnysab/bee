@@ -2,7 +2,7 @@
 use super::*;
 use bee_core::{
     firewall::Direction,
-    network_config::PolicySet,
+    network_config::{PolicyScope, PolicySet},
     path_policy::{Enforcement, PathFamily, RoutePolicy},
     routing::CidrPrefix,
 };
@@ -166,22 +166,146 @@ pub(super) struct RemovedAccess {
     relation: Hex<32>,
     version: Unsigned,
 }
-pub(super) fn decode(raw: &mut RawNetwork) -> Result<PolicySet> {
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum RawScope {
+    Mode(String),
+    Selected(Vec<Hex<32>>),
+}
+
+fn scopes<'a>(
+    raw: &mut RawNetwork,
+    set: &mut PolicySet,
+    clear: &mut std::collections::BTreeSet<&'static str>,
+    source: &impl Fn(&str) -> &'a Source,
+) -> Checked<()> {
+    // 转成按规则键排序的策略集之前，检查显式范围并保留源文件的行序。
+    fn section<T>(rows: &[T], id: impl Fn(&T) -> [u8; 32]) -> Vec<[u8; 32]> {
+        rows.iter().map(id).collect()
+    }
+    for (name, scope, ids) in [
+        (
+            "firewall",
+            raw.firewall_scope.take(),
+            section(&raw.firewall, |r| r.context.0),
+        ),
+        (
+            "peering_access",
+            raw.peering_access_scope.take(),
+            section(&raw.peering_access, |r| r.relation.0),
+        ),
+        (
+            "peering_discovery",
+            raw.peering_discovery_scope.take(),
+            section(&raw.peering_discovery, |r| r.relation.0),
+        ),
+        (
+            "peering_resources",
+            raw.peering_resources_scope.take(),
+            section(&raw.peering_resources, |r| r.relation.0),
+        ),
+        (
+            "peering_relay",
+            raw.peering_relay_scope.take(),
+            section(&raw.peering_relay, |r| r.relation.0),
+        ),
+        ("peering_relations", raw.peering_relations_scope.take(), Vec::new()),
+    ] {
+        let doc = source(name);
+        let invalid = |reason| {
+            let key = format!("{name}_scope");
+            doc.error(
+                if doc.doc.contains_key(&key) { &key } else { name },
+                reason,
+                Error::Invalid("NETWORK_CONFIG_POLICY_SCOPE"),
+            )
+        };
+        let empty = clear.remove(name);
+        let present = if name == "peering_relations" {
+            !raw.peering_relations.is_empty()
+        } else {
+            !ids.is_empty()
+        };
+        if !empty && !present {
+            if scope.is_some() {
+                return Err(invalid("scope requires the corresponding policy section"));
+            }
+            continue;
+        }
+        let complete = match scope {
+            Some(RawScope::Mode(mode)) if mode == "all" => PolicyScope::All,
+            Some(RawScope::Mode(mode)) if mode == "incremental" && !empty => continue,
+            Some(RawScope::Selected(selected)) => {
+                if name == "peering_relations" {
+                    return Err(invalid("expected all or incremental for nonempty relations"));
+                }
+                let count = selected.len();
+                let selected: std::collections::BTreeSet<_> = selected.into_iter().map(|id| id.0).collect();
+                if selected.is_empty() || selected.len() != count {
+                    return Err(invalid("expected a nonempty list of unique scope identifiers"));
+                }
+                if let Some(i) = ids.iter().position(|id| !selected.contains(id)) {
+                    let field = if name == "firewall" { "context" } else { "relation" };
+                    return Err(doc.row(
+                        name,
+                        i,
+                        field,
+                        "policy entry is outside the declared scope",
+                        Error::Invalid("NETWORK_CONFIG_POLICY_SCOPE"),
+                    ));
+                }
+                PolicyScope::Selected(selected)
+            }
+            None if !empty => match name {
+                "firewall" | "peering_access" => PolicyScope::Selected(ids.into_iter().collect()),
+                _ => continue,
+            },
+            _ => {
+                return Err(invalid(
+                    "expected all, a nonempty scope list, or incremental for nonempty entries",
+                ));
+            }
+        };
+        set.complete.insert(name, complete);
+    }
+    Ok(())
+}
+
+fn policy_reason(e: &Error) -> &'static str {
+    match e {
+        Error::Invalid("NETWORK_CONFIG_DUPLICATE_POLICY") => "duplicate policy",
+        _ => "invalid policy combination",
+    }
+}
+
+pub(super) fn decode<'a>(
+    raw: &mut RawNetwork,
+    source: &impl Fn(&str) -> &'a Source,
+    clear: &mut std::collections::BTreeSet<&'static str>,
+) -> Checked<PolicySet> {
     let mut set = PolicySet::default();
+    scopes(raw, &mut set, clear, source)?;
     set.root = raw.governance_root.take().map(|v| v.0);
     for (name, op) in std::mem::take(&mut raw.policy_versions) {
         set.versions.insert(name, OpId::from_bytes(op.0));
     }
-    for r in std::mem::take(&mut raw.removed_access) {
-        let relation = PeeringRelationId::from_bytes(r.relation.0)?;
+    for (i, r) in std::mem::take(&mut raw.removed_access).into_iter().enumerate() {
+        let fail = |field: &str, reason, cause| source("removed_access").row("removed_access", i, field, reason, cause);
+        let relation =
+            PeeringRelationId::from_bytes(r.relation.0).map_err(|e| fail("relation", "invalid relation", e))?;
         if r.version.0 == 0
             || set.access_operation(r.rule.0).is_none()
             || set.removed_access.insert(r.rule.0, (relation, r.version.0)).is_some()
         {
-            return Err(BAD);
+            return Err(fail(
+                "rule",
+                "expected a unique removal with nonzero version and known operation",
+                BAD,
+            ));
         }
     }
-    for r in std::mem::take(&mut raw.path_policies) {
+    for (i, r) in std::mem::take(&mut raw.path_policies).into_iter().enumerate() {
+        let fail = |field: &str, reason, cause| source("path_policies").row("path_policies", i, field, reason, cause);
         set.insert(Action::PutPathPolicy(PutPathPolicy {
             expected_op: OpId::NONE,
             node: r.node.0,
@@ -189,24 +313,32 @@ pub(super) fn decode(raw: &mut RawNetwork) -> Result<PolicySet> {
             enforcement: match r.enforcement.as_str() {
                 "advisory" => Enforcement::Advisory,
                 "guarded" => Enforcement::Guarded,
-                _ => return Err(BAD),
+                _ => return Err(fail("enforcement", "expected advisory or guarded", BAD)),
             },
             route: match r.route.as_str() {
                 "prefer_direct" => RoutePolicy::PreferDirect,
                 "prefer_relay" => RoutePolicy::PreferRelay,
                 "direct_only" => RoutePolicy::DirectOnly,
                 "relay_only" => RoutePolicy::RelayOnly,
-                _ => return Err(BAD),
+                _ => {
+                    return Err(fail(
+                        "route",
+                        "expected prefer_direct or prefer_relay or direct_only or relay_only",
+                        BAD,
+                    ));
+                }
             },
             family: match r.family.as_str() {
                 "any" => PathFamily::Any,
                 "ipv4only" => PathFamily::Ipv4Only,
                 "ipv6only" => PathFamily::Ipv6Only,
-                _ => return Err(BAD),
+                _ => return Err(fail("family", "expected any or ipv4only or ipv6only", BAD)),
             },
-        }))?;
+        }))
+        .map_err(|e| fail("", policy_reason(&e), e))?;
     }
-    for r in std::mem::take(&mut raw.firewall) {
+    for (i, r) in std::mem::take(&mut raw.firewall).into_iter().enumerate() {
+        let fail = |field: &str, reason, cause| source("firewall").row("firewall", i, field, reason, cause);
         set.insert(Action::PutFirewallRule(PutFirewallRule {
             expected_op: OpId::NONE,
             rule: FirewallRule {
@@ -216,11 +348,17 @@ pub(super) fn decode(raw: &mut RawNetwork) -> Result<PolicySet> {
                 init_direction: match r.init_direction.as_str() {
                     "local_to_remote" => Direction::LocalToRemote,
                     "remote_to_local" => Direction::RemoteToLocal,
-                    _ => return Err(BAD),
+                    _ => {
+                        return Err(fail(
+                            "init_direction",
+                            "expected local_to_remote or remote_to_local",
+                            BAD,
+                        ));
+                    }
                 },
-                src: prefix(r.src)?,
-                dst: prefix(r.dst)?,
-                protocol: protocol(&r.protocol)?,
+                src: prefix(r.src).map_err(|e| fail("src", "invalid prefix", e))?,
+                dst: prefix(r.dst).map_err(|e| fail("dst", "invalid prefix", e))?,
+                protocol: protocol(&r.protocol).map_err(|e| fail("protocol", "invalid protocol", e))?,
                 src_ports: r.src_ports.into(),
                 dst_ports: r.dst_ports.into(),
                 icmp_type: r.icmp_type,
@@ -228,13 +366,16 @@ pub(super) fn decode(raw: &mut RawNetwork) -> Result<PolicySet> {
                 effect: match r.effect.as_str() {
                     "allow" => Effect::Allow,
                     "deny" => Effect::Deny,
-                    _ => return Err(BAD),
+                    _ => return Err(fail("effect", "expected allow or deny", BAD)),
                 },
                 valid_until: r.valid_until.0,
             },
-        }))?;
+        }))
+        .map_err(|e| fail("", policy_reason(&e), e))?;
     }
-    for r in std::mem::take(&mut raw.peering_relations) {
+    for (i, r) in std::mem::take(&mut raw.peering_relations).into_iter().enumerate() {
+        let fail =
+            |field: &str, reason, cause| source("peering_relations").row("peering_relations", i, field, reason, cause);
         set.insert(Action::PutPeeringRelation(PeeringRelation {
             expected_op: OpId::NONE,
             remote_network: r.remote_network.0,
@@ -243,21 +384,31 @@ pub(super) fn decode(raw: &mut RawNetwork) -> Result<PolicySet> {
             not_before: r.not_before.0,
             expires: r.expires.0,
             enabled: r.enabled,
-        }))?;
+        }))
+        .map_err(|e| fail("", policy_reason(&e), e))?;
     }
-    for r in std::mem::take(&mut raw.peering_discovery) {
+    for (i, r) in std::mem::take(&mut raw.peering_discovery).into_iter().enumerate() {
+        let fail =
+            |field: &str, reason, cause| source("peering_discovery").row("peering_discovery", i, field, reason, cause);
         set.insert(Action::PutPeeringDiscovery(PeeringDiscoveryPolicy {
             expected_op: OpId::NONE,
-            relation: PeeringRelationId::from_bytes(r.relation.0)?,
+            relation: PeeringRelationId::from_bytes(r.relation.0)
+                .map_err(|e| fail("relation", "invalid relation", e))?,
             version: r.version.0,
             visibility: match r.visibility.as_str() {
                 "on_demand" => DiscoveryVisibility::OnDemand,
                 "list_allowed" => DiscoveryVisibility::ListAllowed,
                 "shared_directory" => DiscoveryVisibility::SharedDirectory,
-                _ => return Err(BAD),
+                _ => {
+                    return Err(fail(
+                        "visibility",
+                        "expected on_demand or list_allowed or shared_directory",
+                        BAD,
+                    ));
+                }
             },
-            audience: selector(&r.audience)?,
-            targets: selector(&r.targets)?,
+            audience: selector(&r.audience).map_err(|e| fail("audience", "invalid selector", e))?,
+            targets: selector(&r.targets).map_err(|e| fail("targets", "invalid selector", e))?,
             fields: r.fields,
             valid_until: r.valid_until.0,
             enabled: r.enabled,
@@ -265,60 +416,80 @@ pub(super) fn decode(raw: &mut RawNetwork) -> Result<PolicySet> {
                 "off" => DhtMode::Off,
                 "lookup" => DhtMode::Lookup,
                 "announce" => DhtMode::Announce,
-                _ => return Err(BAD),
+                _ => return Err(fail("dht", "expected off or lookup or announce", BAD)),
             },
-        }))?;
+        }))
+        .map_err(|e| fail("", policy_reason(&e), e))?;
     }
-    for r in std::mem::take(&mut raw.peering_access) {
+    for (i, r) in std::mem::take(&mut raw.peering_access).into_iter().enumerate() {
+        let fail = |field: &str, reason, cause| source("peering_access").row("peering_access", i, field, reason, cause);
         set.insert(Action::PutPeeringAccessRule(PeeringAccessRule {
             expected_op: OpId::NONE,
             rule: r.rule.0,
-            relation: PeeringRelationId::from_bytes(r.relation.0)?,
+            relation: PeeringRelationId::from_bytes(r.relation.0)
+                .map_err(|e| fail("relation", "invalid relation", e))?,
             direction: match r.direction.as_str() {
                 "local_to_remote" => AccessDirection::LocalToRemote,
                 "remote_to_local" => AccessDirection::RemoteToLocal,
-                _ => return Err(BAD),
+                _ => return Err(fail("direction", "expected local_to_remote or remote_to_local", BAD)),
             },
             effect: match r.effect.as_str() {
                 "allow" => Effect::Allow,
                 "deny" => Effect::Deny,
-                _ => return Err(BAD),
+                _ => return Err(fail("effect", "expected allow or deny", BAD)),
             },
-            subject: selector(&r.subject)?,
-            target: selector(&r.target)?,
-            source: r.source.map(prefix).transpose()?,
-            destination: r.destination.map(prefix).transpose()?,
-            protocol: protocol(&r.protocol)?,
-            source_ports: PortRange::new(r.source_ports[0], r.source_ports[1])?,
-            destination_ports: PortRange::new(r.destination_ports[0], r.destination_ports[1])?,
+            subject: selector(&r.subject).map_err(|e| fail("subject", "invalid selector", e))?,
+            target: selector(&r.target).map_err(|e| fail("target", "invalid selector", e))?,
+            source: r
+                .source
+                .map(prefix)
+                .transpose()
+                .map_err(|e| fail("", "invalid prefix", e))?,
+            destination: r
+                .destination
+                .map(prefix)
+                .transpose()
+                .map_err(|e| fail("", "invalid prefix", e))?,
+            protocol: protocol(&r.protocol).map_err(|e| fail("protocol", "invalid protocol", e))?,
+            source_ports: PortRange::new(r.source_ports[0], r.source_ports[1])
+                .map_err(|e| fail("source_ports", "invalid port interval", e))?,
+            destination_ports: PortRange::new(r.destination_ports[0], r.destination_ports[1])
+                .map_err(|e| fail("destination_ports", "invalid port interval", e))?,
             version: r.version.0,
             valid_until: r.valid_until.0,
-        }))?;
+        }))
+        .map_err(|e| fail("", policy_reason(&e), e))?;
     }
-    for r in std::mem::take(&mut raw.peering_relay) {
+    for (i, r) in std::mem::take(&mut raw.peering_relay).into_iter().enumerate() {
+        let fail = |field: &str, reason, cause| source("peering_relay").row("peering_relay", i, field, reason, cause);
         set.insert(Action::PutPeeringRelayPolicy(PeeringRelayPolicy {
             expected_op: OpId::NONE,
-            relation: PeeringRelationId::from_bytes(r.relation.0)?,
+            relation: PeeringRelationId::from_bytes(r.relation.0)
+                .map_err(|e| fail("relation", "invalid relation", e))?,
             role: match r.role.as_str() {
                 "borrow" => RelayPolicyRole::Borrow,
                 "provide" => RelayPolicyRole::Provide,
-                _ => return Err(BAD),
+                _ => return Err(fail("role", "expected borrow or provide", BAD)),
             },
             version: r.version.0,
-            members: selector(&r.members)?,
-            providers: selector(&r.providers)?,
+            members: selector(&r.members).map_err(|e| fail("members", "invalid selector", e))?,
+            providers: selector(&r.providers).map_err(|e| fail("providers", "invalid selector", e))?,
             max_circuits: r.max_circuits,
             max_pending: r.max_pending,
             max_queued_bytes: r.max_queued_bytes,
             max_bytes_per_sec: r.max_bytes_per_sec,
             valid_until: r.valid_until.0,
             enabled: r.enabled,
-        }))?;
+        }))
+        .map_err(|e| fail("", policy_reason(&e), e))?;
     }
-    for r in std::mem::take(&mut raw.peering_resources) {
+    for (i, r) in std::mem::take(&mut raw.peering_resources).into_iter().enumerate() {
+        let fail =
+            |field: &str, reason, cause| source("peering_resources").row("peering_resources", i, field, reason, cause);
         set.insert(Action::PutPeeringResources(PeeringResourcesPolicy {
             expected_op: OpId::NONE,
-            relation: PeeringRelationId::from_bytes(r.relation.0)?,
+            relation: PeeringRelationId::from_bytes(r.relation.0)
+                .map_err(|e| fail("relation", "invalid relation", e))?,
             version: r.version.0,
             access_forward: r.access_forward,
             relay_forward: r.relay_forward,
@@ -329,7 +500,8 @@ pub(super) fn decode(raw: &mut RawNetwork) -> Result<PolicySet> {
             max_bytes_per_sec: r.max_bytes_per_sec,
             valid_until: r.valid_until.0,
             enabled: r.enabled,
-        }))?;
+        }))
+        .map_err(|e| fail("", policy_reason(&e), e))?;
     }
     Ok(set)
 }
@@ -356,6 +528,18 @@ pub(super) fn export(doc: &mut DocumentMut, set: &PolicySet) -> Result<()> {
         doc["removed_access"] = Item::ArrayOfTables(removed);
     }
     let mut sections = BTreeMap::<_, Vec<Table>>::new();
+    sections.insert("path_policies", Vec::new());
+    for name in [
+        "firewall",
+        "peering_access",
+        "peering_discovery",
+        "peering_resources",
+        "peering_relay",
+        "peering_relations",
+    ] {
+        sections.insert(name, Vec::new());
+        doc[&format!("{name}_scope")] = value("all");
+    }
     for action in set.actions() {
         let mut table = Table::new();
         let name = match action {

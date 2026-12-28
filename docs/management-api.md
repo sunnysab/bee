@@ -26,7 +26,8 @@ member_socket = "/run/bee/office/member.sock"
 - `admin.sock`（由成员配置指定，权限 `0666`）可由任意本机用户连接，不比较调用者 UID，且需证明持有 `admin_public_key` 对应私钥。服务端先发送挑战帧（`Challenge`：6 字节网络标识和 32 字节 CSPRNG nonce，正文上限 128 字节）。客户端核对网络并用 Ed25519 签名 `"bee-admin-request-v2\0" || network[6] || nonce[32] || SHA-256(raw Request bytes)[32]`，再发送 `signature[64] || raw Request bytes` 的签名请求帧。服务端只验证收到的原始字节，验证通过后解码同一段字节，再检查当前治理权限；私钥不通过 socket，配置公钥签名不替代治理能力。使用管理 CLI 时 `--admin-key FILE` 选本地签名文件，`--socket PATH` 可覆盖默认地址。
 - 线上的 `Request` / `Response` 是 `crates/bee-control-protocol/proto/bee/control/` 中按业务域定义的 Protobuf 消息；本页的 JSON 是方法参数和结果的逻辑表示，也是 CLI `--json` 的输出格式。Apiary 桌面控制 IPC 使用 Protobuf 二进制消息。请求 ID 为 1–128 UTF-8 字节，幂等键为 16–128 可打印 ASCII 字节；需要幂等的请求使用 `idempotency_key`。方法由 `Request.operation` 唯一分支标识，响应成功分支必须与方法和请求 ID 一致。解码在业务执行前拒绝未知字段、重复单值、冲突 `oneof`、错误线类型、非法长度、截断和超限输入。失败体保留 `code`、`reason`、`message`、`retryable` 和可选已知 `details`；超长响应替换为同 ID 的 `RESOURCE_EXHAUSTED` 错误，不截断消息。`code` 是稳定失败类别，`reason` 是具体业务原因或短码，`message` 是固定的人类可读补充说明，`retryable` 表示此次请求能否按原参数重试；`WAIT_TIMEOUT` 的 `details` 是当前操作状态，无法获取时为 `null`。客户端优先按 `reason` 匹配恢复提示，再按 `code` 分类。
 - 每帧为 `length:u32_be || version:u8(=2) || kind:u8 || payload`；`length` 包含版本与种类，不含四字节长度自身。种类区分挑战、普通请求、签名请求、响应和事件；普通请求正文上限 64 KiB，响应与单个事件上限 256 KiB，签名请求上限为请求加 64 字节。种类或版本不匹配、长度不足、截断或超限时停止处理且不回显输入。普通连接一请求一响应，最多八个连接，普通期限 5 秒，`management.wait_commit` 期限 35 秒；订阅连接独立配额并最多保留 60 秒。定长标识符在 Protobuf 中为固定长度 `bytes`，JSON 边界用小写十六进制（少数既有数组字段保持数字数组）；秒与较大的序号按字段用规范十进制字符串（无前导零，零写 `"0"`）。
-- 本页列出的 `bee admin` 命令可用 `--help` 查看完整参数，查询默认向 stdout 写入文本，脚本读取结构化结果时请显式指定 `--json`。退出码 `0` 表示结果已交付，`2` 为参数错误，`3` 为服务端明确拒绝，`4` 为结果未知或写结果无法交付，`5` 表示已输出结果但缺少票据、rejoin 请求或完整的终态 bench 测量。其他本机错误为 `1`。
+- 本页列出的 `bee admin` 命令可用 `--help` 查看完整参数，查询默认向 stdout 写入文本，脚本读取结构化结果时请显式指定 `--json`。退出码 `0` 表示结果已交付，`2` 为参数错误，`3` 为服务端明确拒绝，`4` 为结果未知或写结果无法交付，`5` 表示结果不完整，例如已经提交但尚未确认物化、缺少票据、rejoin 请求或完整的终态 bench 测量。其他本机错误为 `1`。
+- `queued` 只表示受理。等待超时（`WAIT_TIMEOUT`）或观察失败（`WAIT_FAILED`）不表示操作被拒绝。未确认提交时退出 `4`，已确认提交但等待未完成时退出 `5`。JSON 保留 `op_id`、`query`、`wait_for`、`receipt` 和 `status`，不可用的回执或状态为 `null`。用原入口执行 `bee admin governance op-status <op_id>`，不要换键重发。`materialized` 只表示本机治理视图就绪。
 
 ## Rust 客户端
 
@@ -263,7 +264,20 @@ bee admin network plan desired/network.toml --socket "$ADMIN" --admin-key "$KEY"
 
 `network.toml` 通过 `access_file = "access.toml"` 引用同目录策略。引用相对主文件解析，不递归包含。策略文件的 `network`、`epoch` 必须匹配；不要同时内联策略。单文件导出使用 `--output FILE`，与 `--split-dir` 互斥。保留导出的版本元数据，不要把管理员声明当成成员包分发。
 
-未声明的集合不变。显式提供集合时按完整集合规划，例如 `packet_acl = []` 会移除受管的逐包规则。编辑策略后重新运行 `plan`，核对 `summary.preview`、移除项及规则方向。若出现非预期的成员或地址变更，停止并检查管理范围。核对无误后才执行：
+`plan` 和 `apply` 都会核对导出时的 `policy_versions`。对 ACL、逐包规则、路径、防火墙和跨网策略，完整范围检查所有受管键的新增、修改和删除，增量只检查列出的键。未管理范围的版本变化不阻止规划。即使导出时没有任何版本记录，`governance_root` 仍标识空基线。遇到 `NETWORK_CONFIG_STALE_POLICY`，重新导出，合并预期修改后再预览；不要删除版本信息绕过冲突。
+
+既没有 `governance_root` 也没有版本记录的手写声明，每次按当时的治理视图计算差异。此前的预览不约束下一次 `apply`，完整范围可能撤销预览后新增的规则。需要防止这种覆盖时，从导出文件编辑。版本检查不把逐项提交变成原子操作。
+
+省略集合和对应的范围字段表示不管理，现有记录保持不变。单文件和拆分文件遵守相同规则。成员、名称与别名、ACL、逐包规则、`path_policies`、静态预留、访客地址、访客服务策略和连接策略按完整集合比较。即使数组非空，缺项也会撤销；例如 `packet_acl = []` 移除全部逐包规则。访客服务和连接策略只能关闭，地址池 `ip_pools` 只能新增或更新，缺项不删除。省略 `dns_domain` 或 `node_default` 不重置已有值。
+
+防火墙和跨网策略各有独立的 `<集合名>_scope`，与集合写在同一个文件的顶层，放在第一张表之前。拆分时 `peering_relations` 和 `peering_relations_scope` 留在主文件，其余策略和范围移到策略文件。
+
+- `firewall` 默认完整管理规则中出现的 `context`；`peering_access` 默认完整管理规则中出现的 `relation`。同一范围内未列出的规则会被删除。只想增改列出的规则时，显式写 `firewall_scope = "incremental"` 或 `peering_access_scope = "incremental"`。
+- `peering_relations`、`peering_discovery`、`peering_resources`、`peering_relay` 默认增量更新。要单独停用，保留该项并写 `enabled = false`。停用关系会阻断该关系的全部用途，但不自动删除关联策略；重新启用前核对仍保留的授权。中继按关系和角色分别管理。
+- 指定完整范围时，`firewall_scope` 填 context 数组，`peering_access_scope`、`peering_discovery_scope`、`peering_resources_scope`、`peering_relay_scope` 填关系 ID 数组。每个 ID 为 64 位十六进制，数组不能为空、不能重复，规则不得超出范围。比如在顶层写 `peering_access_scope = ["<关系 ID>"]`（替换为实际 ID），下一行写 `peering_access = []`，只清空该关系的访问规则。关系本身不接受 ID 数组。
+- **导出使用 `"all"`，完整管理该集合的所有范围。** 例如 `firewall_scope = "all"` 配合 `firewall = []` 会删除所有 context 的防火墙规则；`peering_relations_scope = "all"` 时缺项会停用关系。若只编辑部分范围，先缩小范围，再删减规则。要放弃管理，集合和范围一起省略。以上六个集合的空数组必须同时指定 `"all"` 或有效的 ID 数组；只写范围不写集合也会报错。
+
+编辑策略后重新运行 `plan`，核对 `summary.preview`、移除项及规则方向。若出现非预期的成员、地址或其他关系变更，停止并检查管理范围。核对无误后才执行：
 
 ```bash
 bee admin network apply desired/network.toml --socket "$ADMIN" --admin-key "$KEY" --wait-materialized --json
@@ -275,7 +289,7 @@ bee admin network apply desired/network.toml --socket "$ADMIN" --admin-key "$KEY
 
 `bee admin network apply` 逐项提交。从默认允许切换到默认拒绝时，先提交收紧访问的变更；从默认拒绝切换到默认允许时，先配置必要的拒绝规则。应用过程不是原子切换。检查已提交的操作和当前成员声明后再继续。声明文件中的 `ip_reservations` 只比较手工 `static` 记录：省略整个集合不释放地址。管理该集合时，先在预览中检查缺项导致的释放。运行时维护的地址不能作为静态预留回写。
 
-网络声明还可包含 `[[guest_addresses]]` 节点级访客地址声明，每项字段为 `claim`（32 字节声明 ID）、`realm`、`pool`、`guest_public`（32 字节公钥）、可选 `guest_address`（固定地址，省略为动态）、`generation`（非零，更新同一 claim 时必须递增）和 `valid_until`（Unix 秒或 `permanent`）。省略已有声明会计划 `release_address`；固定地址需位于所选 Guest 池内，Guest 公钥对应的节点身份不能有成员历史。动态声明仍需由持有池分配权限的可信成员通过 `guest.allocate_address` 选址和续期；固定声明由各节点 IPAM 以 static claim 物化并参与统一冲突检查。声明本身不创建业务会话，也不代表地址已经 ACTIVE。
+网络声明还可包含 `[[guest_addresses]]` 节点级访客地址声明，每项字段为 `claim`（32 字节声明 ID）、`realm`、`pool`、`guest_public`（32 字节公钥）、可选 `guest_address`（固定地址，省略为动态）、`generation`（非零，更新同一 claim 时必须递增）和 `valid_until`（Unix 秒或 `permanent`）。管理该集合时，缺少已有声明会计划 `release_address`；固定地址需位于所选 Guest 池内，Guest 公钥对应的节点身份不能有成员历史。动态声明仍需由持有池分配权限的可信成员通过 `guest.allocate_address` 选址和续期；固定声明由各节点 IPAM 以 static claim 物化并参与统一冲突检查。声明本身不创建业务会话，也不代表地址已经 ACTIVE。
 
 `bee admin member add|remove` 保留 `--signer`、委派 `--proof` 和 `--wait [--timeout MS]`；`member list` 仍读 `members.list`，不发送 key。
 

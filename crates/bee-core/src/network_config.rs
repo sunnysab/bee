@@ -12,13 +12,13 @@ use std::{
 
 mod policies;
 mod preview;
-pub use policies::PolicySet;
+pub use policies::{PolicyScope, PolicySet};
 
 /// A network-wide declaration, normalized and indexed by governance identifier.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetworkConfig {
     pub policies: PolicySet,
-    /// 只有显式空表才表示清空集合；非空集合由其内容表明管理意图。
+    /// 普通完整集合的显式空表。分范围策略由 policies.complete 管理。
     pub clear: BTreeSet<&'static str>,
     pub network: NetworkId,
     pub epoch: u64,
@@ -124,6 +124,7 @@ impl NetworkConfig {
                 next = target;
             }
         }
+        self.policies.validate_scopes()?;
         validate_packets(&self.packet_acl)?;
         if self.members.len() > MAX_MEMBERS
             || self.guest_addresses.len() > MAX_GUEST_ADDRESSES
@@ -811,7 +812,8 @@ pub fn plan_network_declarations(
         return Err(Error::Invalid("NETWORK_CONFIG_CONTEXT_MISMATCH"));
     }
     if current.policies.root.is_none()
-        && (desired.policies.actions().next().is_some()
+        && (!desired.policies.complete.is_empty()
+            || desired.policies.actions().next().is_some()
             || desired
                 .clear
                 .iter()
@@ -862,6 +864,11 @@ pub fn plan_network_declarations(
                 .any(|rule| !packet_versions.contains_key(&rule.rule))
     {
         return Err(Error::Invalid("NETWORK_CONFIG_RULE_VERSION_MISSING"));
+    }
+    for (section, versions) in [("acl", rule_versions), ("packet_acl", packet_versions)] {
+        if managed.contains(section) {
+            desired.policies.check_rule_versions(section, versions)?;
+        }
     }
     let mut summary = NetworkPlanSummary {
         packet_acl_specs: if managed.contains("packet_acl") {
@@ -1162,6 +1169,7 @@ pub fn plan_network_declarations(
         packet_allows,
         policies.relations,
         policies.grant,
+        policies.activate,
         default_grant,
         pools.upserts,
         reservations.upserts,

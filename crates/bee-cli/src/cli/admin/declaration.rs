@@ -40,6 +40,47 @@ pub(super) enum Declaration {
     },
 }
 
+#[derive(Debug)]
+struct DeclarationContext {
+    text: String,
+    _source: Box<network_config::DeclarationError>,
+}
+impl std::fmt::Display for DeclarationContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+fn declaration_error(error: Box<network_config::DeclarationError>) -> anyhow::Error {
+    let code = match &error.cause {
+        bee_core::Error::Io(_) => "NETWORK_CONFIG_READ_FAILED",
+        bee_core::Error::Invalid(code) => *code,
+        _ => "NETWORK_CONFIG_INVALID",
+    };
+    let pos = error
+        .position
+        .map(|(line, col)| format!(":{line}:{col}"))
+        .unwrap_or_default();
+    let mut context = format!("  {}{pos} {error}", error.path.display().to_string().escape_debug());
+    if let Some((path, line, col)) = &error.referenced_from {
+        context.push_str(&format!(
+            "  access_file: {}:{line}:{col}",
+            path.display().to_string().escape_debug()
+        ));
+    }
+    let classified = if matches!(
+        error.cause,
+        bee_core::Error::Io(_) | bee_core::Error::Invalid("NETWORK_CONFIG_PROTECTED_FILE")
+    ) {
+        return anyhow::Error::new(CliError::precondition(code)).context(DeclarationContext {
+            text: context,
+            _source: error,
+        });
+    } else {
+        CliError::invalid_input(code, error)
+    };
+    anyhow::Error::new(classified).context(context)
+}
+
 fn create(path: &Path, text: &str) -> io::Result<()> {
     let mut file = fs::OpenOptions::new()
         .create_new(true)
@@ -54,7 +95,7 @@ fn write_pair(dir: &Path, (network, access): (String, String)) -> anyhow::Result
     create(&dir.join("access.toml"), &access)?;
     let main = dir.join("network.toml");
     create(&main, &network)?;
-    network_config::load(&main).map_err(CliError::from)?;
+    network_config::load(&main).map_err(declaration_error)?;
     fs::File::open(dir)?.sync_all()?;
     Ok(())
 }
@@ -62,7 +103,7 @@ impl Declaration {
     pub(super) fn run(self, connection: Connection) -> anyhow::Result<()> {
         match self {
             Declaration::Migrate { file, output_dir } => {
-                let files = network_config::migrate(&file, "access.toml").map_err(CliError::from)?;
+                let files = network_config::migrate(&file, "access.toml").map_err(declaration_error)?;
                 write_pair(&output_dir, files)?;
                 if connection.json {
                     crate::cli::output::write(
@@ -98,7 +139,7 @@ impl Declaration {
                 }
             }
             Declaration::Plan { file } => {
-                let desired = network_config::load(&file).map_err(CliError::from)?;
+                let desired = network_config::load(&file).map_err(declaration_error)?;
                 let client = Client::connect(connection)?;
                 let (plan, view) = client.plan(&desired)?;
                 if !client.json {
@@ -108,7 +149,7 @@ impl Declaration {
                 client.output(&json!({"view":view,"summary":plan.summary,"actions":plan.actions.into_iter().map(ActionDto::from).collect::<Vec<_>>()}))
             }
             Declaration::Apply { file, options } => {
-                let desired = network_config::load(&file).map_err(CliError::from)?;
+                let desired = network_config::load(&file).map_err(declaration_error)?;
                 governance::write_network(Signed { connection, options }, &desired)
             }
         }
