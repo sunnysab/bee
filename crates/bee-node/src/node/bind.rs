@@ -152,13 +152,8 @@ impl Node {
         allow_empty: bool,
     ) -> Result<Self> {
         policy.check_alive()?;
-        if (addresses.is_empty() && !allow_empty)
-            || addresses.len() > MAX_BIND_ADDRESSES
-            || addresses
-                .iter()
-                .enumerate()
-                .any(|(index, address)| addresses[..index].contains(address))
-        {
+        let mut unique = BTreeSet::new();
+        if (addresses.is_empty() && !allow_empty) || addresses.iter().any(|address| !unique.insert(address)) {
             return Err(Error::Invalid("BAD_BIND_ADDRESSES"));
         }
         #[cfg(not(any(test, feature = "test-support")))]

@@ -2,13 +2,14 @@
 //!
 //! Declarations are user intent. Resolved addresses describe what is currently possible;
 //! losing an interface or its addresses must not discard the declaration.
-use crate::MAX_BIND_ADDRESSES;
+
 use bee_core::{Error, Result};
 use bee_interface::{Address, InterfaceInfo};
-use std::net::{IpAddr, SocketAddr};
+use std::{
+    collections::{HashMap, HashSet},
+    net::{IpAddr, SocketAddr},
+};
 
-/// Maximum number of automatically selected devices or explicit bind declarations.
-pub(crate) const MAX_BIND_INTERFACES: usize = 4;
 /// UDP listen port used by automatic discovery and portless interface declarations.
 pub(crate) const DEFAULT_LISTEN_PORT: u16 = 51830;
 
@@ -132,64 +133,41 @@ fn addresses(interface: &InterfaceInfo) -> Vec<IpAddr> {
     addresses
 }
 
+#[derive(Default)]
 struct Collector {
-    literals: Vec<SocketAddr>,
+    positions: HashMap<SocketAddr, usize>,
     candidates: Vec<BindCandidate>,
 }
 
 impl Collector {
     fn push(&mut self, address: SocketAddr, interface: Option<String>, declaration: Option<usize>) {
-        if let Some(existing) = self
-            .candidates
-            .iter_mut()
-            .find(|candidate| candidate.address == address)
-        {
+        if let Some(&index) = self.positions.get(&address) {
+            let existing = &mut self.candidates[index];
             if existing.interface.is_none() && interface.is_some() {
                 existing.interface = interface;
             }
             return;
         }
+        self.positions.insert(address, self.candidates.len());
         self.candidates.push(BindCandidate {
             address,
             interface,
             declaration,
         });
     }
-
-    fn check_total(&self) -> Result<()> {
-        if self.candidates.len() > MAX_BIND_ADDRESSES {
-            return Err(Error::Invalid("TOO_MANY_BIND_ADDRESSES"));
-        }
-        Ok(())
-    }
 }
 
-/// Resolve declarations against a complete snapshot without mutating production state.
-///
-/// Snapshot order is preserved. A missing interface or empty address set becomes a wait;
-/// an over-capacity result remains a configuration error. `select` retains strict semantics
-/// for callers that require at least one listener, and can be expressed through this result.
+/// 自动选择按快照顺序，显式绑定按声明顺序。接口暂缺或没有可用地址时保留等待原因。
 pub(crate) fn resolve(plan: &BindPlan, interfaces: &[InterfaceInfo]) -> Result<ResolvedBinds> {
-    let mut collector = Collector {
-        literals: Vec::new(),
-        candidates: Vec::new(),
-    };
+    let mut collector = Collector::default();
+    let mut literals = Vec::new();
     let mut waits = Vec::new();
     if plan.automatic {
-        let mut selected = 0;
         for interface in interfaces {
             if !eligible(interface) {
                 continue;
             }
-            let addresses = addresses(interface);
-            if addresses.is_empty() {
-                continue;
-            }
-            selected += 1;
-            if selected > MAX_BIND_INTERFACES {
-                return Err(Error::Invalid("TOO_MANY_BIND_INTERFACES"));
-            }
-            for ip in addresses {
+            for ip in addresses(interface) {
                 collector.push(
                     SocketAddr::new(ip, plan.automatic_port),
                     Some(interface.name.clone()),
@@ -197,39 +175,41 @@ pub(crate) fn resolve(plan: &BindPlan, interfaces: &[InterfaceInfo]) -> Result<R
                 );
             }
         }
-        collector.check_total()?;
         if collector.candidates.is_empty() {
             waits.push((None, BindWait::AutoEmpty));
         }
         return Ok(ResolvedBinds {
             automatic: true,
-            literals: collector.literals,
+            literals,
             candidates: collector.candidates,
             waits,
         });
     }
 
+    let mut by_name = HashMap::new();
+    let mut present = HashSet::new();
+    for interface in interfaces {
+        by_name.entry(interface.name.as_str()).or_insert(interface);
+        if permitted(interface) {
+            present.extend(interface.addresses.iter().map(|address| address.ip));
+        }
+    }
+    let mut seen = HashSet::new();
     for (index, declaration) in plan.declarations.iter().enumerate() {
         match declaration {
             BindDeclaration::Address(address) => {
-                if collector.literals.contains(address) {
+                if !seen.insert(*address) {
                     return Err(Error::Invalid("BAD_BIND_ADDRESSES"));
                 }
-                collector.literals.push(*address);
-                let present = address.ip().is_loopback()
-                    || interfaces.iter().any(|interface| {
-                        interface.up
-                            && !interface.loopback
-                            && interface.addresses.iter().any(|current| current.ip == address.ip())
-                    });
-                if !present {
+                literals.push(*address);
+                if !address.ip().is_loopback() && !present.contains(&address.ip()) {
                     waits.push((Some(index), BindWait::AddressUnavailable));
                 } else {
                     collector.push(*address, None, Some(index));
                 }
             }
             BindDeclaration::Interface { name, port } => {
-                let Some(interface) = interfaces.iter().find(|interface| &interface.name == name) else {
+                let Some(&interface) = by_name.get(name.as_str()) else {
                     waits.push((Some(index), BindWait::InterfaceNotFound));
                     continue;
                 };
@@ -248,10 +228,9 @@ pub(crate) fn resolve(plan: &BindPlan, interfaces: &[InterfaceInfo]) -> Result<R
             }
         }
     }
-    collector.check_total()?;
     Ok(ResolvedBinds {
         automatic: false,
-        literals: collector.literals,
+        literals,
         candidates: collector.candidates,
         waits,
     })
@@ -353,7 +332,7 @@ mod tests {
     }
 
     #[test]
-    fn resolution_keeps_literal_provenance_and_caps_the_set() {
+    fn resolution_keeps_literal_provenance_and_all_addresses() {
         let plan = BindPlan::automatic(
             false,
             vec![
@@ -396,9 +375,15 @@ mod tests {
                 port: 42,
             }],
         );
-        assert!(matches!(
-            resolve(&plan, &interfaces),
-            Err(Error::Invalid("TOO_MANY_BIND_ADDRESSES"))
-        ));
+        assert_eq!(
+            resolve(&plan, &interfaces).unwrap().candidates,
+            ips.iter()
+                .map(|ip| BindCandidate {
+                    address: format!("{ip}:42").parse().unwrap(),
+                    interface: Some("dual".into()),
+                    declaration: Some(0)
+                })
+                .collect::<Vec<_>>()
+        );
     }
 }

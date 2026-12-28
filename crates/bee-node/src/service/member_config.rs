@@ -63,6 +63,7 @@ impl Field<'_> {
 #[cfg(all(test, feature = "connectivity-dht"))]
 use super::member_plan::dht_seeds_path;
 
+#[cfg(test)]
 pub(super) fn resolve_stun(
     value: Option<&ConfigValue>,
     binds: &[SocketAddr],
@@ -79,6 +80,7 @@ pub(super) fn resolve_stun(
     )
 }
 
+#[cfg(test)]
 fn preflight_stun(
     connectivity: &Field<'_>,
     binds: &[SocketAddr],
@@ -728,8 +730,12 @@ fn interface_policies(
     Ok(policies)
 }
 fn validate_interfaces(policies: &BTreeMap<String, bind::FamilyPreference>, expanded: &[Option<String>]) -> Result<()> {
+    if policies.is_empty() {
+        return Ok(());
+    }
+    let active: BTreeSet<_> = expanded.iter().filter_map(Option::as_deref).collect();
     for name in policies.keys() {
-        if !expanded.iter().any(|interface| interface.as_deref() == Some(name)) {
+        if !active.contains(name.as_str()) {
             return Err(diagnostic("UNUSED_INTERFACE_POLICY", &key_path("$.interfaces", name)));
         }
     }
@@ -742,7 +748,6 @@ fn parse_interfaces(cfg: &Field<'_>) -> Result<BTreeMap<String, bind::FamilyPref
     let values = field
         .value
         .as_object()
-        .filter(|values| values.len() <= bind::MAX_BIND_INTERFACES)
         .ok_or_else(|| field.error("BAD_INTERFACE_POLICY"))?;
     values
         .iter()
@@ -857,21 +862,25 @@ fn parse_bind_plan(cfg: &Field<'_>, listen_port: u16) -> Result<(bind_plan::Bind
         ));
     }
     let field = cfg.child("bind");
-    let fields = field.array(1..=bind::MAX_BIND_INTERFACES)?;
+    let fields = field.array(1..=usize::MAX)?;
     let mut declarations = Vec::with_capacity(fields.len());
     let mut origins = Vec::with_capacity(fields.len());
-    let mut literals = Vec::new();
+    let mut literals = BTreeSet::new();
+    let mut interfaces = BTreeSet::new();
     for field in &fields {
         match bind_declaration(field.text()?, listen_port).ok_or_else(|| field.invalid())? {
             bind_plan::BindDeclaration::Address(address) => {
-                if literals.contains(&address) || !bee_core::transport::is_unicast_ip(address.ip()) {
+                if !literals.insert(address) || !bee_core::transport::is_unicast_ip(address.ip()) {
                     return Err(field.error("BAD_BIND_ADDRESSES"));
                 }
-                literals.push(address);
+
                 declarations.push(bind_plan::BindDeclaration::Address(address));
             }
-            declaration @ bind_plan::BindDeclaration::Interface { .. } => {
-                declarations.push(declaration);
+            bind_plan::BindDeclaration::Interface { name, port } => {
+                if !interfaces.insert((name.clone(), port)) {
+                    return Err(field.error("BAD_BIND_ADDRESSES"));
+                }
+                declarations.push(bind_plan::BindDeclaration::Interface { name, port });
             }
         }
         origins.push(field.path.clone());
@@ -883,19 +892,10 @@ fn parse_bind_plan(cfg: &Field<'_>, listen_port: u16) -> Result<(bind_plan::Bind
 }
 
 fn resolve_binds(
-    cfg: &Field<'_>,
     plan: &bind_plan::BindPlan,
     mut lookup: impl FnMut() -> Result<bind::Interfaces>,
 ) -> Result<bind_plan::ResolvedBinds> {
-    // Literal addresses also wait for the interface snapshot to report them as present.
-    let table = lookup()?;
-    let resolved = bind_plan::resolve(plan, &table).map_err(|error| match error {
-        Error::Invalid(code @ ("TOO_MANY_BIND_ADDRESSES" | "TOO_MANY_BIND_INTERFACES")) if !plan.automatic => {
-            cfg.child("bind").error(code)
-        }
-        other => other,
-    })?;
-    Ok(resolved)
+    bind_plan::resolve(plan, &lookup()?)
 }
 
 fn expand_resolved(declaration_origins: Vec<String>, resolved: bind_plan::ResolvedBinds) -> ExpandedBinds {
@@ -936,28 +936,34 @@ fn expand_binds(
     lookup: impl FnMut() -> Result<bind::Interfaces>,
 ) -> Result<ExpandedBinds> {
     let (plan, declaration_origins) = parse_bind_plan(cfg, listen_port)?;
-    let resolved = resolve_binds(cfg, &plan, lookup)?;
+    let resolved = resolve_binds(&plan, lookup)?;
     strict_waits(&resolved.waits, &declaration_origins)?;
     Ok(expand_resolved(declaration_origins, resolved))
 }
 
 fn permit_binds(expanded: &mut ExpandedBinds, mut check: impl FnMut(SocketAddr) -> Result<()>) -> Result<()> {
-    let mut index = 0;
-    while index < expanded.addresses.len() {
+    let mut kept = 0;
+    for index in 0..expanded.addresses.len() {
         let address = expanded.addresses[index];
         if check(address).is_err() {
             if !expanded.automatic {
                 return Err(diagnostic("BIND_NOT_PERMITTED", &expanded.origins[index]));
             }
             eprintln!("BIND_NOT_PERMITTED: automatic bind excluded {address}");
-            expanded.addresses.remove(index);
-            expanded.interfaces.remove(index);
-            expanded.origins.remove(index);
-            expanded.candidates.retain(|candidate| candidate.address != address);
-        } else {
-            index += 1;
+            continue;
         }
+        if kept != index {
+            expanded.addresses.swap(kept, index);
+            expanded.interfaces.swap(kept, index);
+            expanded.origins.swap(kept, index);
+            expanded.candidates.swap(kept, index);
+        }
+        kept += 1;
     }
+    expanded.addresses.truncate(kept);
+    expanded.interfaces.truncate(kept);
+    expanded.origins.truncate(kept);
+    expanded.candidates.truncate(kept);
     if expanded.addresses.is_empty() {
         return Err(Error::Invalid("BIND_AUTO_EMPTY"));
     }
@@ -1031,9 +1037,26 @@ pub(super) fn hot_options(
         path: "$".into(),
     };
     let (_, acl) = local_options(&cfg)?;
-    let binds = node.addresses()?;
-    let stun = resolve_stun(value.get("connectivity"), &binds, bind_interfaces)?;
+    // 接口名和地址按活动顺序排列，配置和运行时使用不会随退网而移动的槽号。
+    let (slots, binds): (Vec<_>, Vec<_>) = node
+        .transports
+        .sockets
+        .slots()
+        .map(|(slot, socket)| socket.local_addr().map(|address| (slot, address)))
+        .collect::<std::io::Result<_>>()?;
+    let mut entries = parse_stun(&cfg.child("connectivity"))?;
+    for entry in &mut entries {
+        if let StunSource::Socket(slot, field) = &mut entry.source {
+            *slot = slots.binary_search(slot).map_err(|_| field.invalid())?;
+        }
+    }
+    let mut stun = resolve_stun_entries(entries, &binds, bind_interfaces)?;
+    for (index, _) in &mut stun {
+        *index = slots[*index];
+    }
     let mut connectivity = connectivity::Config::parse_backends(value.get("connectivity"))?;
+    #[cfg(any(feature = "connectivity-dht", feature = "connectivity-mapping"))]
+    connectivity.validate_source(|slot| slots.binary_search(&slot).ok().map(|i| Some(binds[i])))?;
     connectivity.set_stun(stun);
     let pins = if reload_bootstraps {
         let enrollment = node
@@ -1715,7 +1738,7 @@ impl Config {
                 Ok((signer, initialize))
             })
             .transpose()?;
-        let resolved = resolve_binds(&cfg, &bind_plan, bind::discover)?;
+        let resolved = resolve_binds(&bind_plan, bind::discover)?;
         let dynamic_binds = dynamic_binds_allowed(&cfg, permit_path);
         if !dynamic_binds {
             strict_waits(&resolved.waits, &bind_origins)?;
@@ -1778,6 +1801,8 @@ impl Config {
         let binds = expanded.addresses;
         let bind_interfaces = expanded.interfaces;
         let stun = resolve_stun_entries(stun_entries, &binds, &bind_interfaces)?;
+        #[cfg(any(feature = "connectivity-dht", feature = "connectivity-mapping"))]
+        connectivity.validate_source(|index| binds.get(index).copied().map(Some))?;
         connectivity.set_stun(stun);
         let signer = signer_file.map(|path| identity::load(&path)).transpose()?;
         let relay_backend = relay_backend.filter(|backend| {
@@ -2493,7 +2518,7 @@ mod tests {
             ),
             (
                 serde_json::json!({"interfaces":{"a":"auto","b":"auto","c":"auto","d":"auto","e":"auto"}}),
-                "BAD_INTERFACE_POLICY",
+                "UNUSED_INTERFACE_POLICY",
             ),
             (serde_json::json!({"interfaces":[]}), "BAD_INTERFACE_POLICY"),
         ] {

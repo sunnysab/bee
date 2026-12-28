@@ -69,12 +69,7 @@ use super::member_plan::Field;
 fn source_socket(config: &Field<'_>) -> Result<Option<usize>> {
     config
         .optional("source_socket")
-        .map(|field| {
-            usize::try_from(field.number()?)
-                .ok()
-                .filter(|index| *index < crate::MAX_BIND_ADDRESSES)
-                .ok_or_else(|| field.invalid())
-        })
+        .map(|field| usize::try_from(field.number()?).map_err(|_| field.invalid()))
         .transpose()
 }
 
@@ -93,28 +88,33 @@ impl Mapping {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+const TEST_BIND_COUNT: usize = 10;
+
 impl Config {
     #[cfg(all(test, target_os = "linux"))]
     pub(super) fn parse(value: Option<&ConfigValue>) -> Result<Self> {
         let mut config = Self::parse_backends(value)?;
-        let binds = vec!["127.0.0.1:1".parse().expect("valid address"); crate::MAX_BIND_ADDRESSES];
-        let interfaces = vec![None; binds.len()];
+        let binds = ["127.0.0.1:1".parse().expect("valid address"); TEST_BIND_COUNT];
+        let interfaces = [const { None }; TEST_BIND_COUNT];
+        #[cfg(any(feature = "connectivity-dht", feature = "connectivity-mapping"))]
+        config.validate_source(|index| binds.get(index).copied().map(Some))?;
         config.stun = super::member_config::resolve_stun(value, &binds, &interfaces)?;
         Ok(config)
     }
 
-    #[cfg(all(windows, any(feature = "connectivity-dht", feature = "connectivity-mapping")))]
+    #[cfg(any(feature = "connectivity-dht", feature = "connectivity-mapping"))]
     pub(super) fn validate_source(
         &mut self,
-        count: usize,
-        _literal: impl Fn(usize) -> Option<SocketAddr>,
+        // 外层 None 表示槽位不存在，内层 None 表示已声明但尚无固定地址。
+        source: impl Fn(usize) -> Option<Option<SocketAddr>>,
     ) -> Result<()> {
         #[cfg(feature = "connectivity-mapping")]
         if self
             .mapping
             .as_ref()
             .and_then(|mapping| mapping.source_socket)
-            .is_some_and(|index| index >= count)
+            .is_some_and(|index| source(index).is_none())
         {
             return Err(super::member_plan::diagnostic(
                 "BAD_SERVICE_CONFIG_OR_COMMAND",
@@ -127,16 +127,17 @@ impl Config {
         {
             let invalid =
                 || super::member_plan::diagnostic("BAD_SERVICE_CONFIG_OR_COMMAND", "$.connectivity.dht.source_socket");
-            if index >= count {
-                return Err(invalid());
-            }
-            let fixed = _literal(index).map(|addr| addr.is_ipv6());
+            let fixed = source(index).ok_or_else(invalid)?.map(|addr| addr.is_ipv6());
             let required =
                 crate::connectivity::discovery::source_family(&dht.options, &dht.bootstrap, &dht.bootstrap_names);
             if fixed.zip(required).is_some_and(|(actual, expected)| actual != expected) {
                 return Err(invalid());
             }
-            dht.options.fixed_source_ipv6 = fixed;
+            #[cfg(windows)]
+            {
+                dht.options.fixed_source_ipv6 = fixed;
+                dht.options.declared_source_socket = Some(index);
+            }
         }
         Ok(())
     }
@@ -271,6 +272,8 @@ impl Config {
                 let options = DhtOptions {
                     #[cfg(windows)]
                     fixed_source_ipv6: None,
+                    #[cfg(windows)]
+                    declared_source_socket: None,
                     read_only,
                     listen_port,
                     public_ip,
@@ -915,11 +918,11 @@ mod tests {
             json!({"local_addr": "192.168.1.2", "gateway_addr": "192.168.1.1", "interface": "eth0"}),
         ] {
             let mut value = json!({"mapping": mapping});
-            let index = crate::MAX_BIND_ADDRESSES - 1;
+            let index = TEST_BIND_COUNT - 1;
             value["mapping"]["source_socket"] = json!(index);
             let mapping = Config::parse(Some(&value)).unwrap().mapping.unwrap();
             assert_eq!(mapping.source_socket, Some(index));
-            for invalid in [json!(crate::MAX_BIND_ADDRESSES), json!(-1), json!("1"), json!(null)] {
+            for invalid in [json!(TEST_BIND_COUNT), json!(-1), json!("1"), json!(null)] {
                 value["mapping"]["source_socket"] = invalid;
                 assert!(Config::parse(Some(&value)).is_err(), "{value}");
             }
@@ -1104,13 +1107,13 @@ mod tests {
             Some(1)
         );
         // Every declared index has to name one of this member's own bound sockets.
-        for invalid in [json!(-1), json!("0"), json!(1.5), json!(crate::MAX_BIND_ADDRESSES)] {
+        for invalid in [json!(-1), json!("0"), json!(1.5), json!(TEST_BIND_COUNT)] {
             let mut wrong = value.clone();
             wrong["dht"]["source_socket"] = invalid.clone();
             assert!(Config::parse(Some(&wrong)).is_err(), "{invalid}");
         }
         let mut last = value;
-        last["dht"]["source_socket"] = json!(crate::MAX_BIND_ADDRESSES - 1);
+        last["dht"]["source_socket"] = json!(TEST_BIND_COUNT - 1);
         assert!(Config::parse(Some(&last)).is_ok());
     }
 

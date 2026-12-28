@@ -114,6 +114,9 @@ pub struct DhtOptions {
     /// 显式指定固定监听槽时保留声明的地址族，动态接口不从当前地址推断。
     #[cfg(windows)]
     pub fixed_source_ipv6: Option<bool>,
+    /// 仅允许已核对监听声明的槽位等待接口就绪。
+    #[cfg(windows)]
+    pub(crate) declared_source_socket: Option<usize>,
     /// Force query-only participation; HostPermit requires it, even when unset.
     pub read_only: Option<bool>,
     pub listen_port: Option<u16>,
@@ -193,12 +196,6 @@ pub(crate) fn source_family(options: &DhtOptions, bootstrap: &[SocketAddr], name
 
 impl Config {
     fn validate(&self, trust: &Trust, own: NodeId) -> Result<()> {
-        if self
-            .source_socket
-            .is_some_and(|index| index >= crate::MAX_BIND_ADDRESSES)
-        {
-            return Err(Error::Invalid("DISCOVERY_SOURCE_SOCKET"));
-        }
         if self.secret.as_os_str().is_empty() {
             return Err(Error::Invalid("DISCOVERY_SECRET_PATH"));
         }
@@ -3066,6 +3063,12 @@ impl Node {
         let (local, native) = {
             if self.native_io.native.is_some() {
                 return Err(Error::Discovery(bee_core::DiscoveryError::Unsupported));
+            }
+            if let Some(index) = config.source_socket
+                && config.options.declared_source_socket != Some(index)
+                && self.transports.sockets.get(index).is_none()
+            {
+                return Err(Error::Invalid("DISCOVERY_SOURCE_SOCKET"));
             }
             (
                 self.discovery_sources(config.source_socket, config.source_family())?,

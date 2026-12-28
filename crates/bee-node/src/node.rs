@@ -452,9 +452,6 @@ impl Node {
         if self.native_io.native.is_some() {
             return Err(Error::Invalid("NATIVE_SOCKET_UNAUTHORIZED"));
         }
-        if index >= crate::MAX_BIND_ADDRESSES {
-            return Err(Error::Invalid("NO_SOCKET"));
-        }
         self.native_io.check_alive()?;
         let local = socket.local_addr()?;
         self.transport_policy()

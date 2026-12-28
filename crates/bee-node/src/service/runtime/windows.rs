@@ -346,9 +346,7 @@ fn parse_config(source: &Source) -> Result<WindowsPlan> {
     let config = declarations(&cfg)?;
     let mut connectivity = connectivity::Config::parse_backends(source.value.get("connectivity"))?;
     #[cfg(any(feature = "connectivity-dht", feature = "connectivity-mapping"))]
-    connectivity.validate_source(config.bind.len(), |index| {
-        config.bind.get(index).and_then(WindowsBind::literal)
-    })?;
+    connectivity.validate_source(|index| config.bind.get(index).map(WindowsBind::literal))?;
     let dns = member_plan::dns_config(cfg.optional("dns"))?;
     if config.initialize || config.management.initialize {
         return Err(Error::Invalid("WINDOWS_MEMBER_JOIN_REQUIRED"));
@@ -357,7 +355,6 @@ fn parse_config(source: &Source) -> Result<WindowsPlan> {
         || config.management.state_file.parent() != Some(config.state_dir.as_path())
         || config.admin_socket.is_some() != config.admin_public.is_some()
         || config.bind.is_empty()
-        || config.bind.len() > crate::MAX_BIND_ADDRESSES
     {
         return Err(BAD_CONFIG);
     }

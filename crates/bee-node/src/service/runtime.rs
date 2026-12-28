@@ -2031,10 +2031,10 @@ mod tests {
                 "UNKNOWN_MEMBER_CONFIG_FIELD: $.scope",
             ),
             (
-                // One more than the largest declared bind set, so the count rule is the refusal.
+                // 第五项仍须校验，重复声明不得触发状态或控制入口创建。
                 "bind",
-                json!(["127.0.0.1:0", "[::1]:0", "127.0.0.2:0", "127.0.0.3:0", "127.0.0.4:0",]),
-                "$.bind",
+                json!(["127.0.0.1:0", "[::1]:0", "127.0.0.2:0", "127.0.0.3:0", "127.0.0.1:0",]),
+                "BAD_BIND_ADDRESSES: $.bind[4]",
             ),
             #[cfg(feature = "otel")]
             (

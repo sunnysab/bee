@@ -12,6 +12,9 @@ use std::{
     net::SocketAddr,
 };
 
+// 限制每个对端跨套接字代次保留的路径 MTU 状态，不随本地监听数量增长。
+pub(super) const MAX_TUPLES_PER_PEER: usize = 64;
+
 pub(super) enum HandshakeProgress {
     Noise(Box<Handshake>),
     Initial(Box<InitialReply>),
@@ -84,7 +87,6 @@ impl SessionEngine {
     }
 
     pub(super) fn bind_pmtu(&mut self, key: crate::PmtuKey, peer: Option<u16>, local: Option<u16>) {
-        const MAX_TUPLES_PER_PEER: usize = crate::MAX_BIND_ADDRESSES * crate::REBIND_MAX_ENDPOINTS;
         if peer.is_none() && local.is_none() {
             return;
         }

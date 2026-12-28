@@ -5,7 +5,7 @@ use bee_core::{Error, Result};
 use bee_interface::{Address, InterfaceInfo, enumerate};
 use std::net::{IpAddr, SocketAddr};
 
-pub(crate) use crate::bind_plan::{DEFAULT_LISTEN_PORT, MAX_BIND_INTERFACES};
+pub(crate) use crate::bind_plan::DEFAULT_LISTEN_PORT;
 
 /// A device-level preference, not a peer-level address-family constraint.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -75,7 +75,7 @@ pub(crate) fn select(
         return Err(Error::Invalid("BIND_INTERFACE_NOT_FOUND"));
     }
     let mut result = Vec::new();
-    let mut count = 0;
+
     for interface in interfaces {
         let name = interface.name.as_str();
         let selected = match explicit {
@@ -88,16 +88,7 @@ pub(crate) fn select(
         let mut addresses: Vec<_> = interface.addresses.iter().filter(|a| usable(a)).map(|a| a.ip).collect();
         addresses.sort_unstable();
         addresses.dedup();
-        if addresses.is_empty() {
-            continue;
-        }
-        count += 1;
-        if count > MAX_BIND_INTERFACES {
-            return Err(Error::Invalid("TOO_MANY_BIND_INTERFACES"));
-        }
-        if result.len() + addresses.len() > crate::MAX_BIND_ADDRESSES {
-            return Err(Error::Invalid("TOO_MANY_BIND_ADDRESSES"));
-        }
+
         result.extend(
             addresses
                 .into_iter()
@@ -580,12 +571,14 @@ mod tests {
     }
 
     #[test]
-    fn limits_are_errors_not_truncation() {
+    fn selection_keeps_all_interfaces_and_addresses() {
         let table: Vec<_> = (0..5).map(|n| wired(&format!("eth{n}"), &["10.0.0.1"])).collect();
-        assert!(matches!(
-            select(&table, None, 42),
-            Err(Error::Invalid("TOO_MANY_BIND_INTERFACES"))
-        ));
+        assert_eq!(
+            select(&table, None, 42).unwrap(),
+            (0..5)
+                .map(|n| (format!("eth{n}"), "10.0.0.1:42".parse().unwrap()))
+                .collect::<Vec<_>>()
+        );
         let mut interface = wired("eth0", &[]);
         interface.addresses = (1..=9)
             .map(|n| Address {
@@ -593,9 +586,13 @@ mod tests {
                 flags: AddressFlags::default(),
             })
             .collect();
-        assert!(matches!(
-            select(std::slice::from_ref(&interface), None, 42),
-            Err(Error::Invalid("TOO_MANY_BIND_ADDRESSES"))
-        ));
+        assert_eq!(
+            select(std::slice::from_ref(&interface), None, 42).unwrap(),
+            interface
+                .addresses
+                .iter()
+                .map(|a| ("eth0".into(), SocketAddr::new(a.ip, 42)))
+                .collect::<Vec<_>>()
+        );
     }
 }

@@ -308,6 +308,15 @@ impl Punches {
         pair_is_live(&self.bindings, pair)
     }
 
+    fn next_round_socket(&self, peer: &NodeId) -> usize {
+        use std::ops::Bound::{Excluded, Unbounded};
+        self.rounds
+            .get(peer)
+            .and_then(|round| self.bindings.range((Excluded(round.first_socket), Unbounded)).next())
+            .or_else(|| self.bindings.first_key_value())
+            .map_or(0, |(&slot, _)| slot)
+    }
+
     fn pairs(&self, address: SocketAddr, start: usize) -> impl Iterator<Item = CandidatePairKey> + '_ {
         self.bindings
             .range(start..)
@@ -821,10 +830,7 @@ impl Node {
                     control: Default::default(),
                     acknowledged: false,
                     pending_probe: None,
-                    first_socket: p
-                        .rounds
-                        .get(&peer)
-                        .map_or(0, |round| (round.first_socket + 1) % crate::MAX_BIND_ADDRESSES),
+                    first_socket: p.next_round_socket(&peer),
                     attempted: Vec::new(),
                     remote_final: false,
                     replies: 0,
@@ -1317,10 +1323,7 @@ impl Node {
                     control: Default::default(),
                     acknowledged: false,
                     pending_probe: None,
-                    first_socket: p
-                        .rounds
-                        .get(&e.origin)
-                        .map_or(0, |round| (round.first_socket + 1) % crate::MAX_BIND_ADDRESSES),
+                    first_socket: p.next_round_socket(&e.origin),
                     attempted: Vec::new(),
                     remote_final: false,
                     replies: 0,

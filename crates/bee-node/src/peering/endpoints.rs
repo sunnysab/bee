@@ -39,12 +39,8 @@ pub(crate) struct RelationDhtBinding {
 }
 
 pub(crate) fn validate_dht_sockets(ipv4: Option<usize>, ipv6: Option<usize>) -> Result<()> {
-    if ipv4 == ipv6
-        || [ipv4, ipv6]
-            .into_iter()
-            .flatten()
-            .any(|index| index >= crate::MAX_BIND_ADDRESSES)
-    {
+    // 动态槽位允许待就绪；运行时按实际套接字代次和地址族选择来源。
+    if ipv4 == ipv6 {
         return Err(Error::Invalid("PEERING_DHT_SOCKET"));
     }
     Ok(())

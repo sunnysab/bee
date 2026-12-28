@@ -367,21 +367,19 @@ impl DynamicBindings {
             }
         }
 
-        for index in 0..desired.len() {
-            if desired_slot[index].is_some() {
-                continue;
+        let mut available = records
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, record)| (record.is_none() && !retained.contains(&slot)).then_some(slot))
+            .collect::<Vec<_>>()
+            .into_iter();
+        for entry in &mut desired_slot {
+            if entry.is_none() {
+                *entry = Some(available.next().unwrap_or_else(|| {
+                    records.push(None);
+                    records.len() - 1
+                }));
             }
-            let reserved: BTreeSet<usize> = desired_slot.iter().flatten().copied().collect();
-            let slot = (0..records.len())
-                .find(|slot| records[*slot].is_none() && !reserved.contains(slot))
-                .unwrap_or(records.len());
-            if slot == records.len() {
-                if slot >= crate::MAX_BIND_ADDRESSES {
-                    continue;
-                }
-                records.push(None);
-            }
-            desired_slot[index] = Some(slot);
         }
 
         for (index, candidate) in desired.iter().enumerate() {

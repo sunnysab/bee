@@ -1647,7 +1647,7 @@ fn pmtu_bindings_are_bounded_per_peer() {
     let peer = nodes[1].id();
     let endpoint = nodes[0].ready_data_endpoint(peer, 1, Some(false)).unwrap();
     let mut key = nodes[0].udp_pmtu_key(peer, endpoint, 1).unwrap();
-    let limit = crate::MAX_BIND_ADDRESSES * crate::REBIND_MAX_ENDPOINTS;
+    let limit = crate::session_engine::MAX_TUPLES_PER_PEER;
     nodes[0].session_engine.pmtu_bindings.clear();
     nodes[0].session_engine.local_pmtu_bindings.clear();
     for generation in 0..=limit {

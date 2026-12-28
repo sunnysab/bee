@@ -203,13 +203,13 @@ bee network profile --authority FILE --bootstrap-public HEX --bootstrap-ticket F
 
 选项可以按任意顺序给出；多个 `--bind`、`--endpoint` 和 `--dht-bootstrap` 按各自的出现顺序保存。
 
-地址只接受有效单播形状（非通配、非组播且端口非零）。监听和 endpoint 分别限 1–4 项；监听既接受 `IFACE:PORT`，也接受字面 `IP:PORT`；接口名为 1–15 字节 ASCII 字母、数字或 `_-.`。接口条目在普通用户态 Direct UDP 成员中作为持续声明保存，按当前网卡快照展开为全局单播 IPv4 和 IPv6 地址（含私网和 ULA，不含回环、链路本地与组播），按声明顺序、接口内地址排序并去重，最多 8 个地址；地址暂缺时成员进入等待，不再以 `BIND_INTERFACE_EMPTY` 退出，`bee doctor` 与 `node.status` 给出等待原因，展开过多仍返回 `TOO_MANY_BIND_ADDRESSES`。字面地址固定使用该 IP，不跟随接口变化；其他受限后端仍在启动时严格展开。endpoint 可用可解析的域名，解析结果最终限 1–4 个。DHT bootstrap 最多八项，可用 `IPv4:PORT`、`[IPv6]:PORT` 或 `HOST:PORT`，运行条件见[连通性](member-connectivity.md#dht-查询与公告)。`--alias` 缺省 `bee`，允许 1–128 个 ASCII 字母、数字或 `_-.`。生成器从 Authority 派生 `network`，将公钥写入 `authorities`，并写入 `bootstrap.public`、`bootstrap.ticket_file`、`bind`、`bootstrap_endpoints` 和可选 `dht_bootstrap`。输入的对端票据路径在设备上也须指向正确的本地副本；两端目录布局不同则由管理员在交付前调整。
+地址只接受有效单播形状（非通配、非组播且端口非零）。监听数量受配置文件大小和系统套接字资源约束，endpoint 限 1–4 项；监听既接受 `IFACE:PORT`，也接受字面 `IP:PORT`；接口名为 1–15 字节 ASCII 字母、数字或 `_-.`。接口条目在普通用户态 Direct UDP 成员中作为持续声明保存，按当前网卡快照展开为全局单播 IPv4 和 IPv6 地址（含私网和 ULA，不含回环、链路本地与组播），按声明顺序、接口内地址排序并去重；地址暂缺时成员进入等待，不再以 `BIND_INTERFACE_EMPTY` 退出，`bee doctor` 与 `node.status` 给出等待原因。字面地址固定使用该 IP，不跟随接口变化；其他受限后端仍在启动时严格展开。endpoint 可用可解析的域名，解析结果最终限 1–4 个。DHT bootstrap 最多八项，可用 `IPv4:PORT`、`[IPv6]:PORT` 或 `HOST:PORT`，运行条件见[连通性](member-connectivity.md#dht-查询与公告)。`--alias` 缺省 `bee`，允许 1–128 个 ASCII 字母、数字或 `_-.`。生成器从 Authority 派生 `network`，将公钥写入 `authorities`，并写入 `bootstrap.public`、`bootstrap.ticket_file`、`bind`、`bootstrap_endpoints` 和可选 `dht_bootstrap`。输入的对端票据路径在设备上也须指向正确的本地副本；两端目录布局不同则由管理员在交付前调整。
 
 profile 本身须是 root 或调用方所有、权限 0600、≤64 KiB 的普通文件；命令不会跟随符号链接。受信任 Authority 列表为 1–4 个去重的公开密钥。可选 `announce = true` 表达 DHT 公告意愿，不等于取得公告资格，见[连通性](member-connectivity.md)。profile 不含宿主配置、治理 ACL 或管理员密钥。
 
 ## 写出设备配置
 
-`bee member join --ticket FILE --network PROFILE <state-dir>` 读取 `<state-dir>/identity`；先核实目录为本用户所有的 0700 目录。可用 `--bind IFACE:PORT` 或 `--bind IP:PORT`（最多四项，优先接口）与 `--bootstrap-endpoint HOST:PORT` 分别整体覆盖监听和候选列表。接口条目保留到成员启动时展开；`scope = "loopback"` profile 的监听只接受 loopback 字面地址。域名只在生成本机配置时解析，不是运行期 watcher。配置 `dht_bootstrap` 时先执行 `bee member discovery`，再运行 `join`；密钥和种子的分发见[双成员快速开始](two-member-quickstart.md#准备并接入两台设备)。
+`bee member join --ticket FILE --network PROFILE <state-dir>` 读取 `<state-dir>/identity`；先核实目录为本用户所有的 0700 目录。可用 `--bind IFACE:PORT` 或 `--bind IP:PORT`（可重复指定）与 `--bootstrap-endpoint HOST:PORT` 分别整体覆盖监听和候选列表。接口条目保留到成员启动时展开；`scope = "loopback"` profile 的监听只接受 loopback 字面地址。域名只在生成本机配置时解析，不是运行期 watcher。配置 `dht_bootstrap` 时先执行 `bee member discovery`，再运行 `join`；密钥和种子的分发见[双成员快速开始](two-member-quickstart.md#准备并接入两台设备)。
 
 `join` 验证本机票据、网络与身份，检查 bootstrap 公钥及已有票据；启用发现时 bootstrap 票据和发现材料必须存在。它将 profile 的 `alias` 写入成员 TOML 顶层，只生成本机配置，不启动进程或修改治理。缺省输出 `<state-dir>/member.toml`；`--node-config` 改用 `node.toml`，`--config-output PATH` 允许指定规范的绝对路径，两者互斥。直接运行所需字段见[成员配置](member-daemon.md)。
 
