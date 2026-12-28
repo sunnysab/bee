@@ -6,16 +6,12 @@ mod rejoin;
 mod run;
 
 use super::endpoint::Connection;
-#[cfg(target_os = "linux")]
 use super::output::report;
 use super::{Endpoint, result};
 #[cfg(any(target_os = "linux", windows))]
 use crate::inspect;
-#[cfg(target_os = "linux")]
 use bee::member;
-#[cfg(target_os = "linux")]
-use bee_node::management_rpc::hex;
-#[cfg(target_os = "linux")]
+use bee_core::encoding::hex;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -84,7 +80,6 @@ pub(super) enum Command {
         json: bool,
     },
     /// 为可信引导节点创建发现材料
-    #[cfg(target_os = "linux")]
     Discovery {
         /// 允许发布发现公告
         #[arg(long)]
@@ -135,7 +130,6 @@ pub(super) enum Command {
     Rejoin(rejoin::Command),
 }
 
-#[cfg(target_os = "linux")]
 fn load_profile(path: &std::path::Path) -> bee_core::Result<member::Profile> {
     let profile = member::Profile::load(path)?;
     if let Some(scope) = profile.ignored_scope() {
@@ -182,7 +176,6 @@ pub(super) fn run(command: Command) -> ExitCode {
                     })
                 }),
         ),
-        #[cfg(target_os = "linux")]
         Command::Discovery {
             profile,
             directory,

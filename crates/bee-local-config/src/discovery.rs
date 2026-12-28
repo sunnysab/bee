@@ -3,7 +3,6 @@
 //! Secret material, derived keys and the seed collection do not implement `Debug`, `Display` or
 //! serde. Nothing here logs, counts or exports credentials.
 use bee_core::RpcFailure;
-#[cfg(unix)]
 use bee_core::random;
 use bee_core::{
     Error, NetworkId, NodeId, Result, StoreError,
@@ -12,11 +11,14 @@ use bee_core::{
 };
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
-use std::{fs::File, io::Read, path::Path};
+use std::{
+    fs::File,
+    io::{Read, Write},
+    path::Path,
+};
 #[cfg(unix)]
 use std::{
     fs::OpenOptions,
-    io::Write,
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::PathBuf,
 };
@@ -216,22 +218,115 @@ const SEEDS_MAX: usize = 4;
 const SEEDS_MAX_BYTES: usize = SEEDS_PREFIX + SEEDS_MAX * TICKET_LEN + 32;
 const SEEDS_DOMAIN: &[u8] = b"mesh-discovery-seeds-v1\0";
 
+fn encode_seeds(network: NetworkId, owner: NodeId, tickets: &[Ticket]) -> Result<Vec<u8>> {
+    check_seeds(network, owner, tickets)?;
+    let mut bytes = Vec::with_capacity(SEEDS_MAX_BYTES);
+    bytes.extend_from_slice(b"SEED");
+    bytes.extend_from_slice(&network);
+    bytes.extend_from_slice(&owner);
+    bytes.push(tickets.len() as u8);
+    for ticket in tickets {
+        bytes.extend_from_slice(&ticket.encode()?);
+    }
+    let sum = seeds_checksum(&bytes);
+    bytes.extend_from_slice(&sum);
+    Ok(bytes)
+}
+
+#[cfg(windows)]
+mod publication {
+    use super::*;
+    use crate::ProtectedDir;
+    use std::{ffi::OsStr, os::windows::io::AsRawHandle};
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle},
+    };
+
+    // 只删除本次创建的对象，绝不按路径重新打开文件做清理。
+    fn rollback(file: File, cause: Error) -> Error {
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        // SAFETY: 暂存句柄具有 DELETE 权限，调用期间句柄和定长结构均有效。
+        let removed = unsafe {
+            SetFileInformationByHandle(
+                HANDLE(file.as_raw_handle()),
+                FileDispositionInfo,
+                &disposition as *const _ as *const _,
+                std::mem::size_of_val(&disposition) as u32,
+            )
+        };
+        if removed.is_err() {
+            // 即使种子清理失败也要清空本次新建的密钥，且不能掩盖前一次残留风险。
+            let cleared = file.set_len(0).and_then(|()| file.sync_all());
+            if cleared.is_err() || matches!(cause, Error::Store(StoreError::DiscoveryCleanupUnknown)) {
+                return Error::Store(StoreError::DiscoveryCleanupUnknown);
+            }
+            return Error::Store(StoreError::DiscoveryFileRetained);
+        }
+        cause
+    }
+
+    fn publish(dir: &ProtectedDir, name: &str, write: impl FnOnce(&mut File) -> Result<()>) -> Result<File> {
+        let nonce = u128::from_be_bytes(random()?);
+        let staging = format!("bee-discovery-{nonce:032x}.staging");
+        let mut file = dir.create_staging_file(OsStr::new(&staging))?;
+        if let Err(error) = write(&mut file).and_then(|()| Ok(dir.publish_file(&file, OsStr::new(name))?)) {
+            return Err(rollback(file, error));
+        }
+        Ok(file)
+    }
+
+    /// 将密钥和种子发布到同一私有目录。导入已有目标时只验证，不接管它的清理权。
+    pub fn publish_discovery(
+        directory: &Path,
+        network: NetworkId,
+        owner: NodeId,
+        tickets: &[Ticket],
+        import: Option<&Path>,
+    ) -> Result<()> {
+        let dir = ProtectedDir::open(directory)?;
+        let seeds = encode_seeds(network, owner, tickets)?;
+        let source = import.map(|path| DiscoverySecret::load(path, network)).transpose()?;
+        let created = if import == Some(directory.join("discovery.secret").as_path()) {
+            None
+        } else {
+            let file = publish(&dir, "discovery.secret", |file| match &source {
+                Some(secret) => write_record(file, network, &secret.current),
+                None => write_record(file, network, &Zeroizing::new(random()?)),
+            })
+            .map_err(|error| match error {
+                Error::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    Error::Rpc(RpcFailure::DiscoverySecretExists)
+                }
+                other => other,
+            })?;
+            Some(file)
+        };
+        if let Err(error) = publish(&dir, "discovery.seeds", |file| Ok(file.write_all(&seeds)?)) {
+            let error = match error {
+                Error::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    Error::Rpc(RpcFailure::DiscoverySeedsExists)
+                }
+                other => other,
+            };
+            return Err(match created {
+                Some(file) => rollback(file, error),
+                None => error,
+            });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+pub use publication::publish_discovery;
+
 impl DiscoverySeeds {
     /// Creates a complete protected file without replacing any existing entry. Input tickets are
     /// operator-selected existing grants; signature/lease/local-deny checks happen on the Node.
     #[cfg(unix)]
     pub fn create(path: &Path, network: NetworkId, owner: NodeId, tickets: &[Ticket]) -> Result<Self> {
-        check_seeds(network, owner, tickets)?;
-        let mut bytes = Vec::with_capacity(SEEDS_MAX_BYTES);
-        bytes.extend_from_slice(b"SEED");
-        bytes.extend_from_slice(&network);
-        bytes.extend_from_slice(&owner);
-        bytes.push(tickets.len() as u8);
-        for ticket in tickets {
-            bytes.extend_from_slice(&ticket.encode()?);
-        }
-        let sum = seeds_checksum(&bytes);
-        bytes.extend_from_slice(&sum);
+        let bytes = encode_seeds(network, owner, tickets)?;
         let (dir, lock) = open_lock(path)?;
         let mut temp = Temp::create(path)?;
         check_private_file(&temp.file)?;
@@ -460,7 +555,6 @@ fn checksum(first: &[u8]) -> [u8; 32] {
     out
 }
 
-#[cfg(unix)]
 pub(super) fn write_record(writer: &mut impl Write, network: NetworkId, secret: &[u8; 32]) -> Result<()> {
     let mut bytes = Zeroizing::new([0u8; RECORD_BYTES]);
     bytes[..4].copy_from_slice(&MAGIC);

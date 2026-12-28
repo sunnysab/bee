@@ -5,28 +5,36 @@
 //! 候选地址会触发一次有界的系统解析，解析结果只作候选地址，对端身份仍由 profile 钉住，
 //! 不从票据参数或 DNS 结果推断。
 use crate::device as common;
+#[cfg(target_os = "linux")]
+use bee_core::UncertainOperation;
 use bee_core::{
-    Error, Result, RpcFailure, UncertainOperation,
+    Error, Result, RpcFailure,
     identity::{Identity, node_id},
     membership::Ticket,
     transport::is_unicast_target,
 };
-#[cfg(feature = "connectivity")]
+#[cfg(all(feature = "connectivity", target_os = "linux"))]
 use bee_local_config::discovery::{DiscoverySecret, DiscoverySeeds};
 use bee_local_config::identity;
+#[cfg(target_os = "linux")]
 use bee_local_config::network_registry::Instance;
+#[cfg(target_os = "linux")]
 use bee_local_config::toml_config::ConfigValue;
-use common::{
-    MAX_ENDPOINTS, MAX_MEMBER_CONFIG, checked_config_output, decode, hex, path_text, protected, ticket_file, unicast,
-};
+use common::{MAX_ENDPOINTS, decode, protected, ticket_file, unicast};
+#[cfg(target_os = "linux")]
+use common::{MAX_MEMBER_CONFIG, checked_config_output, hex, path_text};
 use common::{bind_addresses, checked_directory, wall};
 use serde::Deserialize;
+#[cfg(target_os = "linux")]
 use std::{
     collections::BTreeMap,
     fs::{self, DirBuilder, File, OpenOptions},
-    io::{ErrorKind, Write},
-    net::{IpAddr, SocketAddr, ToSocketAddrs},
+    io::Write,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+};
+use std::{
+    io::ErrorKind,
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
     path::{Path, PathBuf},
 };
 
@@ -91,6 +99,7 @@ struct RawBootstrap {
 /// `announce` 只在启用 DHT 后端时可读：没有该后端时 `member join`／`member discovery` 不会写出公告字段，
 /// 因此这里也保留字段却无人读取。`cfg_attr` 让 `--no-default-features` 构建，无需为一条
 /// 只在缺失特性下才出现的路径放宽任何 lint。
+#[cfg_attr(windows, allow(dead_code))]
 pub struct Profile {
     alias: String,
     network: bee_core::NetworkId,
@@ -119,6 +128,7 @@ fn resolve(text: &str, loopback_only: bool) -> std::result::Result<Vec<SocketAdd
 /// 同一套解析规则，公开给 `network profile`：它写的 `--endpoint` 就是 `member join` 稍后读回的同一个
 /// `HOST:PORT` 字段，两边不能各有一份“什么算地址”的判定。返回全部候选地址，调用方决定是
 /// 否接受多个答案。
+#[cfg(target_os = "linux")]
 pub(crate) fn resolve_bootstrap(text: &str) -> Option<Vec<SocketAddr>> {
     resolve(text, false).ok()
 }
@@ -199,7 +209,8 @@ impl Profile {
         {
             return Err(Error::Rpc(RpcFailure::BadNetworkProfileAlias));
         }
-        let network = decode(&raw.network).ok_or(Error::Rpc(RpcFailure::BadNetworkProfileNetwork))?;
+        let network =
+            bee_core::encoding::decode(&raw.network).ok_or(Error::Rpc(RpcFailure::BadNetworkProfileNetwork))?;
         if network == [0; 6] {
             return Err(Error::Rpc(RpcFailure::BadNetworkProfileNetwork));
         }
@@ -284,6 +295,7 @@ impl Profile {
 }
 
 /// 建立设备身份。已存在的身份文件绝不被替换，也不重新生成密钥。
+#[cfg(target_os = "linux")]
 pub fn initialize(profile: &Profile, directory: &Path) -> Result<InitializedDevice> {
     let network = profile.network;
     let directory = checked_directory(directory)?;
@@ -303,6 +315,7 @@ pub fn initialize(profile: &Profile, directory: &Path) -> Result<InitializedDevi
     })
 }
 
+#[cfg(target_os = "linux")]
 pub struct InitializedDevice {
     pub node_id: bee_core::NodeId,
     pub public: [u8; 32],
@@ -315,10 +328,11 @@ pub struct InitializedDevice {
 /// 票据文件不存在时返回 `Ok(None)`。需要可核验票据的入口自己把 `None` 判成错误：`member discovery`
 /// 总是如此，`member join` 只在 profile 声明了受信的私有发现时如此。错误码与 `member join` 保持同一个。
 fn pinned_bootstrap(profile: &Profile, device: &Identity) -> Result<Option<Ticket>> {
-    if !profile.bootstrap_ticket.try_exists()? {
-        return Ok(None);
-    }
-    let pinned = ticket_file(&profile.bootstrap_ticket)?;
+    let pinned = match ticket_file(&profile.bootstrap_ticket) {
+        Ok(ticket) => ticket,
+        Err(Error::Io(error)) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
     if pinned.claims.subject != profile.bootstrap_public || pinned.claims.revoked {
         return Err(Error::Rpc(RpcFailure::JoinBootstrapIdentityMismatch));
     }
@@ -330,6 +344,7 @@ fn pinned_bootstrap(profile: &Profile, device: &Identity) -> Result<Option<Ticke
 }
 
 /// `member join` 写出成员配置的位置。
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy)]
 pub enum JoinTarget<'a> {
     /// 状态目录里的 `member.toml`，旧用法不变。
@@ -340,6 +355,7 @@ pub enum JoinTarget<'a> {
     Path(&'a Path),
 }
 
+#[cfg(target_os = "linux")]
 pub struct TicketJoin<'a> {
     pub ticket_path: &'a Path,
     pub directory: &'a Path,
@@ -351,6 +367,7 @@ pub struct TicketJoin<'a> {
     pub replace: bool,
 }
 
+#[cfg(target_os = "linux")]
 pub struct TicketInstallation {
     pub node_id: bee_core::NodeId,
     pub network_id: bee_core::NetworkId,
@@ -377,6 +394,7 @@ pub struct TicketInstallation {
 /// 的 `node.toml`，`--config-output` 则用操作员给出的绝对路径。显式路径只要求书写即规范、
 /// 文件名可用、直属目录是当前账号所有的真实目录且无组和其他访问；不创建父链、不修改目录
 /// 权限，也不代表打包的服务会自动读取它。
+#[cfg(target_os = "linux")]
 pub fn join_with_ticket(profile: &Profile, output: TicketJoin<'_>) -> Result<TicketInstallation> {
     let TicketJoin {
         ticket_path,
@@ -524,7 +542,7 @@ pub struct DiscoveryFiles {
     pub announce: bool,
 }
 
-/// 建立受信节点私有的 DHT 发现材料：一份 100 字节密钥记录和一份只含钉住 bootstrap 的种子列表。
+/// 建立受信节点私有的 DHT 发现材料：一份 74 字节密钥记录和一份只含钉住 bootstrap 的种子列表。
 ///
 /// 成员只向 profile 钉住的受信 bootstrap 查询；公告是操作员的显式选择，`--announce` 或
 /// profile 里的 `announce = true` 任一为真就允许公告，否则保持关闭。公告之后仍要由成员
@@ -551,31 +569,36 @@ pub fn discovery(profile: &Profile, directory: &Path, announce: bool, import: Op
         pinned_bootstrap(profile, &device)?.ok_or(Error::Rpc(RpcFailure::DiscoveryBootstrapIdentityMismatch))?;
     let secret_file = directory.join("discovery.secret");
     let seeds_file = directory.join("discovery.seeds");
-    let created = if let Some(import) = import {
-        let source = DiscoverySecret::load(import, profile.network)?;
-        if import == secret_file {
-            false
-        } else {
-            source.copy_to(&secret_file).map_err(discovery_secret_error)?;
-            true
-        }
-    } else {
-        drop(DiscoverySecret::create(&secret_file, profile.network).map_err(discovery_secret_error)?);
-        true
-    };
-    if let Err(error) = DiscoverySeeds::create(&seeds_file, profile.network, device.id(), &[ticket]) {
-        let error = match error {
-            Error::Io(error) if error.kind() == ErrorKind::AlreadyExists => {
-                Error::Rpc(RpcFailure::DiscoverySeedsExists)
+    #[cfg(windows)]
+    bee_local_config::discovery::publish_discovery(&directory, profile.network, device.id(), &[ticket], import)?;
+    #[cfg(target_os = "linux")]
+    {
+        let created = if let Some(import) = import {
+            let source = DiscoverySecret::load(import, profile.network)?;
+            if import == secret_file {
+                false
+            } else {
+                source.copy_to(&secret_file).map_err(discovery_secret_error)?;
+                true
             }
-            other => other,
-        };
-        return Err(if created {
-            let cleanup = common::remove_and_sync(&[secret_file.as_path()], &[]);
-            common::publish_cleanup_error(&secret_file, error, cleanup)
         } else {
-            error
-        });
+            drop(DiscoverySecret::create(&secret_file, profile.network).map_err(discovery_secret_error)?);
+            true
+        };
+        if let Err(error) = DiscoverySeeds::create(&seeds_file, profile.network, device.id(), &[ticket]) {
+            let error = match error {
+                Error::Io(error) if error.kind() == ErrorKind::AlreadyExists => {
+                    Error::Rpc(RpcFailure::DiscoverySeedsExists)
+                }
+                other => other,
+            };
+            return Err(if created {
+                let cleanup = common::remove_and_sync(&[secret_file.as_path()], &[]);
+                common::publish_cleanup_error(&secret_file, error, cleanup)
+            } else {
+                error
+            });
+        }
     }
     // 只报告路径和网络，密钥字节从不出现在输出里。
     Ok(DiscoveryFiles {
@@ -587,7 +610,7 @@ pub fn discovery(profile: &Profile, directory: &Path, announce: bool, import: Op
     })
 }
 
-#[cfg(feature = "connectivity")]
+#[cfg(all(feature = "connectivity", target_os = "linux"))]
 fn discovery_secret_error(error: Error) -> Error {
     match error {
         Error::Io(error) if error.kind() == ErrorKind::AlreadyExists => Error::Rpc(RpcFailure::DiscoverySecretExists),
@@ -606,6 +629,7 @@ pub fn discovery(
     Err(Error::Rpc(RpcFailure::ConnectivityFeatureDisabled))
 }
 
+#[cfg(target_os = "linux")]
 fn member_bytes(member: &ConfigValue) -> Result<Vec<u8>> {
     let bad = || Error::Rpc(RpcFailure::JoinConfigInvalid);
     let mut doc = toml_edit::ser::to_document(member).map_err(|_| bad())?;
@@ -678,6 +702,7 @@ fn member_bytes(member: &ConfigValue) -> Result<Vec<u8>> {
 }
 
 /// 新成员配置只建立一次：`O_EXCL`、0600、不跟随符号链接，并且内容与目录一起落盘。
+#[cfg(target_os = "linux")]
 fn write_config(path: &Path, member: &ConfigValue) -> Result<()> {
     let bytes = member_bytes(member)?;
     let parent = path
@@ -714,6 +739,7 @@ fn write_config(path: &Path, member: &ConfigValue) -> Result<()> {
 /// 首次 `member join` 与显式改写的唯一构造点：两条路径写出同一份字段和取值。
 ///
 /// `initialize` 仍写 `true`：恢复与否由 `service/.first-start` 决定，不由这份文档里的开关决定。
+#[cfg(target_os = "linux")]
 fn table<const N: usize>(entries: [(&str, ConfigValue); N]) -> ConfigValue {
     ConfigValue::Table(
         entries
@@ -723,6 +749,7 @@ fn table<const N: usize>(entries: [(&str, ConfigValue); N]) -> ConfigValue {
     )
 }
 
+#[cfg(target_os = "linux")]
 fn member_document(
     profile: &Profile,
     identity_path: &Path,
@@ -777,6 +804,7 @@ fn member_document(
     ConfigValue::Table(entries)
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Debug, thiserror::Error)]
 #[error("JOIN_CONFIG_PREVIOUS_KEPT: {0}")]
 struct PublishedConfigError(#[source] Error);
@@ -792,6 +820,7 @@ struct PublishedConfigError(#[source] Error);
 /// 失败时是否删掉本次备份取决于替换是否已经生效：`rename` 生效后旧文档就不在了，备份是
 /// 唯一的回滚依据，因此即使后面的目录 `fsync` 失败也必须保留它，并按结果未知返回；只有
 /// 替换尚未生效时才清理临时文件和备份。
+#[cfg(target_os = "linux")]
 fn replace_config_file(path: &Path, mut member: ConfigValue, preserve_socket: bool) -> Result<()> {
     let parent = path
         .parent()
@@ -871,7 +900,7 @@ fn replace_config_file(path: &Path, mut member: ConfigValue, preserve_socket: bo
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

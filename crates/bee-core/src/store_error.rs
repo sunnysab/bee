@@ -109,6 +109,10 @@ pub enum StoreError {
     AuthorizationGenerationExhausted,
     #[error("discovery secret has not been published")]
     DiscoverySecretUnpublished,
+    #[error("discovery cleanup failed: an empty file may remain")]
+    DiscoveryFileRetained,
+    #[error("discovery cleanup failed: file contents may remain; check the protected directory before retrying")]
+    DiscoveryCleanupUnknown,
     #[error("discovery seeds are corrupt")]
     CorruptDiscoverySeeds,
     #[error("discovery seeds context mismatch")]

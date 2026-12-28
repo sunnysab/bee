@@ -1,4 +1,5 @@
 //! Windows 成员包的受保护文件读取。
+pub(crate) use super::address::*;
 use bee_core::{
     Error, Result, RpcFailure,
     membership::{TICKET_LEN, Ticket},

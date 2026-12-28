@@ -121,6 +121,15 @@ if ($LASTEXITCODE -ne 0) { throw '身份创建失败' }
 $identity.public
 ```
 
+如需准备私有 DHT 发现材料，先取得可信网络 profile。它必须声明 `dht_bootstrap`，且 `bootstrap.ticket_file` 须指向本机可验证的引导节点票据。profile、票据和导入的密钥均使用受保护的本地绝对路径。已有共享密钥时执行：
+
+```powershell
+& $bee member discovery --json --secret "$device\shared.secret" "$device\network.toml" $device
+if ($LASTEXITCODE -ne 0) { throw '发现材料准备失败' }
+```
+
+仅在首次生成共享密钥时省略 `--secret` 及其参数。确认输出 `discovery_ready` 并核对 `network`。命令在 `$device` 下创建 `discovery.secret` 和 `discovery.seeds`，不覆盖已有文件。`--announce` 或 profile 中的 `announce = true` 表示允许公告；此命令不启动 DHT，也不修改运行配置。
+
 只把 `public` 交给 Linux 管理员。通过可信渠道取得对应的离线成员包，独立核对网络和 Authority。将 `$source` 指向仅可信账号可访问的已解包目录。普通复制或解压可能丢失受保护的 DACL。以下命令复用 Bee 创建的目录和身份文件的访问权限，在创建目标时设置 `OWNER RIGHTS`，不会复制私钥或覆盖已有文件。
 
 ```powershell

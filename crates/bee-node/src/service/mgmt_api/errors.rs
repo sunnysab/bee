@@ -300,7 +300,9 @@ fn domain_category(failure: &Error) -> RpcFailure {
             bee_core::StoreError::AuthorizationStoreFormatIncompatible => RpcFailure::Unsupported,
             bee_core::StoreError::AuthorizationStoreContext => RpcFailure::Conflict,
             bee_core::StoreError::AuthorizationGenerationExhausted => RpcFailure::ResourceExhausted,
-            bee_core::StoreError::DiscoverySecretUnpublished => RpcFailure::ManagementUnavailable,
+            bee_core::StoreError::DiscoverySecretUnpublished
+            | bee_core::StoreError::DiscoveryFileRetained
+            | bee_core::StoreError::DiscoveryCleanupUnknown => RpcFailure::ManagementUnavailable,
             bee_core::StoreError::CorruptDiscoverySeeds => RpcFailure::ManagementUnavailable,
             bee_core::StoreError::DiscoverySeedsContext => RpcFailure::Conflict,
             bee_core::StoreError::DiscoverySecretLocked => RpcFailure::Conflict,

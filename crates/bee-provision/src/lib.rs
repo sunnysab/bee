@@ -1,5 +1,8 @@
 //! 离线建网、成员签发、验包与设备入网。
 
+#[cfg(any(target_os = "linux", windows))]
+#[path = "device/address.rs"]
+mod address;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[path = "device/unix.rs"]
 mod device;
@@ -12,7 +15,7 @@ pub mod hostconfig;
 pub mod identity;
 #[cfg(target_os = "linux")]
 mod network;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod onboarding;
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 mod package;
