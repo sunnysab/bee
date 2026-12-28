@@ -286,6 +286,7 @@ pub(super) fn decode<'a>(
     let mut set = PolicySet::default();
     scopes(raw, &mut set, clear, source)?;
     set.root = raw.governance_root.take().map(|v| v.0);
+    set.declaration_versions = raw.declaration_versions;
     for (name, op) in std::mem::take(&mut raw.policy_versions) {
         set.versions.insert(name, OpId::from_bytes(op.0));
     }
@@ -508,6 +509,9 @@ pub(super) fn decode<'a>(
 pub(super) fn export(doc: &mut DocumentMut, set: &PolicySet) -> Result<()> {
     if let Some(root) = set.root {
         doc["governance_root"] = value(hex(&root));
+    }
+    if set.declaration_versions {
+        doc["declaration_versions"] = value(true);
     }
     if !set.versions.is_empty() {
         let mut versions = Table::new();

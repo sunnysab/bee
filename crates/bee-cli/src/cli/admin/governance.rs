@@ -527,10 +527,17 @@ impl Capability {
     }
 }
 
-pub(super) fn write_network(signed: Signed, desired: &bee_core::network_config::NetworkConfig) -> anyhow::Result<()> {
+pub(super) fn write_network(
+    signed: Signed,
+    desired: &bee_core::network_config::NetworkConfig,
+    expected_head: Option<CommitId>,
+) -> anyhow::Result<()> {
     let (client, signing) = signed.connect()?;
     let client = &client;
     let (plan, view) = client.plan(desired)?;
+    if expected_head.is_some_and(|id| id != view.head_id) {
+        return Err(CliError::precondition("STALE_VERSION").into());
+    }
     if plan.actions.is_empty() {
         if !client.json {
             super::display::network_apply(&plan.summary, &[])?;

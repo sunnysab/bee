@@ -152,6 +152,8 @@ struct RawNetwork {
     #[serde(rename = "access_file")]
     _access_file: Option<String>,
     governance_root: Option<Hex<32>>,
+    #[serde(default)]
+    declaration_versions: bool,
     firewall_scope: Option<policies::RawScope>,
     peering_access_scope: Option<policies::RawScope>,
     peering_discovery_scope: Option<policies::RawScope>,
@@ -797,6 +799,27 @@ pub fn export_declarations(
     realm: Option<RealmId>,
 ) -> Result<String> {
     let c = read_declarations(&view, network, epoch)?;
+    render_declarations(c, network, epoch, realm)
+}
+
+/// 仅用于向更高纪元的新空链重建，保留治理根、业务对象和空链并发条件。
+pub fn export_for_rotation(
+    view: Declarations<'_>,
+    network: NetworkId,
+    epoch: u64,
+    target: u64,
+    realm: Option<RealmId>,
+) -> Result<String> {
+    if target <= epoch {
+        return Err(Error::Invalid("MANAGEMENT_EPOCH_NOT_ADVANCED"));
+    }
+    let mut c = read_declarations(&view, network, epoch)?;
+    c.policies.versions.clear();
+    c.policies.removed_access.clear();
+    render_declarations(c, network, target, realm)
+}
+
+fn render_declarations(c: NetworkConfig, network: NetworkId, epoch: u64, realm: Option<RealmId>) -> Result<String> {
     let mut doc = DocumentMut::new();
     doc["network"] = value(hex(&network));
     doc["epoch"] = unsigned(epoch);

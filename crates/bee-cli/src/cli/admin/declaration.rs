@@ -29,6 +29,9 @@ pub(super) enum Declaration {
     /// 逐项签署并应用网络声明。
     Apply {
         file: PathBuf,
+        /// 预览时的治理头 ID；无声明版本的手写文件及旧导出必须提供。
+        #[arg(long, value_name="HEX", value_parser=super::operations::checkpoint)]
+        expected_head: Option<bee::CommitId>,
         #[command(flatten)]
         options: SigningArgs,
     },
@@ -101,6 +104,20 @@ fn write_pair(dir: &Path, (network, access): (String, String)) -> anyhow::Result
 }
 impl Declaration {
     pub(super) fn run(self, connection: Connection) -> anyhow::Result<()> {
+        self.execute(connection).map_err(|error| {
+            if let Some(CliError::Core(source)) = error.downcast_ref::<CliError>()
+                && matches!(
+                    source.as_ref(),
+                    bee_core::Error::Invalid("NETWORK_CONFIG_STALE_POLICY" | "NETWORK_CONFIG_INCOMPLETE_EXPORT")
+                )
+            {
+                return error.context("；请从新版节点重新导出声明，合并预期修改后再预览。");
+            }
+            error
+        })
+    }
+
+    fn execute(self, connection: Connection) -> anyhow::Result<()> {
         match self {
             Declaration::Migrate { file, output_dir } => {
                 let files = network_config::migrate(&file, "access.toml").map_err(declaration_error)?;
@@ -144,13 +161,24 @@ impl Declaration {
                 let (plan, view) = client.plan(&desired)?;
                 if !client.json {
                     display::network_plan(&mut io::stdout().lock(), &plan.summary)?;
+                    writeln!(io::stdout().lock(), "预览治理头：--expected-head {}", view.head_id)?;
                     return Ok(());
                 }
                 client.output(&json!({"view":view,"summary":plan.summary,"actions":plan.actions.into_iter().map(ActionDto::from).collect::<Vec<_>>()}))
             }
-            Declaration::Apply { file, options } => {
+            Declaration::Apply {
+                file,
+                options,
+                expected_head,
+            } => {
                 let desired = network_config::load(&file).map_err(declaration_error)?;
-                governance::write_network(Signed { connection, options }, &desired)
+                if !desired.policies.declaration_versions && expected_head.is_none() {
+                    return Err(CliError::precondition(
+                        "NETWORK_CONFIG_HEAD_REQUIRED：请先执行 plan，核对变更后提供 --expected-head",
+                    )
+                    .into());
+                }
+                governance::write_network(Signed { connection, options }, &desired, expected_head)
             }
         }
     }

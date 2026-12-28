@@ -82,6 +82,23 @@ fn apply_actions(state: &mut State, root: &Identity, actions: &[Action], at: u64
     }
 }
 
+fn expected_versions(state: &State) -> BTreeMap<String, OpId> {
+    let mut versions = BTreeMap::new();
+    for commit in state.retained_commits() {
+        let key = match &commit.op.action {
+            Action::AddMember(m) => format!("members:{}", hex(&m.node)),
+            Action::SetIpPool(p) => format!("ip_pools:{}", p.pool),
+            Action::ReserveAddress(c) => format!("ip_reservations:{}", c.claim),
+            Action::SetGuestPolicy(p) => format!("guest_policies:{}", p.resource),
+            Action::SetConnectivityPolicy(p) => format!("connectivity_policies:{}", hex(&p.node)),
+            Action::SetDnsAlias { name, .. } => format!("dns_aliases:{name}"),
+            _ => continue,
+        };
+        versions.insert(key, commit.op.id().unwrap());
+    }
+    versions
+}
+
 #[test]
 fn export_parse_and_plan_are_stable_after_compaction() {
     let root = Identity::generate().unwrap();
@@ -125,6 +142,7 @@ fn export_parse_and_plan_are_stable_after_compaction() {
     assert!(state.member(&NODE, 30).is_none());
     assert!(state.connectivity_policy(&POLICY_ONLY, 30).is_none());
     let exported = export_network_toml(&state, NETWORK, EPOCH, Some(REALM)).unwrap();
+    let versions = expected_versions(&state);
     let snapshot = state.compact(&root).unwrap();
     assert!(state.commits().is_empty());
     let mut restored = State::new(NETWORK, root.public(), EPOCH).unwrap();
@@ -148,6 +166,8 @@ fn export_parse_and_plan_are_stable_after_compaction() {
             policies: {
                 let mut policies = bee_core::network_config::PolicySet::default();
                 policies.root = Some(root.public());
+                policies.declaration_versions = true;
+                policies.versions = versions;
                 for section in [
                     "firewall",
                     "peering_access",
@@ -436,6 +456,7 @@ fn salvaged_export_of_a_latched_state_is_byte_identical_to_a_live_export() {
     let desired = parse_text(&full_toml());
     let plan = plan_network_changes(&desired, &state).unwrap();
     apply_actions(&mut state, &root, &plan.actions, 10);
+    let versions = expected_versions(&state);
     let live = export_network_toml(&state, NETWORK, EPOCH, Some(REALM)).unwrap();
     // The live accessors all refuse once latched; the salvage view must still reproduce the
     // exact bytes, because the new epoch is rebuilt from them.
@@ -454,6 +475,8 @@ fn salvaged_export_of_a_latched_state_is_byte_identical_to_a_live_export() {
             policies: {
                 let mut policies = bee_core::network_config::PolicySet::default();
                 policies.root = Some(root.public());
+                policies.declaration_versions = true;
+                policies.versions = versions;
                 for section in [
                     "firewall",
                     "peering_access",

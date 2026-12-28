@@ -114,7 +114,14 @@ bee admin governance epoch-export /var/lib/bee/state/management.state \
 
 这一步是安全的，随时可跑：它只读双槽并挑选 generation 较新的那一份，不改任何字节。**锁死的链也能导出**，因为导出走的是跳过 `unavailable` 拦截的抢救视图，而线上 `network.export` 在锁死时一定拒绝。
 
-导出的 TOML 就是重建的输入，格式与 `network.export` 完全相同。
+此文件保留旧链的操作版本，作为核对依据，不能只改 `epoch` 后应用。在移除旧状态之前，再为选定的更高纪元导出重建副本，保留第一份文件：
+
+```bash
+bee admin governance epoch-export /var/lib/bee/state/management.state \
+  --realm <REALM> --for-epoch <NEW> --output /root/epoch-<OLD>/rebuild.toml
+```
+
+核对网络、治理根、地址域和业务声明。副本保留业务规则和空链版本条件，不沿用旧链操作 ID 和已删除访问规则的水位。命令不修改存储，也不执行换代。
 
 ### 4. 每台备份并校验
 
@@ -219,21 +226,15 @@ initialize     = true       # ← 首次启动新区块链时必须为 true
 
 ### 7. 重建治理
 
-先从某个成员启动，拿到管理 socket，再按导出的 TOML 提交：
+在新纪元启动首个成员，确认管理入口对应正确网络且治理链为空。使用第 3 步生成的 `rebuild.toml`，不要改写旧链导出。核对预览和目标纪元，以本次预览的 `view.head_id` 约束首次写入：
 
 ```bash
-bee admin network plan /root/epoch-<OLD>/network.toml
-bee admin network apply /root/epoch-<OLD>/network.toml \
-  --signer <ROOT_IDENTITY> --admin-key <ROOT_IDENTITY> --wait
+bee admin network plan /root/epoch-<OLD>/rebuild.toml --admin-key <ROOT_IDENTITY> --json
+bee admin network apply /root/epoch-<OLD>/rebuild.toml \
+  --expected-head <HEAD_ID> --admin-key <ROOT_IDENTITY> --wait-materialized
 ```
 
-导出文件里的 `epoch` 是**旧值**，这是刻意的：它是旧链的事实记录。新区块链的 `state.epoch()` 是 `<NEW>`，直接提交会以 `NETWORK_CONFIG_CONTEXT_MISMATCH` 拒绝（比较在 `plan_network_declarations` 里，`desired.epoch != current.epoch`）。提交前只改这一个字段：
-
-```bash
-sed -i 's/^epoch = .*/epoch = <NEW>/' /root/epoch-<OLD>/network.toml
-```
-
-`network` 与 `realm` 不要动。改 epoch 是操作者的显式决定，不是工具替你做的。
+若新链已经发生写入，停止套用空链副本。重新导出当前声明并合并未执行项，不要删掉版本字段重试。
 
 重建顺序受依赖约束：`network apply` 会按成员的依赖顺序排列 action，但**授权仍是逐条治理判断**。`apply` 不是原子操作，中途失败会打印已提交的 OpId，重跑前先核对 head。
 

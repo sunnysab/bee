@@ -6,6 +6,8 @@ pub struct PolicySet {
     pub root: Option<[u8; 32]>,
     /// 未列入的节只更新给定行；完整范围内缺项才撤销。
     pub complete: BTreeMap<&'static str, PolicyScope>,
+    /// 版本表是否也覆盖普通声明，包括导出时为空的集合。
+    pub declaration_versions: bool,
     pub versions: BTreeMap<String, OpId>,
     /// 已移除规则仍约束重建时的所属关系和最低版本。
     pub removed_access: BTreeMap<RuleId, (PeeringRelationId, u64)>,
@@ -79,7 +81,7 @@ fn relation(action: &Action) -> Option<PeeringRelationId> {
 impl PolicySet {
     // 空导出也有治理根。只有未绑定根且没有版本记录的手写声明按当前视图规划。
     pub(super) fn has_baseline(&self) -> bool {
-        self.root.is_some() || !self.versions.is_empty()
+        self.root.is_some() || self.declaration_versions || !self.versions.is_empty()
     }
 
     pub(super) fn check_rule_versions(&self, section: &str, current: &BTreeMap<RuleId, OpId>) -> Result<()> {
@@ -187,6 +189,8 @@ impl PolicySet {
     pub(super) fn read(view: &Declarations<'_>) -> Result<Self> {
         let mut set = Self {
             root: Some(view.governance_root()),
+            declaration_versions: true,
+            versions: view.declaration_versions(),
             ..Default::default()
         };
         for (rule, op) in view.rules() {

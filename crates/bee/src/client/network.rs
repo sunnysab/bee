@@ -24,7 +24,7 @@ impl NetworkExport {
     /// 导出页与规则并发条件来自同一治理头，不进行第二次列表查询。
     pub fn plan(&self, desired: &NetworkConfig) -> bee_core::Result<bee_core::network_config::NetworkPlan> {
         let current = bee_local_config::network_config::parse(self.toml.as_bytes())?;
-        if current.policies.root.is_none() {
+        if current.policies.root.is_none() || !current.policies.declaration_versions {
             return Err(Error::Invalid("NETWORK_CONFIG_INCOMPLETE_EXPORT"));
         }
         let versions =

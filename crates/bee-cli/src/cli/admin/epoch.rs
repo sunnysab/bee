@@ -23,6 +23,9 @@ pub(super) enum Offline {
         realm: Option<bee_core::management::RealmId>,
         #[arg(long)]
         output: Option<PathBuf>,
+        /// 为更高纪元的新空链导出重建副本，不继承旧链操作版本。
+        #[arg(long, value_name = "N")]
+        for_epoch: Option<u64>,
     },
     /// 列出轮换将移除的文件。
     #[command(name = "epoch-plan")]
@@ -78,7 +81,9 @@ impl Offline {
                 state_file,
                 realm,
                 output,
+                for_epoch,
             } => export(&Options {
+                epoch: for_epoch,
                 state_file,
                 realm,
                 output,
@@ -126,8 +131,16 @@ fn inspect(options: &Options) -> Result<()> {
 }
 
 fn export(options: &Options) -> Result<()> {
-    let text = epoch::salvage_toml(&options.state_file, options.realm)?;
-    let inspection = epoch::inspect(&options.state_file)?;
+    let (text, epoch) = match options.epoch {
+        Some(target) => (
+            epoch::rotation_toml(&options.state_file, options.realm, target)?,
+            target,
+        ),
+        None => (
+            epoch::salvage_toml(&options.state_file, options.realm)?,
+            epoch::inspect(&options.state_file)?.context.epoch,
+        ),
+    };
     if let Some(path) = &options.output {
         let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
         #[cfg(unix)]
@@ -139,16 +152,12 @@ fn export(options: &Options) -> Result<()> {
         file.sync_all()?;
         return emit(
             options,
-            &json!({"output":path.to_string_lossy(),"epoch":inspection.context.epoch.to_string()}),
+            &json!({"output":path.to_string_lossy(),"epoch":epoch.to_string()}),
             &format!("已导出到 {}\n", path.display()),
         );
     }
     if options.json {
-        return emit(
-            options,
-            &json!({"toml":text,"epoch":inspection.context.epoch.to_string()}),
-            "",
-        );
+        return emit(options, &json!({"toml":text,"epoch":epoch.to_string()}), "");
     }
     write!(std::io::stdout().lock(), "{text}")?;
     Ok(())

@@ -145,6 +145,12 @@ pub fn salvage_toml(state_file: &Path, realm: Option<RealmId>) -> Result<String>
     network_config::export_declarations(state.salvage(), context.network, context.epoch, realm)
 }
 
+/// 只读生成换代副本，不修改旧存储，也不复用旧链操作 ID。
+pub fn rotation_toml(state_file: &Path, realm: Option<RealmId>, target: u64) -> Result<String> {
+    let (state, context) = Store::open_read_only(state_file)?;
+    network_config::export_for_rotation(state.salvage(), context.network, context.epoch, target, realm)
+}
+
 /// The `[management]` fields a rotated member must carry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rotation {

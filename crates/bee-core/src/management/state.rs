@@ -2177,6 +2177,56 @@ impl Declarations<'_> {
         self.state.epoch()
     }
 
+    /// 声明的并发条件只覆盖当前可导出的记录，不包含运行租约和自动固定地址。
+    pub(crate) fn declaration_versions(&self) -> BTreeMap<String, OpId> {
+        use crate::encoding::hex;
+        let state = self.state;
+        let mut versions = BTreeMap::new();
+        if let Some((_, op)) = state.node_default {
+            versions.insert("node_default".into(), op);
+        }
+        if let Some((_, op)) = &state.dns.domain {
+            versions.insert("dns_domain".into(), *op);
+        }
+        for (owner, op) in &state.dns.versions {
+            if state.dns.name(*owner).is_some() {
+                let key = match owner {
+                    NameOwner::Node(id) => format!("node_names:{}", hex(id)),
+                    NameOwner::Service(id) => format!("service_names:{}", hex(id)),
+                };
+                versions.insert(key, *op);
+            }
+        }
+        for name in state.dns.aliases.keys() {
+            versions.insert(format!("dns_aliases:{name}"), state.dns.alias_versions[name]);
+        }
+        for member in self.members() {
+            versions.insert(format!("members:{}", hex(&member.node)), state.members[&member.node].op);
+        }
+        for (id, entry) in &state.pools {
+            versions.insert(format!("ip_pools:{id}"), entry.op);
+        }
+        for claim in self.claims().filter(|claim| claim.kind == AddressClaimKind::Static) {
+            versions.insert(
+                format!("ip_reservations:{}", claim.claim),
+                state.claims[&claim.claim].op,
+            );
+        }
+        for guest in self.guest_addresses() {
+            versions.insert(
+                format!("guest_addresses:{}", guest.claim),
+                state.guest_addresses[&guest.claim].op,
+            );
+        }
+        for (id, entry) in &state.guests {
+            versions.insert(format!("guest_policies:{id}"), entry.op);
+        }
+        for (node, entry) in &state.connectivity {
+            versions.insert(format!("connectivity_policies:{}", hex(node)), entry.op);
+        }
+        versions
+    }
+
     pub fn members(&self) -> impl Iterator<Item = &AddMember> {
         self.state
             .members

@@ -326,7 +326,7 @@ pub(super) enum Rejoin {
     },
 }
 
-fn checkpoint(value: &str) -> Result<bee::CommitId> {
+pub(super) fn checkpoint(value: &str) -> Result<bee::CommitId> {
     decode::<32>(value).map(bee::CommitId::from_bytes).map_err(|_| bad())
 }
 fn rejoin_id(value: &str) -> Result<[u8; 16]> {

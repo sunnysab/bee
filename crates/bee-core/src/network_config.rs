@@ -845,6 +845,33 @@ pub fn plan_network_declarations(
         guest_policies,
         connectivity_policies
     );
+    let manages_declarations = desired.node_default.is_some()
+        || desired.dns_domain.is_some()
+        || managed.iter().any(|s| !matches!(*s, "acl" | "packet_acl"));
+    if manages_declarations && desired.policies.has_baseline() {
+        if !desired.policies.declaration_versions {
+            return Err(Error::Invalid("NETWORK_CONFIG_INCOMPLETE_EXPORT"));
+        }
+        let baseline = &desired.policies.versions;
+        let live = &current.policies.versions;
+        let changed = |key: &str| baseline.get(key) != live.get(key);
+        // 完整集合同时检查导出后新增和消失的键。地址池不支持删除，只约束列出的池。
+        let managed_key = |key: &str| match key.split_once(':') {
+            Some(("acl" | "packet_acl" | "ip_pools", _)) => false,
+            Some((section, _)) => managed.contains(section),
+            None => false,
+        };
+        if desired.node_default.is_some() && changed("node_default")
+            || desired.dns_domain.is_some() && changed("dns_domain")
+            || desired.ip_pools.keys().any(|id| changed(&format!("ip_pools:{id}")))
+            || baseline
+                .keys()
+                .chain(live.keys())
+                .any(|key| managed_key(key) && changed(key))
+        {
+            return Err(Error::Invalid("NETWORK_CONFIG_STALE_POLICY"));
+        }
+    }
     if effective.node_names.keys().any(|node| {
         !effective.members.contains_key(node)
             && !effective.guest_addresses.values().any(|guest| {
