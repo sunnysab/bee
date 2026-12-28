@@ -1,3 +1,10 @@
+bee (0.7.0) UNRELEASED; urgency=medium
+
+  * 从 0.6.x 升级前停止成员，按升级说明离线迁移旧 Peering 控制文件，核对凭据后手动启动。
+  * 更新成员包、双栈发现、声明式治理、目标诊断及多实例回包选路。
+
+ -- Bee Mesh contributors <i@sunnysab.cn>  Mon, 28 Dec 2026 11:25:00 +0800
+
 bee (0.6.6) unstable; urgency=high
 
   * 恢复受管网络的服务发布与策略写入权限检查，治理状态不可用时拒绝写入。

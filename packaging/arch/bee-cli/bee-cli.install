@@ -62,11 +62,24 @@ post_install() {
     echo '  sudo systemctl enable --now bee@实例名.service'
 }
 
+# .install 返回非零不能可靠中止事务；需要硬性检查时须预装事务前钩子。
+pre_upgrade() {
+    if [[ $(vercmp "$2" 0.7.0) == -1 ]]; then
+        echo 'bee-cli: 请先停止旧实例并离线核对 peering-control。本次升级不会自动重启实例。' >&2
+    fi
+}
+
 post_upgrade() {
     prepare_member || return 1
     if [[ -d /run/systemd/system ]]; then
         systemctl daemon-reload || return 1
         enable_dns_units || return 1
+        local comparison
+        comparison=$(vercmp "$2" 0.7.0) || return 1
+        if [[ $comparison == -1 ]]; then
+            echo 'bee-cli: 程序已替换，运行中的旧进程未更新。请停止旧实例，按 packaging/README.md 核对 peering-control 后手动启动。' >&2
+            return 0
+        fi
         if ! systemctl try-restart 'bee@*.service'; then
             printf 'bee-cli: 重启正在运行的成员实例失败，请检查 systemctl status 与 journalctl。\n' >&2
             return 1

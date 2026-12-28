@@ -1,10 +1,9 @@
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('stop', 'start', 'uninstall')]
+    [ValidateSet('check', 'uninstall')]
     [string]$Action,
     [Parameter(Mandatory = $true)]
-    [string]$Exe,
-    [string]$StateFile
+    [string]$Exe
 )
 
 $ErrorActionPreference = 'Stop'
@@ -12,7 +11,7 @@ $exePath = [IO.Path]::GetFullPath($Exe).ToLowerInvariant()
 $prefix = '"' + $exePath + '"'
 
 function Get-BeeServices {
-    Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Where-Object {
+    Get-CimInstance Win32_Service -ErrorAction Stop | Where-Object {
         $_.Name -like 'Bee-*' -and $_.PathName -and $_.PathName.ToLowerInvariant().StartsWith($prefix)
     }
 }
@@ -28,36 +27,11 @@ function Wait-Stopped([string]$Name) {
 }
 
 switch ($Action) {
-    'stop' {
-        $running = @()
+    'check' {
         foreach ($service in Get-BeeServices) {
-            $status = (Get-Service -Name $service.Name -ErrorAction Stop).Status
-            if ($status -ne 'Stopped') {
-                $running += $service.Name
-                Stop-Service -Name $service.Name -ErrorAction Stop
-                Wait-Stopped $service.Name
+            if ($service.State -ne 'Stopped') {
+                throw "Stop $($service.Name) and check peering-control before upgrading."
             }
-        }
-        if ($StateFile) {
-            Set-Content -LiteralPath $StateFile -Value $running -Encoding ASCII
-        }
-    }
-    'start' {
-        if (-not $StateFile -or -not (Test-Path -LiteralPath $StateFile)) { exit 0 }
-        $errors = @()
-        foreach ($name in Get-Content -LiteralPath $StateFile) {
-            if (-not $name) { continue }
-            if (Get-Service -Name $name -ErrorAction SilentlyContinue) {
-                try {
-                    Start-Service -Name $name -ErrorAction Stop
-                } catch {
-                    $errors += "$name`: $($_.Exception.Message)"
-                }
-            }
-        }
-        Remove-Item -LiteralPath $StateFile -Force -ErrorAction SilentlyContinue
-        if ($errors.Count -gt 0) {
-            throw ($errors -join '; ')
         }
     }
     'uninstall' {

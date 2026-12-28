@@ -2,6 +2,20 @@
 
 本文件记录面向用户的变更，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。更早的打包记录见 [packaging/debian/changelog](packaging/debian/changelog)。
 
+## 0.7.0（未发布）
+
+### 升级前必读
+
+- 先按[软件包升级说明](packaging/README.md)停止相关服务。Arch 若需在替换前强制检查，必须预先安装事务钩子。先保留原有材料，不要直接用新程序重启旧实例。
+- 按[跨网控制文件迁移说明](docs/peering.md)将旧文件转换到新位置。v2 需要按原监听顺序指定地址族。需要重签的凭据不能直接沿用，请确认签发服务可用并安排重新安装。同步更新通信双方和管理客户端；关系 DHT 绑定已区分 IPv4、IPv6。
+- 旧成员包请由管理员重新签发，见[设备接入](docs/node-provisioning.md)。已安装成员不需要重新生成身份。多实例请核对[策略路由优先级](docs/member-daemon.md)。
+
+### 使用变化
+
+- 使用 `bee network invite`、`bee join`、`bee up`、`bee status` 接入；`bee doctor --target` 区分本侧策略、凭据、路径和未知的远端状态。
+- 支持分文件声明与受管范围预览。治理等待未确认提交退出 4，已提交但等待未完成退出 5；请按原操作 ID 查询，不要重新提交。见[管理接口](docs/management-api.md)。
+- 改进双栈发现、中继切换和跨网首包等待，修正 Linux 多网络成员的回程选表。
+
 ## [0.6.6](https://github.com/sunnysab/bee/releases/tag/v0.6.6) - 2026-12-27
 
 ### 安全修复

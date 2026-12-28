@@ -1,0 +1,10 @@
+[Trigger]
+Operation = Upgrade
+Type = Package
+Target = bee-cli
+
+[Action]
+Description = Checking that Bee instances are stopped before upgrading to 0.7
+When = PreTransaction
+Exec = /usr/local/libexec/check-bee-stopped
+AbortOnFail

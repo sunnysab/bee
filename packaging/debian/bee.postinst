@@ -16,11 +16,12 @@ if [ "$1" = configure ]; then
                 exit 1
             fi
         done
-        if [ -n "${2:-}" ] && ! systemctl try-restart 'bee@*.service'; then
+        if [ -n "${2:-}" ] && dpkg --compare-versions "$2" lt 0.7.0; then
+            echo 'Bee 已升级。请按 packaging/README.md 核对 peering-control 后手动启动原实例。'
+        elif [ -n "${2:-}" ] && ! systemctl try-restart 'bee@*.service'; then
             echo 'bee: 重启正在运行的成员实例失败，请检查 systemctl status 与 journalctl。' >&2
             exit 1
-        fi
-        if [ -n "${2:-}" ]; then
+        elif [ -n "${2:-}" ]; then
             echo 'Bee 已升级，已尝试重启运行中的 bee@*.service 实例。'
         fi
     elif [ -n "${2:-}" ]; then

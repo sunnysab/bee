@@ -1,0 +1,9 @@
+#!/usr/bin/bash
+set -euo pipefail
+
+[[ -d /run/systemd/system ]] || exit 0
+units=$(systemctl list-units --no-legend --no-pager --state=active,activating,reloading,deactivating 'bee@*.service')
+if [[ -n $units ]]; then
+    echo 'bee-cli: 升级前请停止所有 bee@ 实例，并按 packaging/README.md 核对 peering-control、离线迁移旧文件。' >&2
+    exit 1
+fi

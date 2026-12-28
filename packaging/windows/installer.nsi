@@ -51,17 +51,20 @@ FunctionEnd
 
 Section "${PRODUCT}"
   !ifndef APIARY
-    ; 升级前只停止指向当前安装目录的本产品服务，并记录需要恢复的实例。
+    ; 旧版服务可能无法用新程序重启。只检查，不代管理员停止服务。
     InitPluginsDir
-    SetOutPath "$PLUGINSDIR"
-    File "bee-services.ps1"
-    nsExec::ExecToStack 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\bee-services.ps1" stop "$INSTDIR\${EXE}" "$PLUGINSDIR\running-services.txt"'
-    Pop $0
-    Pop $1
-    ${If} $0 != "0"
-      MessageBox MB_ICONSTOP|MB_OK "无法停止正在运行的 Bee 服务：$1" /SD IDOK
-      SetErrorLevel 1
-      Abort
+    ${If} ${FileExists} "$INSTDIR\${EXE}"
+      SetOutPath "$PLUGINSDIR"
+      File "bee-services.ps1"
+      nsExec::ExecToStack 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\bee-services.ps1" check "$INSTDIR\${EXE}"'
+      Pop $0
+      Pop $1
+      ${If} $0 != "0"
+        DetailPrint "Bee service check failed: $1"
+        MessageBox MB_ICONSTOP|MB_OK "无法确认 Bee 服务已停止。请先停止实例并核对 peering-control：$1" /SD IDOK
+        SetErrorLevel 1
+        Abort
+      ${EndIf}
     ${EndIf}
   !endif
   ClearErrors
@@ -73,6 +76,8 @@ Section "${PRODUCT}"
   File "..\..\LICENSE"
   IfErrors failed
   !ifndef APIARY
+    File "..\..\scripts\migrate-peering-control.py"
+    IfErrors failed
     File "${INPUT_DIR}\THIRD-PARTY"
     IfErrors failed
   !endif
@@ -89,16 +94,6 @@ Section "${PRODUCT}"
     CreateShortcut "$SMPROGRAMS\Apiary.lnk" "$INSTDIR\${EXE}"
   !endif
   IfErrors failed
-  !ifndef APIARY
-    ; 替换完成后恢复升级前正在运行的实例；启动失败不回滚已写入的程序文件。
-    nsExec::ExecToStack 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\bee-services.ps1" start "$INSTDIR\${EXE}" "$PLUGINSDIR\running-services.txt"'
-    Pop $2
-    Pop $3
-    ${If} $2 != "0"
-      MessageBox MB_ICONEXCLAMATION|MB_OK "Bee 程序已更新，但部分服务未能重新启动：$3" /SD IDOK
-      DetailPrint "service restart failed: $3"
-    ${EndIf}
-  !endif
   Goto done
   failed:
     MessageBox MB_ICONSTOP|MB_OK "安装失败，请关闭 ${PRODUCT} 并检查目录权限。" /SD IDOK
@@ -143,6 +138,9 @@ Section "Uninstall"
   Delete "$INSTDIR\LICENSE"
   IfErrors cleanup_failed
   !ifndef APIARY
+    IfFileExists "$INSTDIR\migrate-peering-control.py" 0 +3
+    Delete "$INSTDIR\migrate-peering-control.py"
+    IfErrors cleanup_failed
     IfFileExists "$INSTDIR\THIRD-PARTY" 0 +3
     Delete "$INSTDIR\THIRD-PARTY"
     IfErrors cleanup_failed

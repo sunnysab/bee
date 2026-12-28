@@ -1,0 +1,16 @@
+#!/bin/bash
+set -euo pipefail
+
+# preinst 尚不能使用新包中的程序，也不能信任成员账户可写的配置。
+if [[ $1 == upgrade && -d /run/systemd/system ]] && dpkg --compare-versions "$2" lt 0.7.0; then
+    if ! units=$(systemctl list-units --no-legend --no-pager --state=active,activating,reloading,deactivating 'bee@*.service'); then
+        echo 'bee: 无法确认旧实例已停止，取消升级。' >&2
+        exit 1
+    fi
+    if [[ -n $units ]]; then
+        echo 'bee: 升级前请停止所有 bee@ 实例，并按 packaging/README.md 核对 peering-control、离线迁移旧文件。' >&2
+        exit 1
+    fi
+fi
+
+#DEBHELPER#

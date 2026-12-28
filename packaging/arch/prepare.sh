@@ -43,6 +43,7 @@ copy_source "$repo/packaging/systemd/bee-dns@.service"     "$here/bee-cli/bee-dn
 copy_source "$repo/packaging/sysusers/bee.conf"           "$here/bee-cli/bee.sysusers"
 copy_source "$repo/packaging/tmpfiles/bee-cli.conf"       "$here/bee-cli/bee-cli.conf"
 copy_source "$repo/LICENSE"                               "$here/bee-cli/LICENSE"
+copy_source "$repo/scripts/migrate-peering-control.py"     "$here/bee-cli/migrate-peering-control.py"
 python3 "$repo/packaging/notices.py" > "$here/bee-cli/THIRD-PARTY"
 
 x86_64_bee=$target_dir/release/bee
@@ -54,7 +55,7 @@ fi
 install -Dm755 -- "$x86_64_bee" "$here/bee-cli/bee"
 (
     cd "$here/bee-cli"
-    inputs=(bee bee@.service bee-dns@.service bee.sysusers bee-cli.conf LICENSE THIRD-PARTY)
+    inputs=(bee bee@.service bee-dns@.service bee.sysusers bee-cli.conf LICENSE THIRD-PARTY migrate-peering-control.py)
     if [[ -x $aarch64_bee ]]; then
         install -m755 -- "$aarch64_bee" bee-aarch64
         inputs+=(bee-aarch64)

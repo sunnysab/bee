@@ -8,6 +8,7 @@
 /bee-cli/LICENSE
 /bee-cli/THIRD-PARTY
 /bee-cli/SOURCES
+/bee-cli/migrate-peering-control.py
 /bee-apiary/apiary
 /bee-apiary/apiary.conf
 /bee-apiary/bee-apiary.conf

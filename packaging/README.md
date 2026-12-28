@@ -14,6 +14,18 @@ CLI 打包需要 Python 3.9 以上和 Cargo。`python3 packaging/notices.py` 按
 
 Arch 将声明安装在 `/usr/share/licenses/bee-cli/`，Debian 将声明压缩为 `/usr/share/doc/bee/THIRD-PARTY.gz`，ARM64 压缩包和 Windows 安装目录将它与程序放在一起。Windows 使用自定义 `INPUT_DIR` 时也要把 `THIRD-PARTY` 放入该目录。此生成器不覆盖 Apiary；分发 Apiary 时须另行核对并提供其包含的第三方组件声明。
 
+## CLI 从 v0.6.6 升级到 0.7
+
+先记录各实例的运行状态、身份、地址和访问规则。升级期间避免并发启动或自动拉起。安装器只能检查部分服务是否停机，不解析成员配置，不判断控制文件版本，也不代为迁移。即使没有旧文件或已经迁移，也请先停机。全新安装无需迁移。
+
+- Debian：`bee.preinst` 在解包前检查旧版 `bee@*.service`，有活动实例或查询失败就退出。若 dpkg 在中止升级时调用旧包的恢复脚本，旧包仍可能重启实例，不能依赖此次检查保证不断线。
+- Arch：`bee-cli.install` 只能警告，不能可靠阻止 pacman 替换程序。要在事务前阻止带活动实例的升级，管理员须在运行 pacman **之前**，从已核验的源码将 [检查脚本](arch/check-bee-stopped) 安装为 `/usr/local/libexec/check-bee-stopped`（root:root，0755），将 [钩子](arch/bee-cli-upgrade.hook) 安装为 `/etc/pacman.d/hooks/bee-cli-upgrade.hook`（root:root，0644），确保父目录仅管理员可写、路径未被占用且 pacman 加载该钩子。`PreTransaction` 配合 `AbortOnFail` 对 `bee-cli` 的每次 Upgrade 生效，不覆盖旧包 `bee` 改名替换。若未部署钩子就升级，旧进程可能仍在运行，磁盘程序已是新版；停机核对前不要重启。
+- Linux 两种检查只在 systemd 运行时查询标准实例。Windows 覆盖安装在写入程序前查询 `Bee-*` 服务，匹配以带双引号的安装目录 `bee.exe` 路径开头的命令行；匹配服务未停止或查询失败时退出。前台进程、自定义服务与特殊路径写法须自行检查。
+
+停机后按[运维指南](../docs/operations.md)保护原状态。逐个核对实际配置和 `management.state_file` 派生的 `peering-control`，包括原本已停的实例。无文件或已是有效 v4 时不转换；旧文件及独立 PID1 按[离线转换说明](../docs/peering.md#离线转换控制文件)处理。升级前可用同版源码的 [迁移工具](../scripts/migrate-peering-control.py)；安装后在 Linux 使用 `/usr/share/bee/migrate-peering-control.py`，Windows 使用安装目录中的同名文件。工具不附带 Python 环境；Windows 上不要假定文件模式和 ACL 等价，须在支持工具权限检查的受控环境中转换，再核对目标 ACL。
+
+转换只写新位置。无法确认监听顺序、转换失败或权限不符时，保留原件，不安装输出、不启动新版。核对结果并确认后由管理员安装到原控制文件位置，按需重新签发并安装不能转换的凭据。升级不会自动启动已停的成员。手动启动原先运行的实例，核对实际程序版本、成员状态、身份、地址、访问权限和双向应用收发是否符合原策略；原先停止的实例保持停止，首次启动前同样核对。
+
 ## Windows x64
 
 在 Arch Linux 上用 cargo-xwin 交叉编译 MSVC 目标，再用 [NSIS 3 脚本](windows/installer.nsi) 生成安装包。需要已安装 Rust、rustup 和 makensis。在仓库根目录执行：
@@ -29,7 +41,7 @@ makensis -WX packaging/windows/installer.nsi
 
 首次构建需要下载微软 CRT 和 Windows SDK。cargo-xwin 0.21.4 自动选择 SDK 26100 时可能找不到 x86_64 头文件，以上命令指定已验证的 SDK 22621。构建和打包无需 Wine。
 
-输出为 `target/x86_64-pc-windows-msvc/release/bee-cli-windows-x64-setup.exe`。安装和卸载均需管理员权限，通过 UAC 提权；安装到 64 位系统的 `Program Files\Bee`，注册到 64 位卸载项。用 64 位 PowerShell 执行 `& "$env:ProgramFiles\Bee\bee.exe" version` 核对。安装程序不修改 PATH，不自动创建成员实例，也不安装驱动；实例由管理员用 `bee service install` 注册为 `Bee-<instance>` 服务。升级前安装程序会停止指向当前安装目录的运行中实例并在替换后恢复；卸载会停止并移除这些服务，保留用户配置、身份和状态。host 模式的 Wintun 和权限要求见 [Windows 前台成员](../docs/member-daemon.md#windows-前台成员)。
+输出为 `target/x86_64-pc-windows-msvc/release/bee-cli-windows-x64-setup.exe`。安装和卸载均需管理员权限，通过 UAC 提权；安装到 64 位系统的 `Program Files\Bee`，注册到 64 位卸载项。用 64 位 PowerShell 执行 `& "$env:ProgramFiles\Bee\bee.exe" version` 核对。安装程序不修改 PATH，不自动创建成员实例，也不安装驱动；实例由管理员用 `bee service install` 注册为 `Bee-<instance>` 服务。覆盖安装前须手动停止实例，升级后手动恢复；卸载会停止并移除这些服务，保留用户配置、身份和状态。host 模式的 Wintun 和权限要求见 [Windows 前台成员](../docs/member-daemon.md#windows-前台成员)。
 
 此配方只生成 x64 二进制和安装程序，不是原生 ARM64 包。Windows 11 ARM64 需要系统提供 x64 模拟；应在目标设备验证程序和所需驱动兼容性。32 位进程中的 `ProgramFiles` 可能指向 `Program Files (x86)`，在 ARM64 上尤其不要据此推断安装目录；请从 64 位 PowerShell 使用 `$env:ProgramFiles` 或从「已安装的应用」启动卸载程序。
 
@@ -41,7 +53,7 @@ makensis -WX packaging/windows/installer.nsi
 
 两套配方均使用当前源码构建的预编译二进制，要求支持 `member run --instance`：x86_64（Debian 称为 amd64）动态链接 glibc，要求 glibc 2.39 以上；aarch64（Debian 称为 arm64）以 musl 静态链接，不依赖 glibc。musl 使用内置域名解析器，不读取 `/etc/nsswitch.conf`。使用此静态二进制打包的 arm64 `.deb` 不会因为在 Ubuntu 22.04 上打包而产生 glibc 2.35 依赖；如果另行使用在该系统动态链接的二进制，则须另行检查并说明其 glibc 下限。需要运行 systemd、`/dev/net/tun`、`CAP_NET_ADMIN` 以及 `iproute2` 和 `nftables`。宿主模式启动时需要 `ip` 和 `nft`，无需启用 nftables 服务。Bee 只在 `/usr/bin` 和 `/usr/sbin` 查找工具，要求实际使用的文件和父目录归 root 所有、不是符号链接且组和其他用户不可写。更多网络与主机要求见[两台 Linux 主机（host 模式）](../docs/two-member-quickstart.md#两台-linux-主机host-模式)。
 
-两个包都创建服务账户和公共目录，不启用、不启动新实例。`bee-cli` 升级时只重启正在运行的 `bee@*.service` 实例；已停止或未启用的实例保持原状态。`bee-cli` 同时安装分域 DNS 模板，并在实例已有 `/etc/bee/dns.d/<实例名>.conf` 与 `/etc/bee/networks.d/<实例名>.toml` 时启用对应的 `bee-dns@<实例名>.service`。systemd 未运行时不会重启或启用这些服务；reload、DNS 启用或重启失败时安装脚本报告错误。Arch 的 pacman 事务仍可能完成，请检查事务输出及实例状态；Debian 配置脚本失败后须排查并重新配置软件包。服务模板使用 `ProtectSystem=strict`。请在启动前创建对应的 `/etc/bee/member/<实例名>`，否则 systemd 可能以 `226/NAMESPACE` 拒绝启动。安装之前若已存在 `bee` 账户，管理员须确认它是无额外组、不可登录、以 `/var/lib/bee` 为主目录的非 root 账户，主组也必须是非 root 的 `bee` 组。与安装脚本不同，软件包不会校验既有账户或路径，也不会备份被替换的旧二进制和单元；升级前应停服务并按[运维指南](../docs/operations.md)备份状态。
+两个包都创建服务账户和公共目录，不启用、不启动新实例。从 0.7 之前升级时不自动重启成员；从 0.7 正式版升级时只尝试重启正在运行的 `bee@*.service` 实例。`bee-cli` 同时安装分域 DNS 模板，并在实例已有 `/etc/bee/dns.d/<实例名>.conf` 与 `/etc/bee/networks.d/<实例名>.toml` 时启用对应的 `bee-dns@<实例名>.service`。systemd 未运行时不会重启或启用这些服务；reload、DNS 启用或重启失败时安装脚本报告错误。Arch 的 pacman 事务仍可能完成，请检查事务输出及实例状态；Debian 配置脚本失败后须排查并重新配置软件包。服务模板使用 `ProtectSystem=strict`。请在启动前创建对应的 `/etc/bee/member/<实例名>`，否则 systemd 可能以 `226/NAMESPACE` 拒绝启动。安装之前若已存在 `bee` 账户，管理员须确认它是无额外组、不可登录、以 `/var/lib/bee` 为主目录的非 root 账户，主组也必须是非 root 的 `bee` 组。与安装脚本不同，软件包不会校验既有账户或路径，也不会备份被替换的旧二进制和单元；升级前应停服务并按[运维指南](../docs/operations.md)备份状态。
 
 ## Linux 内核模块
 
@@ -235,7 +247,7 @@ mv "../bee_${version}_${arch}.deb" debian/
 rm -f "debian/bee-prebuilt-$arch" debian/bee-prebuilt-notices
 ```
 
-Debian 包将程序放到 `/usr/lib/bee/bee`，由 `/usr/bin/bee` 链接。模板位于 `/usr/lib/systemd/system/bee@.service` 和 `/usr/lib/systemd/system/bee-dns@.service`。安装时由 sysusers 创建账户，按 `/usr/lib/tmpfiles.d/bee.conf` 建立目录；升级时重启正在运行的 `bee@*.service` 实例，并按已有的 DNS 配置启用对应模板。生成的二进制包移到 `packaging/debian/`，与配方放在一起且不纳入 Git。
+Debian 包将程序放到 `/usr/lib/bee/bee`，由 `/usr/bin/bee` 链接。模板位于 `/usr/lib/systemd/system/bee@.service` 和 `/usr/lib/systemd/system/bee-dns@.service`。安装时由 sysusers 创建账户，按 `/usr/lib/tmpfiles.d/bee.conf` 建立目录；从 0.7 正式版升级时尝试重启正在运行的 `bee@*.service` 实例。安装和升级均按已有的 DNS 配置启用对应模板。生成的二进制包移到 `packaging/debian/`，与配方放在一起且不纳入 Git。
 
 ## 安装后的人工步骤
 
