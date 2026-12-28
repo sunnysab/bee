@@ -190,7 +190,13 @@ fn join_and_replace_config_use_all_overrides_in_order() {
 fn join_inherits_profile_binds_and_refuses_duplicate_profiles_even_with_overrides() {
     let lab = Lab::new("profile-binds");
     let mut profile = bee_local_config::toml_config::value_tree(&fs::read(&lab.profile).unwrap()).unwrap();
-    let binds = [BIND, OTHER_BIND, "172.29.0.3:47817", "192.168.50.5:47817"];
+    let binds = [
+        BIND,
+        OTHER_BIND,
+        "172.29.0.3:47817",
+        "192.168.50.5:47817",
+        "192.168.50.6:47817",
+    ];
     profile["bind"] = json!(["[2001:db8::1]:47817", "[2001:0db8:0:0:0:0:0:1]:47817"]);
     rewrite(&lab.profile, toml_edit::ser::to_string(&profile).unwrap().as_bytes());
     let error = rejected(lab.join(&bind_flags(&binds)));
@@ -203,7 +209,7 @@ fn join_inherits_profile_binds_and_refuses_duplicate_profiles_even_with_override
     for invalid in [
         &[BIND, BIND][..],
         &[BIND, "0.0.0.0:47817"][..],
-        &[binds[0], binds[1], binds[2], binds[3], "192.168.50.6:47817"][..],
+        &[binds[0], binds[1], binds[2], binds[3], binds[0]][..],
     ] {
         let error = rejected(lab.join(&bind_flags(invalid)));
         assert!(error.ends_with("The join bind address is invalid"), "{error}");

@@ -19,15 +19,13 @@ pub(super) fn listeners(binds: &[&str]) -> Result<Vec<String>> {
     if binds.is_empty() {
         return Ok(vec!["127.0.0.1:0".into()]);
     }
-    if binds.len() > 4 {
-        return Err(Error::Rpc(RpcFailure::JoinBindAddress));
-    }
-    let mut addresses = Vec::new();
+    let mut seen = std::collections::HashSet::with_capacity(binds.len());
+    let mut addresses = Vec::with_capacity(binds.len());
     for bind in binds {
         let address = bind
             .parse::<SocketAddr>()
             .map_err(|_| Error::Rpc(RpcFailure::JoinBindAddress))?;
-        if !bee_core::transport::is_unicast_target(address) || addresses.contains(&address.to_string()) {
+        if !bee_core::transport::is_unicast_target(address) || !seen.insert(address) {
             return Err(Error::Rpc(RpcFailure::JoinBindAddress));
         }
         addresses.push(address.to_string());

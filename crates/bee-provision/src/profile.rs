@@ -1,7 +1,7 @@
 //! 生成由管理员签发的可信网络配置。
 use crate::storage::publish;
 use crate::{
-    device::{MAX_BIND, MAX_ENDPOINTS, bind_addresses},
+    device::{MAX_ENDPOINTS, bind_addresses},
     onboarding::{MAX_DHT_BOOTSTRAP, Profile, resolve_bootstrap},
 };
 use bee_core::encoding::hex;
@@ -96,10 +96,7 @@ pub fn create(request: &ProfileSpec) -> std::result::Result<CreatedProfile, Prof
     let bind = &request.binds;
     let endpoints = &request.endpoints;
     let dht_bootstrap = &request.dht_bootstrap;
-    if !(1..=MAX_BIND).contains(&bind.len())
-        || !(1..=MAX_ENDPOINTS).contains(&endpoints.len())
-        || dht_bootstrap.len() > MAX_DHT_BOOTSTRAP
-    {
+    if bind.is_empty() || !(1..=MAX_ENDPOINTS).contains(&endpoints.len()) || dht_bootstrap.len() > MAX_DHT_BOOTSTRAP {
         return Err(Error::Rpc(RpcFailure::BadProvisionArguments).into());
     }
     bind_addresses(bind.iter().map(String::as_str), false).map_err(|index| ProfileError::InvalidBind { index })?;

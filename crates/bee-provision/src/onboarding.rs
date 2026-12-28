@@ -157,6 +157,9 @@ impl Profile {
     /// 校验一份已经读出的文档字节，检查项与 `load` 完全相同。生成器在写盘之前用它复核
     /// 自己要写出的字节，因此不会留下校验不通过的文档。
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_PROFILE {
+            return Err(Error::Rpc(RpcFailure::BadNetworkProfile));
+        }
         let document =
             bee_local_config::toml_config::document(bytes).map_err(|_| Error::Rpc(RpcFailure::BadNetworkProfile))?;
         let keys_allowed =

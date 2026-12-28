@@ -650,7 +650,7 @@ const PUBLIC_BIND: &str = "203.0.113.7:47817";
 const PUBLIC_ENDPOINT: &str = "198.51.100.9:6881";
 
 #[test]
-fn network_profile_writes_two_through_four_ordered_binds_and_rejects_duplicates() {
+fn network_profile_preserves_bind_order_and_rejects_duplicates() {
     let owned = OwnedDir::new("bee-provision-multi-bind");
     let dir = owned.path();
     let authority = dir.join("authority");
@@ -662,6 +662,7 @@ fn network_profile_writes_two_through_four_ordered_binds_and_rejects_duplicates(
         "172.29.0.1:47819",
         "172.29.0.3:47817",
         "192.168.50.5:47817",
+        "192.168.50.6:47817",
     ];
     let options = |binds: &[&str]| {
         let mut options = profile_options(&authority, &bootstrap, &ticket, binds[0], None);
@@ -715,8 +716,8 @@ fn network_profile_writes_two_through_four_ordered_binds_and_rejects_duplicates(
             "The network profile is invalid",
         ),
         (
-            &[binds[0], binds[1], binds[2], binds[3], "192.168.50.6:47817"][..],
-            "The provisioning arguments are invalid",
+            &[binds[0], binds[1], binds[2], binds[3], binds[0]][..],
+            "The network profile is invalid",
         ),
     ] {
         let output = argv(&profile_arguments(&options(binds), &path));

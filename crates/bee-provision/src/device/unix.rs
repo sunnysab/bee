@@ -90,10 +90,10 @@ pub fn unicast(address: SocketAddr, loopback_only: bool) -> std::result::Result<
 }
 
 #[cfg(target_os = "linux")]
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq, Eq, Hash)]
 pub enum BindEntry<'a> {
     Address(SocketAddr),
-    Interface(&'a str),
+    Interface(&'a str, u16),
 }
 
 #[cfg(target_os = "linux")]
@@ -107,15 +107,13 @@ pub fn bind_entry(text: &str, loopback_only: bool) -> std::result::Result<BindEn
         || !name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
-        || !port.parse::<u16>().is_ok_and(|port| port != 0)
     {
         return Err(());
     }
-    Ok(BindEntry::Interface(text))
+    let port = port.parse::<u16>().ok().filter(|port| *port != 0).ok_or(())?;
+    Ok(BindEntry::Interface(name, port))
 }
 
-#[cfg(target_os = "linux")]
-pub const MAX_BIND: usize = 4;
 #[cfg(target_os = "linux")]
 pub const MAX_ENDPOINTS: usize = 4;
 
@@ -124,24 +122,23 @@ pub fn bind_addresses<'a>(
     values: impl ExactSizeIterator<Item = &'a str>,
     loopback_only: bool,
 ) -> std::result::Result<Vec<String>, usize> {
-    if !(1..=MAX_BIND).contains(&values.len()) {
+    if values.len() == 0 {
         return Err(0);
     }
+    let mut seen = std::collections::HashSet::with_capacity(values.len());
     let mut entries = Vec::with_capacity(values.len());
     for (index, text) in values.enumerate() {
         let entry = bind_entry(text, loopback_only).map_err(|()| index)?;
-        if entries.contains(&entry) {
+        let value = match &entry {
+            BindEntry::Address(address) => address.to_string(),
+            BindEntry::Interface(..) => text.to_owned(),
+        };
+        if !seen.insert(entry) {
             return Err(index);
         }
-        entries.push(entry);
+        entries.push(value);
     }
-    Ok(entries
-        .into_iter()
-        .map(|entry| match entry {
-            BindEntry::Address(address) => address.to_string(),
-            BindEntry::Interface(text) => text.to_owned(),
-        })
-        .collect())
+    Ok(entries)
 }
 
 /// 检查并规范化调用方给出的目录：必须是当前 euid 所有的 0700 普通目录，不是符号链接。
