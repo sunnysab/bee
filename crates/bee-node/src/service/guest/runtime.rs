@@ -1,9 +1,17 @@
 //! Network-only Guest entrypoint. Guest no longer owns a TCP service backend,
 //! capability journal or dedicated service control channel.
 use super::network;
+#[cfg(target_os = "linux")]
 use crate::fs::read_protected as protected;
 use bee_core::{Error, NetworkId, Result};
 use bee_local_config::identity;
+#[cfg(windows)]
+fn protected(path: &Path, max: usize) -> Result<Vec<u8>> {
+    bee_local_config::protected(path, max).map_err(|error| match error {
+        bee_local_config::ConfigError::Io(error) => error.into(),
+        bee_local_config::ConfigError::Invalid(_) => bad(),
+    })
+}
 use bee_local_config::toml_config::{ConfigValue, document};
 use serde::Deserialize;
 use std::{

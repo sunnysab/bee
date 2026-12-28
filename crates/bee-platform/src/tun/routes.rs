@@ -305,6 +305,45 @@ fn check_prefix_routes(device: &Device, plan: &AddressPlan, owned: &BTreeSet<Cid
     }
 }
 
+impl super::Tunnel {
+    /// 只检查本设备持有的目标主机路由；缓存命中也不能假定系统选路不变。
+    pub fn verify_host_route(&self, remote: IpAddr) -> io::Result<()> {
+        self.device.check()?;
+        let prefix = host_prefix(remote);
+        if !self.routes.routes.contains(&prefix) {
+            return Err(io::Error::other("WINDOWS_HOST_ROUTE_NOT_APPLIED"));
+        }
+        verify_route(&self.device, prefix, true)
+    }
+}
+
+fn verify_route(device: &Device, prefix: CidrPrefix, check_best: bool) -> io::Result<()> {
+    let mut row = forward(device.luid, prefix);
+    // SAFETY: row 为以本设备、目标前缀及 on-link 下一跳为键的可写结构。
+    unsafe { GetIpForwardEntry2(&mut row) }.ok()?;
+    if !owned_route(&row) {
+        return Err(io::Error::other(format!(
+            "WINDOWS_HOST_ROUTE_NOT_APPLIED {prefix} {}",
+            route_details(&row)
+        )));
+    }
+    if check_best {
+        let mut source = SOCKADDR_INET::default();
+        let mut best = MIB_IPFORWARD_ROW2::default();
+        let dst = sockaddr(prefix.addr());
+        // SAFETY: 三个结构的缓冲区在同步调用期间有效；不限制候选接口。
+        unsafe { GetBestRoute2(None, 0, None, &dst, 0, &mut best, &mut source) }.ok()?;
+        // SAFETY: 成功返回的路由行和设备均持有已初始化的 LUID。
+        if unsafe { best.InterfaceLuid.Value != device.luid.Value } {
+            return Err(io::Error::other(format!(
+                "WINDOWS_HOST_ROUTE_CONFLICT {prefix} best_interface={}",
+                best.InterfaceIndex
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl Routes {
     pub fn apply(&mut self, device: &Device, plan: &AddressPlan) -> io::Result<()> {
         device.check()?;
@@ -360,28 +399,7 @@ impl Routes {
             tentative |= row.DadState == IpDadStateTentative;
         }
         for &prefix in &self.routes {
-            let mut row = forward(device.luid, prefix);
-            // SAFETY: row 为以本设备、目标前缀及 on-link 下一跳为键的可写结构。
-            unsafe { GetIpForwardEntry2(&mut row) }.ok()?;
-            if !owned_route(&row) {
-                return Err(io::Error::other(format!(
-                    "WINDOWS_HOST_ROUTE_NOT_APPLIED {prefix} {}",
-                    route_details(&row)
-                )));
-            }
-            if !tentative {
-                let mut source = SOCKADDR_INET::default();
-                let mut best = MIB_IPFORWARD_ROW2::default();
-                let dst = sockaddr(prefix.addr());
-                // SAFETY: 三个结构的缓冲区在同步调用期间有效；不限制候选接口。
-                unsafe { GetBestRoute2(None, 0, None, &dst, 0, &mut best, &mut source) }.ok()?;
-                if unsafe { best.InterfaceLuid.Value != device.luid.Value } {
-                    return Err(io::Error::other(format!(
-                        "WINDOWS_HOST_ROUTE_CONFLICT {prefix} best_interface={}",
-                        best.InterfaceIndex
-                    )));
-                }
-            }
+            verify_route(device, prefix, !tentative)?;
         }
         Ok((!tentative).then_some(Applied {
             version: plan.version,

@@ -12,7 +12,7 @@ mod doctor;
 mod endpoint;
 #[cfg(any(target_os = "linux", windows))]
 mod error;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod guest;
 #[cfg(any(target_os = "linux", windows))]
 mod identity;
@@ -85,7 +85,7 @@ enum Command {
     #[command(subcommand)]
     Service(service::Command),
     /// 运行访客或创建访客密钥
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[command(subcommand)]
     Guest(guest::Command),
     /// 创建网络、配置网络和签发成员包
@@ -145,7 +145,7 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
         Some(Command::Version(options)) => version::run(options),
         #[cfg(any(target_os = "linux", windows))]
         Some(Command::Doctor(options)) => doctor::run(options),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         Some(Command::Guest(command)) => guest::run(command),
         #[cfg(any(target_os = "linux", windows))]
         Some(Command::Join(options)) => output::report_with(

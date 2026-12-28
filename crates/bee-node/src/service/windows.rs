@@ -1,5 +1,7 @@
 //! Windows 前台成员、命名管道和本机 L3 数据面。
 pub mod dns;
+mod guest;
+pub use guest::runtime::{run as run_guest, run_async as run_guest_async};
 #[path = "event.rs"]
 mod event;
 pub(crate) mod first_packet;

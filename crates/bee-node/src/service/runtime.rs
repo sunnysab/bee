@@ -33,32 +33,21 @@ use crate::member_status::{
 use crate::status::{PeerStatus, bound_device, diagnostics, peer_status};
 use crate::status::{PeeringStatus, mesh_status, path_metrics, scheduler_status};
 pub(super) type Id = String;
+#[cfg(test)]
+use super::guest::commands::keys;
 use bee_core::NodeId;
+#[cfg(test)]
 use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
 #[cfg(test)]
 use std::net::TcpListener;
 use std::{
-    io::{BufRead, Read},
     net::IpAddr,
     path::Path,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{mpsc, oneshot};
-const MAX_JSON: usize = 64 * 1024;
-pub(super) fn text<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
-    v.get(k)
-        .and_then(Value::as_str)
-        .ok_or(Error::Rpc(RpcFailure::InvalidArgument))
-}
-pub(super) fn keys(v: &Value, allowed: &[&str]) -> Result<()> {
-    let o = v.as_object().ok_or(Error::Rpc(RpcFailure::InvalidArgument))?;
-    if o.keys().any(|k| !allowed.contains(&k.as_str())) {
-        return Err(Error::Rpc(RpcFailure::InvalidArgument));
-    }
-    Ok(())
-}
 pub(super) fn decode<const N: usize>(v: &str) -> Result<[u8; N]> {
     crate::management_rpc::decode(v).map_err(|_| Error::Rpc(RpcFailure::InvalidArgument))
 }
@@ -91,48 +80,6 @@ fn local_response(
     match result {
         Ok(response) => response,
         Err(error) => local::failure(id.clone(), &error),
-    }
-}
-
-pub(super) fn commands() -> mpsc::Receiver<Option<Vec<u8>>> {
-    let (tx, rx) = mpsc::channel(16);
-    std::thread::spawn(move || {
-        let stdin = std::io::stdin();
-        let mut input = stdin.lock();
-        loop {
-            let mut b = Vec::new();
-            match input.by_ref().take(MAX_JSON as u64 + 1).read_until(b'\n', &mut b) {
-                Ok(0) | Err(_) => {
-                    let _ = tx.blocking_send(None);
-                    break;
-                }
-                Ok(_) if b.len() > MAX_JSON => {
-                    let _ = tx.blocking_send(None);
-                    break;
-                }
-                Ok(_) => {
-                    if tx.blocking_send(Some(b)).is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
-    rx
-}
-
-/// Wait for readiness, a command, or maintenance. A received command is retained
-/// until the next bounded command batch; cancelling this wait never drops bytes.
-pub(super) async fn wait(
-    commands: &mut mpsc::Receiver<Option<Vec<u8>>>,
-    commands_enabled: bool,
-    delay: Duration,
-    poll: impl FnMut(&mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>>,
-) -> Result<Option<Option<Vec<u8>>>> {
-    tokio::select! {
-        command = commands.recv(), if commands_enabled => Ok(Some(command.flatten())),
-        ready = std::future::poll_fn(poll) => { ready?; Ok(None) },
-        _ = tokio::time::sleep(delay) => Ok(None),
     }
 }
 

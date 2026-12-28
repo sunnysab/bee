@@ -8,6 +8,7 @@ pub(super) enum Command {
         /// 每个运行事件输出一行 JSON
         #[arg(long)]
         json: bool,
+        #[cfg(target_os = "linux")]
         /// 使用指定的本地传输策略
         #[arg(long, value_name = "FILE")]
         policy: Option<PathBuf>,
@@ -30,11 +31,19 @@ fn network(value: &str) -> Result<bee_core::NetworkId, &'static str> {
 
 pub(super) fn run(command: Command) -> ExitCode {
     match command {
-        Command::Run { config, policy, json } => super::result(
+        Command::Run {
+            config,
+            #[cfg(target_os = "linux")]
+            policy,
+            json,
+        } => super::result(
             "GUEST_FAILED",
-            super::output::events(json).and_then(|()| match policy {
-                Some(policy) => service::run_native_guest(&config, &policy),
-                None => service::run_guest(&config),
+            super::output::events(json).and_then(|()| {
+                #[cfg(target_os = "linux")]
+                if let Some(policy) = policy {
+                    return service::run_native_guest(&config, &policy);
+                }
+                service::run_guest(&config)
             }),
         ),
         Command::KeyCreate { network_id, path, json } => {

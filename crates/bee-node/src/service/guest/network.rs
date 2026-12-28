@@ -1,10 +1,12 @@
 //! Guest 侧网络接入运行时：首包按需精确查询、有界排队、短证明续期、
 //! Guest 注册与外来授权流的最小回程；失败或超时绝不回退到宿主明文路由。
 
-use super::super::{
-    NodeEvent,
-    runtime::{commands, decode, emit, hex, keys, text, wait, wall},
+use super::super::{NodeEvent, output::emit};
+use super::{
+    commands::{commands, keys, text},
+    platform,
 };
+use crate::management_rpc::hex;
 use crate::{
     peer_session::{FeedOutcome, PeerSession, SessionIndex, parse_data_label, parse_handshake_frame},
     peering::guest::{GuestPeering, GuestRoutes},
@@ -18,8 +20,6 @@ use bee_core::{
     routing::{CidrPrefix, reserved_destination},
 };
 use bee_local_config::toml_config::ConfigValue;
-use bee_platform::host::guest::Network as GuestNetwork;
-use bee_platform::tun::Tun;
 use bee_wire::authorization as wire;
 use bee_wire::cookie::Retry as CookieRetry;
 use serde_json::Value;
@@ -30,7 +30,6 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::signal::unix::{SignalKind, signal};
 
 const MAX_PENDING_FLOWS: usize = 64;
 const MAX_PENDING_RESOLVES: usize = 64;
@@ -153,6 +152,9 @@ impl Config {
             return Err(bad());
         }
         let mut bind = Vec::new();
+        #[cfg(windows)]
+        let bind_device = None;
+        #[cfg(target_os = "linux")]
         let mut bind_device = None;
         if let Some(value) = value.get("bind") {
             let declarations = text_list(value, true)?;
@@ -163,15 +165,23 @@ impl Config {
                     }
                     bind.push(address);
                 } else {
-                    let Some(crate::bind_plan::BindDeclaration::Interface { name, port }) =
-                        crate::service::member_config::bind_declaration(text, crate::bind_plan::DEFAULT_LISTEN_PORT)
-                    else {
-                        return Err(bad());
-                    };
-                    if declarations.len() != 1 || name == "bee-guest0" {
-                        return Err(bad());
+                    #[cfg(windows)]
+                    return Err(bad());
+                    #[cfg(target_os = "linux")]
+                    {
+                        let Some(crate::bind_plan::BindDeclaration::Interface { name, port }) =
+                            crate::service::member_config::bind_declaration(
+                                text,
+                                crate::bind_plan::DEFAULT_LISTEN_PORT,
+                            )
+                        else {
+                            return Err(bad());
+                        };
+                        if declarations.len() != 1 || name == "bee-guest0" {
+                            return Err(bad());
+                        }
+                        bind_device = Some((name, port));
                     }
-                    bind_device = Some((name, port));
                 }
             }
         }
@@ -198,7 +208,10 @@ impl Config {
         }
         let bootstrap_member = value
             .get("bootstrap_member")
-            .map(|id| decode::<32>(id.as_str().ok_or_else(bad)?))
+            .map(|id| {
+                crate::management_rpc::decode::<32>(id.as_str().ok_or_else(bad)?)
+                    .map_err(|_| Error::Rpc(RpcFailure::InvalidArgument))
+            })
             .transpose()?;
         if bootstrap_member == Some([0; 32]) {
             return Err(bad());
@@ -347,8 +360,7 @@ struct Runtime {
     network: NetworkId,
     config: Config,
     trust: Arc<Trust>,
-    guest_network: GuestNetwork,
-    tun: Tun,
+    tun: platform::Device,
     ingress: BTreeMap<u8, UdpSocketHandle>,
     listeners: BTreeMap<u8, Listener>,
     sessions: Vec<Session>,
@@ -357,12 +369,13 @@ struct Runtime {
     pending_resolves: BTreeMap<[u8; 16], PendingResolve>,
     peering: Option<GuestPeering>,
     return_routes: BTreeMap<IpAddr, u64>,
+    pending_removal: Option<IpAddr>,
     versions: ProofVersions,
     local_epochs: BTreeMap<IpAddr, (u64, u64)>,
 }
 
 impl Runtime {
-    fn open(
+    async fn open(
         identity: Arc<Identity>,
         network: NetworkId,
         roots: Vec<[u8; 32]>,
@@ -400,18 +413,6 @@ impl Runtime {
             ));
         }
         let trust = Arc::new(Trust::new(network, roots.clone(), Vec::new())?);
-        let (tun, network_guard) = match namespace {
-            Some((pid, inode)) => {
-                let tun = Tun::open_in_owned_namespace(pid, inode, "bee-guest0")?;
-                let guard = GuestNetwork::open_routed(pid, inode, &config.addresses, &config.tun_routes)?;
-                (tun, guard)
-            }
-            None => {
-                let tun = Tun::open("bee-guest0")?;
-                let guard = GuestNetwork::open_routed_current(&config.addresses, &config.tun_routes)?;
-                (tun, guard)
-            }
-        };
         #[cfg(target_os = "linux")]
         let ingress = {
             let mut ingress = BTreeMap::new();
@@ -508,12 +509,13 @@ impl Runtime {
                 },
             );
         }
+        let guest = SubjectIdentity::guest(network, identity.public())?.id();
+        let tun = platform::Device::open(namespace, &config.addresses, &config.tun_routes, &guest).await?;
         Ok(Self {
             identity,
             network,
             config,
             trust,
-            guest_network: network_guard,
             tun,
             ingress,
             listeners,
@@ -523,6 +525,7 @@ impl Runtime {
             pending_resolves: BTreeMap::new(),
             peering,
             return_routes: BTreeMap::new(),
+            pending_removal: None,
             versions: ProofVersions::new(),
             local_epochs: BTreeMap::new(),
         })
@@ -1382,28 +1385,52 @@ impl Runtime {
             return true;
         }
         if let Some(last_seen) = self.return_routes.get_mut(&source) {
+            #[cfg(windows)]
+            if self.tun.verify_return_route(source).is_err() {
+                if self.tun.remove_return_route(source).is_ok() {
+                    self.return_routes.remove(&source);
+                }
+                return false;
+            }
             *last_seen = wall;
             return true;
         }
+        // 最多暂存一条未提交的候选。上次撤销失败时，先重试，不能继续增加系统路由。
+        if let Some(remote) = self.pending_removal {
+            if self.tun.remove_return_route(remote).is_err() {
+                return false;
+            }
+            self.pending_removal = None;
+        }
+        if self.tun.add_return_route(local, source).is_err() {
+            return false;
+        }
+        #[cfg(windows)]
+        if self.tun.verify_return_route(source).is_err() {
+            self.rollback_candidate(source);
+            return false;
+        }
+        // 只有候选已可用才淘汰旧项。撤旧失败时保留旧缓存和平台的清理记录。
         if self.return_routes.len() >= MAX_RETURN_ROUTES {
-            let Some(oldest) = self
+            let oldest = *self
                 .return_routes
                 .iter()
                 .min_by_key(|(_, last_seen)| **last_seen)
-                .map(|(source, _)| *source)
-            else {
-                return false;
-            };
-            if self.guest_network.remove_return_route(oldest).is_err() {
+                .expect("full return route cache")
+                .0;
+            if self.tun.remove_return_route(oldest).is_err() {
+                self.rollback_candidate(source);
                 return false;
             }
             self.return_routes.remove(&oldest);
         }
-        if self.guest_network.add_return_route(local, source).is_ok() {
-            self.return_routes.insert(source, wall);
-            true
-        } else {
-            false
+        self.return_routes.insert(source, wall);
+        true
+    }
+
+    fn rollback_candidate(&mut self, source: IpAddr) {
+        if self.tun.remove_return_route(source).is_err() {
+            self.pending_removal = Some(source);
         }
     }
 
@@ -1716,13 +1743,6 @@ impl Runtime {
     }
 }
 
-async fn stop_signal(interrupt: &mut tokio::signal::unix::Signal, terminate: &mut tokio::signal::unix::Signal) {
-    tokio::select! {
-        _ = interrupt.recv() => {}
-        _ = terminate.recv() => {}
-    }
-}
-
 fn elapsed_ms(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
@@ -1751,8 +1771,7 @@ pub(super) async fn run(args: RunArgs) -> Result<()> {
         #[cfg(target_os = "linux")]
         permit,
     } = args;
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut terminate = signal(SignalKind::terminate())?;
+    let signal = platform::stop_signal()?;
     let mut runtime = Runtime::open(
         Arc::clone(&identity),
         network,
@@ -1761,13 +1780,32 @@ pub(super) async fn run(args: RunArgs) -> Result<()> {
         namespace,
         #[cfg(target_os = "linux")]
         permit,
-    )?;
+    )
+    .await?;
+    let result = serve(&mut runtime, signal, namespace, duration, start).await;
+    runtime.tun.close().await?;
+    result?;
+    emit(NodeEvent::GuestStopped {
+        ordinary_member_node_created: false,
+    })
+}
+
+async fn serve(
+    runtime: &mut Runtime,
+    signal: impl Future<Output = ()>,
+    namespace: Option<(u32, u64)>,
+    duration: Option<Duration>,
+    start: Instant,
+) -> Result<()> {
+    tokio::pin!(signal);
+    let network = runtime.network;
+    let identity = &runtime.identity;
     let tun_name = runtime.tun.name().to_owned();
     let (business_pid, business_inode) = namespace.unwrap_or((0, 0));
     emit(NodeEvent::GuestReady {
-        guest: super::super::runtime::hex(&SubjectIdentity::guest(network, identity.public())?.id()),
-        public: super::super::runtime::hex(&identity.public()),
-        network: super::super::runtime::hex(&network),
+        guest: hex(&SubjectIdentity::guest(network, identity.public())?.id()),
+        public: hex(&identity.public()),
+        network: hex(&network),
         tun: tun_name,
         ordinary_member_node_created: false,
         business_pid,
@@ -1781,7 +1819,10 @@ pub(super) async fn run(args: RunArgs) -> Result<()> {
     let mut stop = false;
     while !stop && duration.is_none_or(|limit| start.elapsed() < limit) {
         let now = elapsed_ms(start);
-        let wall = wall()?;
+        let wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| Error::Rpc(RpcFailure::Internal))?
+            .as_secs();
         runtime.pump(wall, now)?;
         for _ in 0..16 {
             let next = match queued_command.take() {
@@ -1910,19 +1951,14 @@ pub(super) async fn run(args: RunArgs) -> Result<()> {
         }
         queued_command = tokio::select! {
             biased;
-            _ = stop_signal(&mut interrupt, &mut terminate) => {
+            _ = &mut signal => {
                 stop = true;
                 None
             }
-            waited = wait(&mut input, stdin_open, Duration::from_millis(20), |cx| {
-                let mut readiness = crate::runtime::Readiness::default();
-                readiness.add(runtime.tun.poll_ready(cx));
-                readiness.finish()
-            }) => waited?,
+            command = input.recv(), if stdin_open => Some(command.flatten()),
+            ready = runtime.tun.ready() => { ready?; None },
+            _ = tokio::time::sleep(Duration::from_millis(20)) => None,
         };
     }
-    drop(runtime);
-    emit(NodeEvent::GuestStopped {
-        ordinary_member_node_created: false,
-    })
+    Ok(())
 }
