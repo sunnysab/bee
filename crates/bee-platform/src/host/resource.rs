@@ -9,7 +9,7 @@ use bee_core::{Error, HostError, Result, routing::CidrPrefix};
 use bee_interface::{AddressInfo, RouteInfo};
 use serde_json::Value;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{ErrorKind, Read},
     net::IpAddr,
@@ -668,11 +668,27 @@ impl Resource {
             }
             return Err(Error::Host(HostError::PolicyRoutingUnconfigured));
         };
+        // 同一网络命名空间内的实例必须串行完成快照检查和写入，不能各自基于旧快照通过。
+        let namespace = File::open("/proc/thread-self/ns/net")?;
+        loop {
+            match namespace.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(Error::Host(HostError::IpDeadline));
+                    }
+                    std::thread::sleep(POLL.min(remaining));
+                }
+                Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+            }
+        }
         let desired = peering_rules(routing, sources, imports);
         let mut present = BTreeSet::new();
         // 先把两个地址族的当前规则都核对完，避免冲突发现时已经做了部分写入。
         for family in ["-4", "-6"] {
             let snapshot = self.rule_snapshot(family, deadline)?;
+            check_peering_order(routing, sources, imports, family, &snapshot)?;
             let found = policy_rules_present(routing, &self.owned_policy_rules, family, &snapshot)?;
             present.extend(found);
         }
@@ -838,6 +854,7 @@ impl Resource {
         if let Some(routing) = self.config.peering_routing {
             for family in ["-4", "-6"] {
                 let snapshot = self.rule_snapshot(family, deadline)?;
+                check_peering_order(routing, peering_sources, peering_routes, family, &snapshot)?;
                 policy_rules_present(routing, &self.owned_policy_rules, family, &snapshot)?;
             }
         }
@@ -1579,7 +1596,67 @@ fn peering_rule_matches(rule: &PeeringRule, entry: &RuleEntry, ipv6: bool) -> Re
     })
 }
 
-/// 核对外部规则没有占用本实例的表和保留优先级，并返回当前快照中存在的已归属规则。
+/// 只比较同族、导入前缀重叠的私有表。另一表的主表优先规则位于其私有回退前一位。
+fn check_peering_order(
+    routing: PeeringRouting,
+    sources: &BTreeSet<CidrPrefix>,
+    imports: &BTreeSet<CidrPrefix>,
+    family: &str,
+    snapshot: &RuleSnapshot,
+) -> Result<()> {
+    if imports.is_empty() {
+        return Ok(());
+    }
+    let ipv6 = family == "-6";
+    let mut foreign_sources = BTreeMap::new();
+    let mut foreign_routes = Vec::new();
+    for entry in &snapshot.entries {
+        if entry.protocol != Some(u32::from(PEERING_RULE_PROTOCOL))
+            || !entry.keys.peering_allows(false)
+            || entry.keys.action
+        {
+            continue;
+        }
+        let Some(table @ 1..=252) = entry.table.get()? else {
+            continue;
+        };
+        if table == routing.table {
+            continue;
+        }
+        let priority = entry.priority.ok_or(Error::Host(HostError::SnapshotMalformed))?;
+        match (
+            rule_prefix(entry.source, entry.source_len, ipv6)?,
+            rule_prefix(entry.destination, entry.destination_len, ipv6)?,
+        ) {
+            (Some(_), None) => {
+                let last = foreign_sources.entry(table).or_insert(priority);
+                *last = (*last).max(priority);
+            }
+            (None, Some(prefix)) => foreign_routes.push((table, priority, prefix)),
+            _ => {}
+        }
+    }
+    let last_source = sources
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, p)| p.addr().is_ipv6() == ipv6)
+        .map(|(i, _)| routing.source_priority + i as u32);
+    for (table, priority, prefix) in foreign_routes {
+        for (i, import) in imports.iter().enumerate() {
+            if import.overlaps(&prefix)
+                && (last_source.is_some_and(|p| p >= priority.saturating_sub(1))
+                    || foreign_sources
+                        .get(&table)
+                        .is_some_and(|p| *p >= routing.fallback_priority + 2 * i as u32))
+            {
+                return Err(Error::Host(HostError::PolicyRuleConflict));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 核对外部规则没有占用本实例的表和保留优先级，并返回当前快照中存在的已归属规则。
 fn policy_rules_present(
     routing: PeeringRouting,

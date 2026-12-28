@@ -216,6 +216,8 @@ fallback_priority = 10256
 
 也可以用 `bee member host-config --peering-table 100 [--peering-source-priority 10000] [--peering-fallback-priority 10256]` 渲染同样的配置。跨网关系产生的宿主路由以 `protocol 66` 标记装入私有表，并安装位于 `main` 之前的目的规则：先以 `suppress_prefixlength 0` 查主表具体路由，未命中时再查私有表。未绑定源地址的普通流量因此先使用本地成员 `/32` 等主表具体路由，默认路由不会抢先匹配，只有主表没有非默认匹配时才回退到 peering 表。其他 Bee 实例的主表冲突检查会跳过带该标记的私有表路由。路由内容只来自当期有效关系、目录与下述治理授权目的前缀，不在成员 TOML 中配置导入/导出前缀。
 
+同一宿主上，如果多个实例导入的目的前缀重叠，应把所有源规则排在目的回退规则之前，数值越小越先执行。例：表 100 用 `source_priority = 10000`、`fallback_priority = 20000`，表 101 用 `source_priority = 11000`、`fallback_priority = 21000`。各区间分别预留 256 个优先级。不要把第二个实例的源规则排在第一个实例的目的回退之后，否则回复可能进入错误的 TUN。Bee 在应用时发现这种重叠冲突会拒绝配置，不会改写其他实例的规则。用 `ip rule`、`ip -6 rule` 和 `ip route get 目标地址 from 本机业务地址` 核对选表；未指定源地址时还需单独核对主表具体路由。
+
 宿主还会把当前治理中适用于本成员、已生效且明确写出目的前缀的本地到远端 `allow` 访问规则作为自动引流目的前缀。它们必须位于管理员 `allowed_prefixes` 内，非默认、可路由，且不得覆盖本机/成员地址或底层端点，也不得与路由计划或其他宿主已有 LAN 前缀重叠；冲突前缀会被丢弃并计数。配置 `[peering_routing]` 时，这类治理授权目的前缀与当前关系/目录产生的宿主路由一并只安装到私有表 `table`，不写入主表；未配置私有表时才保持旧行为写入主表并接受完整主表冲突检查。私有表与主表路由互斥，私有表路由不得与主表路由重叠；未经 `allowed_prefixes` 授权的默认路由或越权前缀始终拒绝。自动引流只把报文引入 TUN，仍须执行精确逐目标目录发现和当前具体流授权，不会枚举目录、预授权或扩大规则范围。
 
 在独立 user namespace 中以 root 运行 host 模式时，将宿主 UID/GID 0 映射为 namespace 内的 0。若成员文件或可执行文件位于普通用户的 `0700` 主目录内，再将该目录的 UID/GID 原样映射；仅映射 root 无法遍历所有者未映射的目录。成员文件和控制 socket 父目录仍须由运行用户所有，控制目录可使用 `0700`。如果实验需要与宿主的 `/etc/bee/host.toml` 分开，可显式指定另一个受保护的 `host_config`，或仅在独立 mount namespace 中遮盖 `/etc/bee`。使用 pasta 转发时，从外层附加到已建立的 network namespace（`--netns-only --netns`），保持 Bee 进程原有的 UID/GID 映射。
