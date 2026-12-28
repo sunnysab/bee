@@ -338,7 +338,6 @@ impl Dispatcher {
                     server,
                 })?))
             }
-            #[cfg(target_os = "linux")]
             Method::ConnectivityDhtSecretRotate => {
                 let Operation::ConnectivityDhtSecretRotate(p) = params else { return Err(BAD) };
                 let overlap = p.overlap_ms.unwrap_or(0);

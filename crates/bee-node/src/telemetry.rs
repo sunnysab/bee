@@ -88,6 +88,8 @@ metric_labels! {
         PortMappingEnableAttempts => "port_mapping_enable_attempts_total",
         /// Enable calls that created a local client, not gateway successes.
         PortMappingEnableAccepted => "port_mapping_enable_accepted_total",
+        /// 已出队但未完成的成员发现密钥轮换次数。
+        DiscoveryRotationFailures => "discovery_rotation_failures_total",
     }
 }
 

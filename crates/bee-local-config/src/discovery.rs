@@ -48,6 +48,10 @@ pub struct DiscoverySecret {
     path: PathBuf,
     #[cfg(unix)]
     dir: PathBuf,
+    #[cfg(windows)]
+    dir: crate::ProtectedDir,
+    #[cfg(windows)]
+    name: std::ffi::OsString,
     network: NetworkId,
     current: Zeroizing<[u8; 32]>,
     /// Rotated-out key and its absolute deadline in the caller's local monotonic milliseconds.
@@ -56,8 +60,7 @@ pub struct DiscoverySecret {
     /// Set when the disk changed but durability could not be confirmed. The manager then fails
     /// closed rather than announcing the in-memory state as a persisted one.
     poisoned: bool,
-    /// Locked on a stable sidecar: `rotate` replaces the record by rename, so locking the record
-    /// inode would let a second manager in afterwards.
+    /// Unix 锁定旁文件；Windows 在替换前锁定新文件，发布后才释放旧文件锁。
     _lock: File,
     #[cfg(all(test, unix))]
     fail_dir_sync: bool,
@@ -111,8 +114,23 @@ impl DiscoverySecret {
 
     /// Reads an existing record. A missing or corrupt one is an error and is never recreated.
     pub fn load(path: &Path, network: NetworkId) -> Result<Self> {
+        #[cfg(unix)]
         let (mut file, lock) = open_record(path)?;
+        #[cfg(windows)]
+        let (dir, name, mut file) = {
+            let invalid = Error::Store(StoreError::UnsafeDiscoverySecretDir);
+            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                return Err(invalid);
+            };
+            let dir = crate::ProtectedDir::open(parent)?;
+            let file = dir.open_rotatable(name)?;
+            lock_record(&file)?;
+            dir.verify_file(name, &file)?;
+            (dir, name.to_owned(), file)
+        };
         let current = read_record(&mut file, network)?;
+        #[cfg(windows)]
+        let lock = file;
         Ok(Self {
             #[cfg(unix)]
             path: path.to_path_buf(),
@@ -122,6 +140,10 @@ impl DiscoverySecret {
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or(Path::new("."))
                 .to_owned(),
+            #[cfg(windows)]
+            dir,
+            #[cfg(windows)]
+            name,
             network,
             current,
             previous: None,
@@ -134,7 +156,6 @@ impl DiscoverySecret {
 
     /// Publishes a fresh CSPRNG secret; the replaced one stays announceable for at most
     /// `overlap_ms`. An out-of-range window is rejected instead of being clamped.
-    #[cfg(unix)]
     pub fn rotate(&mut self, now: u64, overlap_ms: u64) -> Result<()> {
         self.check()?;
         if overlap_ms > DISCOVERY_OVERLAP_MS_MAX {
@@ -238,6 +259,34 @@ mod publication {
     use super::*;
     use crate::ProtectedDir;
     use std::ffi::OsStr;
+
+    impl DiscoverySecret {
+        pub(super) fn persist(&mut self, secret: &[u8; 32]) -> Result<()> {
+            let nonce = u128::from_be_bytes(random()?);
+            let staging = format!("bee-discovery-{nonce:032x}.staging");
+            let mut next = self.dir.stage_rotatable(OsStr::new(&staging))?;
+            let mut publish = || -> Result<()> {
+                lock_record(&next)?;
+                self.dir.verify_file(OsStr::new(&staging), &next)?;
+                write_record(&mut next, self.network, secret)?;
+                self.dir.replace_locked(&next, &self.name, &self._lock)?;
+                Ok(())
+            };
+            if let Err(error) = publish() {
+                if self.dir.verify_file(&self.name, &self._lock).is_err() {
+                    self.poisoned = true;
+                }
+                return Err(rollback(next, error));
+            }
+            // 替换已可见，不得再清理新文件；确认失败时禁止继续发布内存中的旧密钥。
+            self._lock = next;
+            self.poisoned = true;
+            self._lock.sync_all()?;
+            self.dir.verify_file(&self.name, &self._lock)?;
+            self.poisoned = false;
+            Ok(())
+        }
+    }
 
     fn rollback(file: File, cause: Error) -> Error {
         if ProtectedDir::discard(&file).is_err() {
@@ -518,15 +567,20 @@ fn open_record(path: &Path) -> Result<(File, File)> {
     Ok((file, lock))
 }
 
-// Windows 成员只消费已分发的记录。已验证的句柄禁止删除，锁在管理器退出时释放。
+#[cfg(windows)]
+fn lock_record(file: &File) -> Result<()> {
+    file.try_lock()
+        .map_err(|_| Error::Store(StoreError::DiscoverySecretLocked))
+}
+
+// 种子不轮换，读取期间禁止删除。
 #[cfg(windows)]
 fn open_record(path: &Path) -> Result<(File, File)> {
     let (file, _) = crate::open_readonly(path).map_err(|error| match error {
         crate::ConfigError::Io(error) => Error::Io(error),
         crate::ConfigError::Invalid(_) => Error::Store(StoreError::UnsafeDiscoverySecretDir),
     })?;
-    file.try_lock()
-        .map_err(|_| Error::Store(StoreError::DiscoverySecretLocked))?;
+    lock_record(&file)?;
     let lock = file.try_clone()?;
     Ok((file, lock))
 }

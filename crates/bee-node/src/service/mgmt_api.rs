@@ -673,6 +673,7 @@ impl Dispatcher {
                     | Method::NodeStop
                     | Method::NodeBenchStart
                     | Method::ConnectivityStun
+                    | Method::ConnectivityDhtSecretRotate
                     | Method::PeeringInstallAccessCredential
                     | Method::PeeringInstallIssuerDelegation
                     | Method::PeeringInstallRevocation

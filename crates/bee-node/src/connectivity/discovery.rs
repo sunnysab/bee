@@ -619,8 +619,7 @@ struct TestAnnounceResult {
 enum Command {
     Stop,
     Wake,
-    #[cfg(target_os = "linux")]
-    Rotate(u64),
+    Rotate(u64, Arc<Outcome>),
     /// Mirror the Node's trusted seed selection on the worker control stream.
     ReplaceSeeds(Vec<NodeId>),
     /// Host decision: publish `external` for the generation it was captured in until it expires.
@@ -1073,6 +1072,8 @@ pub(crate) struct Discovery {
 #[derive(Default)]
 struct Outcome {
     state: AtomicU8,
+    // 轮换不产生查询批次；失败不能随地址族提示合并或重绑而丢失。
+    rotation_failures: AtomicU64,
 }
 impl Outcome {
     const UNKNOWN: u8 = 0;
@@ -2084,8 +2085,7 @@ struct Worker {
 
 enum Woke {
     Stop,
-    #[cfg(target_os = "linux")]
-    Rotate(u64),
+    Rotate(u64, Arc<Outcome>),
     Timeout,
     Gone,
 }
@@ -2169,20 +2169,24 @@ impl Worker {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
-    fn rotate(&mut self, overlap: u64) {
+    fn rotate(&mut self, overlap: u64, outcome: &Outcome, ready: bool) {
+        if !ready {
+            outcome.rotation_failures.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let now = self.now();
         let mut keys = lock(&self.scope.keys);
+        // 写入前撤销两族的在途许可，避免替换成功但确认失败时仍使用旧记录。
+        // 即使发布前失败，也只让后续周期在锁内重新取得仍有效的记录。
+        keys.revision.fetch_add(1, Ordering::AcqRel);
         if keys
             .secret
             .as_mut()
             .is_some_and(|secret| secret.rotate(now, overlap).is_ok())
         {
             keys.deadline = Some(now.saturating_add(overlap));
-            keys.revision.fetch_add(1, Ordering::AcqRel);
         } else {
-            drop(keys);
-            self.publish(Vec::new(), Some("DISCOVERY_ROTATE_FAILED"));
+            outcome.rotation_failures.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -2191,8 +2195,6 @@ impl Worker {
         let mut due = self.started;
         let mut retry = 0;
         let mut last_attempt = None;
-        #[cfg(target_os = "linux")]
-        let mut pending_rotate = None;
         loop {
             if self.stopping.load(Ordering::Acquire) {
                 break;
@@ -2267,10 +2269,6 @@ impl Worker {
             }
             let mut wait = PARK_MS;
             if actor == Some(generation) && self.current(generation) {
-                #[cfg(target_os = "linux")]
-                if let Some(overlap) = pending_rotate.take() {
-                    self.rotate(overlap);
-                }
                 #[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
                 if std::mem::take(&mut self.forced) {
                     due = Instant::now();
@@ -2323,8 +2321,7 @@ impl Worker {
                         };
                         match self.command(command) {
                             Woke::Stop | Woke::Gone => return self.close(),
-                            #[cfg(target_os = "linux")]
-                            Woke::Rotate(overlap) => self.rotate(overlap),
+                            Woke::Rotate(overlap, outcome) => self.rotate(overlap, &outcome, self.current(generation)),
                             Woke::Timeout => {}
                         }
                     }
@@ -2369,8 +2366,9 @@ impl Worker {
             }
             match self.wait(wait) {
                 Woke::Stop | Woke::Gone => break,
-                #[cfg(target_os = "linux")]
-                Woke::Rotate(overlap) => pending_rotate = Some(overlap),
+                Woke::Rotate(overlap, outcome) => {
+                    self.rotate(overlap, &outcome, actor == Some(generation) && self.current(generation))
+                }
                 Woke::Timeout => {}
             }
         }
@@ -2770,8 +2768,7 @@ impl Worker {
         match command {
             Command::Stop => Woke::Stop,
             Command::Wake => Woke::Timeout,
-            #[cfg(target_os = "linux")]
-            Command::Rotate(overlap) => Woke::Rotate(overlap),
+            Command::Rotate(overlap, outcome) => Woke::Rotate(overlap, outcome),
             Command::ReplaceSeeds(seeds) => {
                 if self.seeds != seeds {
                     self.seeds = seeds;
@@ -3142,6 +3139,14 @@ impl Node {
     /// A published flag is never enough: only a join handle that already ended is reaped, and a
     /// task that ended without publishing is reported as a panic, never as a quiet success.
     fn reap_discovery(&mut self) {
+        if let Some(discovery) = &self.discovery {
+            let failures = discovery
+                .completion
+                .outcome
+                .rotation_failures
+                .swap(0, Ordering::Relaxed);
+            self.report_rotation_failures(failures);
+        }
         if self.discovery.as_ref().is_some_and(|discovery| {
             DiscoveryCleanup {
                 completion: Arc::clone(&discovery.completion),
@@ -3184,6 +3189,8 @@ impl Node {
         } else {
             None
         };
+        let failures = cleanup.completion.outcome.rotation_failures.swap(0, Ordering::Relaxed);
+        self.report_rotation_failures(failures);
         if let Some(code) = diagnostic {
             self.stats.control_errors += 1;
             self.record_drop_code(code, 1);
@@ -3194,6 +3201,14 @@ impl Node {
                 self.record_drop(error);
             }
             self.discovery_cleanup = None;
+        }
+    }
+
+    fn report_rotation_failures(&mut self, failures: u64) {
+        if failures != 0 {
+            self.stats.control_errors = self.stats.control_errors.saturating_add(failures);
+            self.telemetry
+                .add(crate::telemetry::Counter::DiscoveryRotationFailures, failures);
         }
     }
 
@@ -3276,7 +3291,6 @@ impl Node {
     /// Queue a secret rotation; the worker alone touches the record.
     ///
     /// The window is validated here so an out-of-range value never reaches the worker.
-    #[cfg(target_os = "linux")]
     pub fn rotate_discovery_secret(&mut self, overlap_ms: u64) -> Result<()> {
         if overlap_ms > super::DISCOVERY_OVERLAP_MS_MAX {
             return Err(bee_core::DecodeError::OutOfRange {
@@ -3290,7 +3304,7 @@ impl Node {
         };
         discovery
             .control()
-            .try_send(Command::Rotate(overlap_ms))
+            .try_send(Command::Rotate(overlap_ms, Arc::clone(&discovery.completion.outcome)))
             .map_err(|error| match error {
                 TrySendError::Full(_) => Error::Discovery(bee_core::DiscoveryError::QueueFull),
                 TrySendError::Disconnected(_) => Error::Discovery(bee_core::DiscoveryError::WorkerGone),

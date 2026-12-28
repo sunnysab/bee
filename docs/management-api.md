@@ -459,6 +459,10 @@ Guest 网络接入只使用节点级 Guest 地址与精确数据包授权；管�
 
 写文件和同步在后台执行。`applying` 时声明可能仍是旧配置；返回顶层 `durable` 只说明该 patch 文件写入并确认目录同步，`effective.durable` 才表示整份有效配置与磁盘一致并已经激活。临时 overlay 不随别的持久 patch 写入文件。Windows 在受保护目录内核对原文件、刷新暂存文件并同卷替换，但不能确认目录项的断电持久性。因此，即使替换成功，`--durable` 也会返回 `durable:false` 和 `CONFIG_DIRECTORY_SYNC_FAILED`，CLI 退出码为 5。不要把这个结果当作文件未改变。目录同步或后端激活失败时文件可能已变更；对照 `config.reload_status` 与实际文件再修正，重启会读盘。后端失败不自动恢复旧允许或重试，`degraded` 可能来自其他尚未恢复的组件。
 
+### 成员发现密钥轮换
+
+Linux 和 Windows 的 `connectivity.dht_secret_rotate` 要求启用 `connectivity-dht`、本机操作员权限、全网 `MANAGE_PEERING` 和幂等 key。`overlap_ms` 默认为 0，最大为 600000，指定旧密钥在当前进程内的重叠窗口。`queued` 仅表示请求已入队，不表示工作线程已替换本机记录，也不会向其他成员分发新密钥。每个地址族的工作线程按各自的控制队列顺序处理轮换。两个地址族共享记录锁，但切换来源时不保证跨队列的受理顺序。处理时若后端未就绪或轮换失败，不自动重试。节点在后续轮询或清理时汇总失败次数。只有编译并启用遥测采集时，`discovery_rotation_failures_total` 才累计这次汇总；关闭采集期间已消费的失败不会补记。单独等待停机完成不保证统计已更新，该指标不能作为单次轮换的持久回执。Windows 要求受保护的本地 NTFS 目录和支持按句柄替换的文件系统；替换后若无法确认新记录身份，不继续使用旧记录。不要把排队回执当成轮换成功的依据。
+
 ### 本地运行期连通性
 
 下列快捷写入要求 `admin_local_operator`、全网 `MANAGE_PEERING`、对应编译功能和幂等 key；只改本机运行期 overlay，不写配置文件，不替代 `bee admin connectivity list|set` 所操作的治理策略。

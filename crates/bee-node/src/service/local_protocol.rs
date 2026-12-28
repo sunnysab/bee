@@ -437,14 +437,14 @@ pub(super) fn stun_status(node: &mut Node, now: u64) -> mc::LocalStunStatus {
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+#[cfg(feature = "connectivity-dht")]
 pub(super) fn dht_seeds_refresh(node: &mut Node) -> Result<mc::LocalDhtSeedsRefreshed> {
     Ok(mc::LocalDhtSeedsRefreshed {
         seeds_count: node.refresh_discovery_seeds()?,
     })
 }
 
-#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+#[cfg(feature = "connectivity-dht")]
 pub(super) fn dht_secret_rotate(
     node: &mut Node,
     params: &mc::DhtSecretRotateParams,

@@ -16,7 +16,8 @@ use windows::{
         Foundation::OBJECT_ATTRIBUTES,
         Storage::FileSystem::{
             FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
-            FILE_SYNCHRONOUS_IO_NONALERT, FileRenameInformation, NtCreateFile, NtSetInformationFile,
+            FILE_SYNCHRONOUS_IO_NONALERT, FileRenameInformation, FileRenameInformationEx, NtCreateFile,
+            NtSetInformationFile,
         },
     },
     Win32::{
@@ -457,10 +458,25 @@ impl ProtectedDir {
         Ok(file)
     }
 
+    /// 轮换期间新旧对象都保持加锁，NTFS 替换已打开的目标要求共享删除。
+    pub(crate) fn open_rotatable(&self, name: &OsStr) -> io::Result<File> {
+        let file = open_component_with(self.parent(), name, false, false, true, None)?;
+        check_object(&file, &self.user, false, Scope::Private)?;
+        Ok(file)
+    }
+
     /// 新建可通过句柄发布的暂存文件。
     pub fn create_staging_file(&self, name: &OsStr) -> io::Result<File> {
+        self.stage(name, false)
+    }
+
+    pub(crate) fn stage_rotatable(&self, name: &OsStr) -> io::Result<File> {
+        self.stage(name, true)
+    }
+
+    fn stage(&self, name: &OsStr, share_delete: bool) -> io::Result<File> {
         let descriptor = creation_descriptor(&self.user)?;
-        let file = open_component_with_delete(self.parent(), name, false, true, false, Some(&descriptor), true)?;
+        let file = open_component_with_delete(self.parent(), name, false, true, share_delete, Some(&descriptor), true)?;
         if let Err(error) = check_object(&file, &self.user, false, Scope::Private) {
             Self::discard(&file)?;
             return Err(error);
@@ -504,13 +520,33 @@ impl ProtectedDir {
             Err(error) => return Err(error),
         }
         file.sync_all()?;
+        self.rename_file(file, destination, false)
+    }
+
+    /// 只替换仍指向原持锁对象的目标，不支持 POSIX 重命名的系统直接返回错误。
+    pub(crate) fn replace_locked(&self, file: &File, destination: &OsStr, current: &File) -> io::Result<()> {
+        check_object(file, &self.user, false, Scope::Private)?;
+        file.sync_all()?;
+        self.verify_file(destination, current)?;
+        if file_id(file)? == file_id(current)? {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "same file"));
+        }
+        self.rename_file(file, destination, true)
+    }
+
+    fn rename_file(&self, file: &File, destination: &OsStr, replace: bool) -> io::Result<()> {
         #[repr(C)]
         struct RenameInfo {
-            replace: u8,
+            flags: u32,
             root: HANDLE,
             length: u32,
             name: [u16; 1],
         }
+        let class = if replace {
+            FileRenameInformationEx
+        } else {
+            FileRenameInformation
+        };
         let name: Vec<u16> = destination.encode_wide().collect();
         let offset = std::mem::offset_of!(RenameInfo, name);
         let bytes = offset + name.len() * 2;
@@ -518,6 +554,8 @@ impl ProtectedDir {
         let info = storage.as_mut_ptr().cast::<RenameInfo>();
         // SAFETY: storage 对齐并包含完整的 FILE_RENAME_INFO 和文件名。
         unsafe {
+            // FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS；普通发布保持全零。
+            (*info).flags = if replace { 0x01 | 0x02 } else { 0 };
             (*info).root = HANDLE(self.parent().as_raw_handle());
             (*info).length = (name.len() * 2) as u32;
             std::ptr::copy_nonoverlapping(name.as_ptr(), std::ptr::addr_of_mut!((*info).name).cast(), name.len());
@@ -527,7 +565,7 @@ impl ProtectedDir {
                 &mut status,
                 info.cast(),
                 bytes as u32,
-                FileRenameInformation,
+                class,
             );
             if result.0 < 0 {
                 Err(io::Error::from_raw_os_error(RtlNtStatusToDosError(result) as i32))

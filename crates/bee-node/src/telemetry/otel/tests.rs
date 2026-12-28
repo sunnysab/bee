@@ -15,7 +15,11 @@ use std::{
 
 #[test]
 fn instrument_cardinality_is_fixed() {
-    assert_eq!(INSTRUMENTS, 62);
+    assert_eq!(INSTRUMENTS, 63);
+    assert_eq!(
+        Counter::DiscoveryRotationFailures.name(),
+        "discovery_rotation_failures_total"
+    );
     assert_eq!(
         Counter::PortMappingEnableAttempts.name(),
         "port_mapping_enable_attempts_total"

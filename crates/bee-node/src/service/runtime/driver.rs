@@ -103,15 +103,13 @@ fn dispatch(
     let (wall, now, host_mode) = (context.wall, context.now, context.mode == Mode::Host);
     match command {
         #[cfg(feature = "connectivity-dht")]
-        #[cfg(target_os = "linux")]
-        Command::DhtSeedsRefresh => LocalOutcome::Deferred(local_success(
+        Command::DhtSeedsRefresh => LocalOutcome::Deferred(local::local_success(
             id,
             local::dht_seeds_refresh(node),
             bee_control_protocol::proto::response::Outcome::LocalDhtSeedsRefresh,
         )),
         #[cfg(feature = "connectivity-dht")]
-        #[cfg(target_os = "linux")]
-        Command::DhtSecretRotate(params) => LocalOutcome::Deferred(local_success(
+        Command::DhtSecretRotate(params) => LocalOutcome::Deferred(local::local_success(
             id,
             local::dht_secret_rotate(node, &params),
             bee_control_protocol::proto::response::Outcome::LocalDhtSecretRotate,
