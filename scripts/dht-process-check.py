@@ -37,12 +37,14 @@ LAB = ROOT / 'scripts/netns-tcp-lab.py'
 TICKET_LEN = 163
 SECRET_LEN = 74
 UNDERLAY = ('10.217.0.1', '10.217.0.2', '10.217.0.3')
-# telemetry.rs 的 counter 名称；只读判定用到的五项。
+# 只采集发现、认证和路径建立相关的计数。
 MONITORED = (
     'dht_lookup_attempts_total',
     'dht_announce_attempts_total',
     'dht_bootstrap_failures_total',
     'discovery_candidates_authenticated_total',
+    'discovery_candidates_rejected_total',
+    'dial_timeouts_total',
     'candidate_to_path_success_total',
 )
 CASES = {}
@@ -146,7 +148,7 @@ def member_namespaces(ports, bootstrap):
         'dnat to 127.0.0.1',
     ])
     for index in range(2):
-        actor = BASE.Actor(['unshare', '--net', '--', sys.executable, '-B', str(LAB), '--hold'],
+        actor = BASE.Actor(['unshare', '--net', '--', sys.executable, '-B', str(LAB), '--hold', str(DEADLINE)],
                            WORK, f'dht-netns-{index}')
         ACTORS.append(actor)
         row = actor.wait()
@@ -160,6 +162,10 @@ def member_namespaces(ports, bootstrap):
         for argv in (['ip', 'link', 'set', 'lo', 'up'],
                      ['ip', 'address', 'add', local + '/24', 'dev', 'eth0'],
                      ['ip', 'link', 'set', 'eth0', 'up'],
+                     # Mesh 按监听地址绑定设备。仅在自建成员 netns 内让 veth 持有
+                     # 夹具公布的地址，否则即使 DNAT 成功，握手包仍从 lo 发出。
+                     ['ip', 'address', 'del', '127.0.0.1/8', 'dev', 'lo'],
+                     ['ip', 'address', 'add', '127.0.0.1/32', 'dev', 'eth0'],
                      ['sysctl', '-qw', 'net.ipv4.conf.eth0.route_localnet=1']):
             checked(ns_command(row, *argv))
         install_nat(ns_command(row), [
@@ -309,11 +315,12 @@ class Plane:
     def observe(self, index):
         """一次只读采样：DHT 是否启用、lookup 次数、邻居、可达行与关键计数。"""
         status = self.status(index)
-        _, counters, _ = self.stats(index)
+        stats, counters, _ = self.stats(index)
         connectivity = status['connectivity']['dht']
         return {
             'dht_enabled': connectivity['enabled'],
             'dht': connectivity,
+            'drops': {item['name']: item['value'] for item in stats.get('drops', []) if item['value']},
             'lookup_attempts': counters['dht_lookup_attempts_total'],
             'neighbors': status['diagnostics']['neighbors'],
             'reachable': status['diagnostics']['reachable'],
@@ -323,11 +330,11 @@ class Plane:
     def observe_both(self):
         return {index: self.observe(index) for index in range(2)}
 
-    def inspect(self, index):
+    def inspect(self, index, peer):
         socket_path = self.configs[index]['control_socket']
-        text = checked([str(BINARY), 'member', 'show', '--socket', socket_path])
+        text = checked([str(BINARY), 'member', 'show', peer, '--socket', socket_path])
         route_lines = [line.strip() for line in text.splitlines()
-                       if line.strip().startswith('route:')]
+                       if line.split() == ['已安装路由', '直连']]
         require(route_lines, f'SHOW_WITHOUT_ROUTE:{index}')
         _, _, line = self.stats(index)
         return {'route_lines': route_lines, 'stats_line': line}
@@ -456,10 +463,23 @@ def prepare(public, bootstrap, ports):
 
 # ---------------------------------------------------------------- 判定
 
+def discovery_evidence(row):
+    dht = row['dht']
+    fields = ('state', 'querying', 'sequence', 'generation', 'hints_count', 'error')
+    result = {key: dht.get(key) for key in ('read_only', 'sequence', 'generation', 'hints_count', 'last_error')}
+    for family in ('ipv4', 'ipv6'):
+        view = dht.get(family) or {}
+        result[family] = {key: view.get(key) for key in fields}
+    result['drops'] = row['drops']
+    result['counters'] = row['counters']
+    return result
+
+
 def side_evidence(rows):
     return {
         str(index): {
             'dht_enabled': row['dht_enabled'],
+            'discovery': discovery_evidence(row),
             'lookup_attempts': row['lookup_attempts'],
             'neighbors': row['neighbors'],
             'reachable': row['reachable'],
@@ -789,6 +809,8 @@ def inner(binary, lab_binary, router, out_dir, outer_netns_fd):
         }
 
         # 正控：合规记录出现后，两侧只靠 DHT 找到彼此。
+        CASES['before_publish'] = {str(i): discovery_evidence(row) for i, row in rows.items()}
+        changes = CASES['positive_lookup_changes'] = []
         positive_reply, positive_publish_seconds = publish(router_actor, {
             'op': 'publish',
             'secret': str(WORK / 'router.secret'),
@@ -804,6 +826,9 @@ def inner(binary, lab_binary, router, out_dir, outer_netns_fd):
         deadline = started + 150
         while True:
             rows = plane.observe_both()
+            sample = {str(i): discovery_evidence(row) for i, row in rows.items()}
+            if not changes or changes[-1]['sides'] != sample:
+                changes.append({'seconds': round(time.monotonic() - started, 3), 'sides': sample})
             problems = positive_problems(rows, ports, members)
             if not problems:
                 break
@@ -855,7 +880,7 @@ def inner(binary, lab_binary, router, out_dir, outer_netns_fd):
                     f'POSITIVE_ANNOUNCE_COUNTER:{index}')
             require(counters['dht_bootstrap_failures_total'] == 0,
                     f'POSITIVE_BOOTSTRAP_FAILURE_COUNTER:{index}')
-            inspected = plane.inspect(index)
+            inspected = plane.inspect(index, peer)
             evidence[str(index)] = {
                 'peer': peer,
                 'discovery_initiator': initiator,

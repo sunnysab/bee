@@ -109,12 +109,12 @@ def owned_child(address=None, port=None):
             raise RuntimeError('FIXED_TEST_ADDRESS_OR_PORT_REQUIRED')
 
 
-def hold():
+def hold(timeout):
     print(
         json.dumps({'pid': os.getpid(), 'inode': os.stat('/proc/self/ns/net').st_ino}),
         flush=True,
     )
-    ready, _, _ = select.select([sys.stdin], [], [], DEADLINE)
+    ready, _, _ = select.select([sys.stdin], [], [], timeout)
     if ready:
         sys.stdin.readline()
 
@@ -1450,7 +1450,7 @@ def self_test():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--self-test', action='store_true')
-    parser.add_argument('--hold', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--hold', nargs='?', type=int, const=DEADLINE, help=argparse.SUPPRESS)
     parser.add_argument('--backend', nargs=3, help=argparse.SUPPRESS)
     parser.add_argument('--client', nargs=4, help=argparse.SUPPRESS)
     parser.add_argument('--case', nargs=3, help=argparse.SUPPRESS)
@@ -1462,9 +1462,9 @@ def main():
     if args.self_test:
         self_test()
         return 0
-    if args.hold:
+    if args.hold is not None:
         owned_child()
-        hold()
+        hold(args.hold)
         return 0
     if args.backend:
         owned_child(args.backend[0], int(args.backend[1]))
