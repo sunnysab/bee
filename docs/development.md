@@ -117,7 +117,7 @@ cargo build --locked -p bee-cli
 .\target\debug\bee.exe --version
 ```
 
-Windows 支持成员库的 UDP/TCP、网卡枚举、跨网关系运行路径和本地控制组件。`bee.exe` 支持 `identity`、`doctor`、`ticket`、`member join/run/status/stop/show/stats/bench` 和 `service install/uninstall/start/stop/status`；成员默认使用 userspace 模式。host 模式使用 Wintun，需要提升权限，详见[Windows 前台成员](member-daemon.md#windows-前台成员)。跨网关系和材料通过本地控制管道与管理 API 配置，`bee peering` 管理子命令当前仅 Linux 提供。Windows 系统服务按网络实例注册为 `Bee-<instance>`，由 LocalSystem 账户运行；实例注册表位于 `%ProgramData%\Bee\networks.d`，详见[Windows 服务](member-daemon.md#windows-服务)。
+Windows 支持成员库的 UDP/TCP、网卡枚举、跨网关系运行路径和本地控制组件。`bee.exe` 支持 `identity`、`doctor`、`ticket`、`join`、`member run/status/stop/show/stats/bench` 和 `service install/uninstall/start/stop/status`；`up` 和 `member run` 默认使用 userspace 模式，Windows 服务使用 host 模式。host 模式使用 Wintun，需要提升权限，详见[Windows 前台成员](member-daemon.md#windows-前台成员)。跨网关系和材料通过本地控制管道与管理 API 配置，`bee peering` 管理子命令当前仅 Linux 提供。Windows 系统服务按网络实例注册为 `Bee-<instance>`，由 LocalSystem 账户运行；实例注册表位于 `%ProgramData%\Bee\networks.d`，详见[Windows 服务](member-daemon.md#windows-服务)。
 
 Windows 上本地身份、管理状态和控制入口使用 `bee_local_config` 的受保护目录。目录必须从创建起保持私有；已有目录曾经授予过其他账户更改权限时，不能通过收紧 DACL 把它当成新的可信目录。库逐层检查并固定祖先与最终目录；祖先可以允许其他账户创建无关的子项，但不能允许其替换已验证的组件或改变组件安全属性。专用目录和新文件在创建时设置独立的 DACL，运行账户可读写数据，SYSTEM 和本机管理员属于可信主体。UNC、盘符映射到非本地卷、非 NTFS 卷、重解析点及硬链接不受支持。
 

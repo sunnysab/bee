@@ -1,6 +1,6 @@
 # 成员配置、运行与本地控制
 
-`bee member run [--mode host|userspace] [--policy FILE] [--json] [--trace-startup] <member.toml>` 在 Linux 前台运行一个成员，缺省为 `host`。host 模式在进程当前 network namespace 创建 TUN，需要 `/dev/net/tun` 和 `CAP_NET_ADMIN`；userspace 模式不打开 TUN，也不安装内核路由。两个模式均通过本地控制 socket、SIGINT 或 SIGTERM 停止。隔离环境需要在启动进程之前选择其 network namespace。
+`bee member run [--mode host|userspace] [--policy FILE] [--json] [--trace-startup] <member.toml>` 在 Linux 前台运行一个成员，默认使用 `userspace`。如果原有脚本依赖自动创建 TUN 和安装路由，请显式指定 `--mode host`。host 模式在进程当前 network namespace 创建 TUN，需要 `/dev/net/tun` 和 `CAP_NET_ADMIN`；userspace 模式不打开 TUN，也不安装内核路由。两个模式均通过本地控制 socket、SIGINT 或 SIGTERM 停止。隔离环境需要在启动进程之前选择其 network namespace。
 
 [双成员快速开始](two-member-quickstart.md)演示 userspace 运行，其中[两台 Linux 主机（host 模式）](two-member-quickstart.md#两台-linux-主机host-模式)介绍 host 模式部署。Guest 使用[独立配置](guest-runtime.md)。
 
@@ -8,7 +8,7 @@
 
 建议使用 `bee member join` 生成配置，参见[入网材料](node-provisioning.md)。成员配置是当前运行用户所有、对组和其他用户关闭的普通文件，不跟随符号链接，大小至多 64 KiB；未知或重复字段会被拒绝。路径使用绝对路径。`member.toml` 是本地配置，不是网络 profile 或治理声明。
 
-运行的成员读取启动命令指定的文件。随包模板通过 `bee member run --instance NAME` 读取[注册表](management-api.md)中的 `member_config`，下例使用 `office` 实例；`join` 默认却写到状态目录，除非使用 `--config-output` 指定服务路径。修改前用 `systemctl cat bee@office.service` 核对 `ExecStart`，同时检查是否存在 drop-in；以实际服务路径为准，不要假定状态目录里的同名文件会被读取。修改服务使用的配置后，按维护窗口执行 `sudo systemctl restart bee@office.service` 使配置重新加载；重启会中断现有会话。
+运行的成员读取启动命令指定的文件。随包 systemd 模板通过 `bee member run --json --mode host --instance NAME` 读取[注册表](management-api.md)中的 `member_config`，下例使用 `office` 实例；`join` 默认却写到状态目录，除非使用 `--config-output` 指定服务路径。修改前用 `systemctl cat bee@office.service` 核对 `ExecStart`，同时检查是否存在 drop-in；以实际服务路径为准，不要假定状态目录里的同名文件会被读取。修改服务使用的配置后，按维护窗口执行 `sudo systemctl restart bee@office.service` 使配置重新加载；重启会中断现有会话。
 
 | 字段 | 用途 |
 | --- | --- |
