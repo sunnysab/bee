@@ -105,7 +105,7 @@ impl Server {
         }
         self.receiver.close();
         while let Ok(Some(request)) = self.receiver.try_recv() {
-            let _ = request.reply.send(super::stopping_response(request.decoded.as_ref()));
+            request.reject_stopping();
         }
     }
 

@@ -1,4 +1,6 @@
-//! Windows 的成员配置、前台循环和命名管道入口。
+//! Windows 的成员配置、前台启动和命名管道入口。
+#[path = "driver.rs"]
+mod driver;
 use super::connectivity;
 use super::host::{self, Host};
 use super::{NodeEvent, PublishedEvent};
@@ -494,8 +496,22 @@ async fn wait_signal(receiver: &mut Option<oneshot::Receiver<()>>) {
     }
 }
 
+enum PendingStop {
+    Local {
+        reply: oneshot::Sender<proto::Response>,
+        id: String,
+    },
+}
+type StopReply = Option<PendingStop>;
+fn combine(result: Result<()>, cleanup: Result<()>) -> Result<()> {
+    match (result, cleanup) {
+        (Err(error), Err(close)) => Err(Error::Io(std::io::Error::other(format!("{error}; cleanup: {close}")))),
+        (Err(error), _) | (_, Err(error)) => Err(error),
+        _ => Ok(()),
+    }
+}
 async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) -> Result<()> {
-    let (mut service_stop, mut service_ready, starting, stopping) = match service {
+    let (mut service_stop, service_ready, starting, stopping) = match service {
         Some(ServiceControl {
             stop,
             ready,
@@ -590,7 +606,7 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
     });
     let mut server = control::Server::bind_pair(&config.control_socket, config.admin_socket.as_deref().zip(admin))?;
     let declared_binds = config.bind.clone();
-    let mut bindings = WindowsBindings::new(declared_binds);
+    let bindings = WindowsBindings::new(declared_binds);
     let peering_floor = config.management.state_file.with_extension("peering-floor");
     let peering_control = config.management.state_file.with_extension("peering-control");
     let mut node = Node::bind_member_dynamic(
@@ -641,7 +657,7 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
     #[cfg(not(feature = "otel"))]
     let _ = statistics.endpoint();
     let mut dns_published = super::dns::DnsPublisher::default();
-    let dns = if let Some(listen) = dns {
+    let mut dns = if let Some(listen) = dns {
         let server = super::dns::DnsServer::bind(listen, super::dns::DnsZone::default()).await?;
         dns_published.publish(&node, &server, []);
         Some(server)
@@ -649,196 +665,37 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
         None
     };
     let mut host = None;
-    enum WindowsStop {
-        Local {
-            reply: oneshot::Sender<proto::Response>,
-            id: String,
+    let mut stop_reply = None;
+    let result = driver::run(driver::Member {
+        node: &mut node,
+        connectivity: &mut connectivity,
+        inputs: &mut server,
+        stop_reply: &mut stop_reply,
+        dns: &mut dns,
+        dns_published,
+        mode,
+        statistics_mode: statistics.mode(),
+        platform: driver::Platform {
+            service_stop,
+            console_stop,
+            service_ready,
+            stopping,
+            tunnel,
+            host: &mut host,
+            bindings,
         },
-    }
-    let mut stop_reply: Option<WindowsStop> = None;
-    let result: Result<()> = async {
-        if let Some(identity) = tunnel {
-            let opened = host.insert(Host::open(identity).await?);
-            opened.attach(&mut node)?;
-        }
-    match crate::permit::interface::snapshot() {
-        Ok(adapters) => {
-            bindings.refresh(&mut node, &mut connectivity, &adapters, 0)?;
-        }
-        Err(error) if crate::permit::interface::is_snapshot_unavailable(&error) => {}
-        Err(error) => return Err(error),
-    }
-    connectivity.start(&mut node, 0)?;
-    let notification = emit(NodeEvent::WindowsReady {
-        node: hex(&node.id()),
-        public: hex(&node.identity.public()),
-        network: hex(&network),
-        bind: node.addresses()?,
-        mode: mode.as_str(),
-        tun: host.as_ref().map(Host::status),
-    });
-    // 命名管道请求只在前台事件和可选服务通知均完成后分发。
-    let startup_ready = notification.map(|()| {
-        if let Some(ready) = service_ready.take() {
-            ready();
-        }
-        true
-    })?;
-
-    let start = Instant::now();
-        let mut next_targets = 0;
-        loop {
-            server.check().await?;
-            let now = start.elapsed().as_millis() as u64;
-            let wall = wall()?;
-            let delay = Duration::from_millis(if node.bench.running() { 10 } else { 50 });
-            tokio::select! {
-                biased;
-                _ = wait_signal(&mut service_stop) => break,
-                _ = wait_signal(&mut console_stop) => break,
-                request = server.receiver.recv() => {
-                    let Some(Some(control::Request {
-                        decoded,
-                        reply,
-                        trusted,
-                        ..
-                    })) = request
-                    else {
-                        return Err(Error::ServiceRuntime(bee_core::ServiceRuntimeError::ListenerStopped));
-                    };
-                    let Some(decoded) = decoded else {
-                        continue;
-                    };
-                    let context = super::local_protocol::Context { wall, now, mode, startup_ready, host: host.as_ref() };
-                    if let Some(local) =
-                        super::local_protocol::parse_decoded(&decoded, trusted)
-                    {
-                        match local {
-                            Err(response) => {
-                                let _ = reply.send(response);
-                            }
-                            Ok(local) => match local.command {
-
-                                super::local_protocol::Command::Stop => {
-                                    if let Some(stopping) = stopping {
-                                        stopping();
-                                    }
-                                    stop_reply = Some(WindowsStop::Local {
-                                        reply,
-                                        id: local.id,
-                                    });
-                                    break;
-                                }
-                                command => {
-                                    let result = context.execute(&mut node, command, &local.id, statistics.mode());
-                                    let _ = reply.send(super::local_protocol::local_response(&local.id, result));
-                                }
-                            },
-                        }
-                        continue;
-                    }
-                    let response = command(
-                        &mut node,
-                        &decoded,
-                        &context,
-                        statistics.mode(),
-                    );
-                    let _ = reply.send(response);
-                }
-                ready = async {
-                    match host.as_ref() {
-                        Some(host) => host.ready().await,
-                        None => std::future::pending().await,
-                    }
-                } => { ready?; },
-                ready = node.ready() => { ready?; },
-                _ = tokio::task::yield_now(), if node.bench.sending() || host.is_some() && !node.inbox.is_empty() => {},
-                _ = tokio::time::sleep(delay) => {},
-            }
-            let now = start.elapsed().as_millis() as u64;
-            let wall = self::wall()?;
-            match crate::permit::interface::snapshot() {
-                Ok(adapters) => {
-                    if let Err(error) = bindings.refresh(&mut node, &mut connectivity, &adapters, now) {
-                        node.record_drop(error);
-                    }
-                }
-                Err(error) if crate::permit::interface::is_snapshot_unavailable(&error) => {}
-                Err(error) => return Err(error),
-            }
-            #[cfg(feature = "connectivity-mapping")]
-            connectivity.poll_mapping(&mut node, now).await;
-            connectivity.poll(&mut node, now)?;
-            if let Err(error) = node.poll(wall, now) {
-                if WindowsBindings::recoverable(&error) {
-                    node.record_drop(error);
-                } else {
-                    return Err(error);
-                }
-            }
-            if let Some(server) = &dns {
-                dns_published.publish(&node, server, []);
-            }
-            if let Some(host) = &mut host {
-                host.pump(&mut node, wall, now)?;
-            }
-            node.bench_tick(now);
-            if now >= next_targets {
-                next_targets = now.saturating_add(2_000);
-                let targets: Vec<_> = node
-                    .trust
-                    .members
-                    .iter()
-                    .filter(|(peer, member)| {
-                        **peer != node.id() && member.data && !node.mesh_target_registered(**peer)
-                    })
-                    .map(|(peer, _)| *peer)
-                    .take(8)
-                    .collect();
-                for peer in targets {
-                    if let Err(error) = node.connect_mesh(peer) {
-                        node.record_drop(error);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
+    })
     .await;
-    let control_result = server.quiesce().await;
-    let dns_result = match dns {
-        Some(server) => server.shutdown().await.map_err(Error::from),
-        None => Ok(()),
-    };
-    if host.is_some() {
-        node.withdraw_address_forwarding();
-    }
-    let discovery_result = connectivity::shutdown(&mut node).await;
-    #[cfg(feature = "connectivity-mapping")]
-    let discovery_result = discovery_result.and(connectivity.finish_rebind().await);
     let management_result = node.shutdown_management().await;
     drop(node);
     let host_result = match host {
         Some(host) => host.close().await,
         None => Ok(()),
     };
-    let combine = |result: Result<()>, cleanup: Result<()>| match (result, cleanup) {
-        (Err(error), Err(close)) => Err(Error::Io(std::io::Error::other(format!("{error}; cleanup: {close}")))),
-        (Err(error), _) | (_, Err(error)) => Err(error),
-        _ => Ok(()),
-    };
-    let result = [
-        control_result,
-        dns_result,
-        discovery_result,
-        management_result,
-        host_result,
-    ]
-    .into_iter()
-    .fold(result, combine);
+    let result = combine(combine(result, management_result), host_result);
     if let Some(pending) = stop_reply {
         match pending {
-            WindowsStop::Local { reply, id } => {
+            PendingStop::Local { reply, id } => {
                 let value = match &result {
                     Ok(()) => {
                         super::local_protocol::success(&id, Outcome::LocalStop(proto::Empty {})).unwrap_or_else(|_| {

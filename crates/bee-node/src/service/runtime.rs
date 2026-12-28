@@ -1,5 +1,6 @@
 //! 常驻成员运行时，在部署方指定的 namespace 中运行。
 use bee_core::RpcFailure;
+mod driver;
 mod lifecycle;
 mod network;
 mod running;
@@ -16,7 +17,7 @@ use self::running::{
     ManagedExposure, ManagedProxy, RetiringProxies, maintain_exposures, maintain_proxies, pause_proxies,
     retire_exposure,
 };
-use super::local_protocol::{self as local, Command, LocalRequest};
+use super::local_protocol as local;
 use super::{bridge::Bridge, member_config, *};
 #[cfg(test)]
 use crate::Limits;
@@ -46,7 +47,7 @@ use std::{
     path::Path,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 pub(super) fn decode<const N: usize>(v: &str) -> Result<[u8; N]> {
     crate::management_rpc::decode(v).map_err(|_| Error::Rpc(RpcFailure::InvalidArgument))
 }
@@ -61,7 +62,7 @@ pub(super) fn emit(event: NodeEvent) -> Result<()> {
     super::output::emit(event)
 }
 
-use local::{local_response, local_success};
+use local::local_success;
 
 /// Read-only connectivity facts for the local status command. Every value is read from state that
 /// already exists: no packet, Trust, Path, Hop epoch or metric is created by asking.
@@ -145,8 +146,7 @@ pub(super) fn routing_view(node: &Node) -> Option<RoutingObservation> {
 /// Native data-plane readiness. The lab controller already owns target intents, BFS control
 /// routes (including relayed hops), the session handshake, the planner and path installation, so
 /// the native loop drives it instead of rebuilding a worse subset of it.
-const ESTABLISH_RETRY_MS: u64 = 2000;
-const ESTABLISH_PEERS: usize = 8;
+use driver::ESTABLISH_RETRY_MS;
 
 #[derive(Default)]
 struct EstablishState {
@@ -160,17 +160,7 @@ fn establish(node: &mut Node, wall: u64, now: u64, state: &mut EstablishState) -
         .retain(|peer, _| node.trust.members.get(peer).is_some_and(|member| member.data));
     // Every permitted DATA member is an intent; the controller decides direct or relayed hops
     // from the signed topology it has actually observed.
-    // Skip already-registered peers BEFORE applying the cap: taking the first N and then
-    // filtering would starve every member beyond the cap forever.
-    let candidates: Vec<NodeId> = node
-        .trust
-        .members
-        .iter()
-        .filter(|(peer, member)| **peer != node.id() && member.data)
-        .map(|(peer, _)| *peer)
-        .filter(|peer| !node.mesh_target_registered(*peer))
-        .take(ESTABLISH_PEERS)
-        .collect();
+    let candidates = driver::mesh_targets(node);
     let mut events = Vec::new();
     for peer in candidates {
         if now < state.retry.get(&peer).copied().unwrap_or(0) {
@@ -265,11 +255,6 @@ pub(super) struct ManagementStop {
     pub key: String,
 }
 
-enum LocalOutcome {
-    Immediate(bee_control_protocol::proto::Response),
-    Deferred(Result<bee_control_protocol::proto::Response>),
-}
-
 pub(super) enum PendingStop {
     Local {
         reply: oneshot::Sender<bee_control_protocol::proto::Response>,
@@ -342,7 +327,7 @@ async fn serve_config(
         dns: dns_bind,
         ..
     } = cfg;
-    let mut binds = initial_binds.addresses();
+    let binds = initial_binds.addresses();
     let bind_interfaces = initial_binds.interfaces();
     let host_ipv6 = host
         .as_ref()
@@ -399,7 +384,7 @@ async fn serve_config(
             })
             .collect()
     };
-    let mut dynamic_bindings =
+    let dynamic_bindings =
         dynamic_binds.then(|| network::DynamicBindings::new(bind_plan, &initial_binds.candidates, initial_binds.waits));
     if let Some(bindings) = &dynamic_bindings {
         bindings.publish_status(&mut node);
@@ -470,741 +455,186 @@ async fn serve_config(
     let mut dns: Option<super::dns::DnsServer> = None;
     let mut stopped_event = None;
     let outcome: Result<()> = async {
-    node.set_statistics_enabled(statistics_mode != "off");
-    #[cfg(feature = "otel")]
-    let _exporter = statistics_endpoint.as_deref()
-        .map(|endpoint| {
-            crate::telemetry::otel::Exporter::start(node.statistics_registry(), endpoint)
-        })
-        .transpose()?;
-    #[cfg(not(feature = "otel"))]
-    let _ = statistics_endpoint;
-    if node.management_state().is_none() {
-        node.enable_management(management, None, initial, 0)?;
-    }
-    if let Some(policy) = auto_claim {
-        node.set_auto_claim_policy(policy)?;
-    }
-    if let Some(signer) = signer {
-        node.attach_management_signer(signer)?;
-    }
-    node.attach_peering_control_file(&peering_control, initial)?;
-    node.set_guest_publications(
-        guest_publications
-            .into_iter()
-            .map(|entry| (entry.relation, entry.guest, entry.valid_until)),
-    )?;
-    node.require_bridge_forwarding(host_mode && dataplane.is_none())?;
-    if let Some(config) = aggregate {
-        node.configure_aggregate(config)?;
-    }
-    node.configure_egress(egress)?;
-    let multicast_port = multicast_runtime.as_ref().map(|config| config.port);
-    if let Some(config) = multicast_runtime {
-        node.configure_multicast(config)?;
-    }
-    node.set_path_mode(path_mode)?;
-    let service_dir = directory.join("service");
-    node.enable_service_plane(&service_dir, initialize, initial, 0)?;
-    let mut last_host_mtu = None;
-    let (mut bridge, mut guest) = open_initialized_service(&mut node, &directory, initialize, initialized, |node| {
-        for (ticket, endpoints) in bootstraps {
-            node.add_bootstrap(ticket, endpoints, initial, 0)?;
+        node.set_statistics_enabled(statistics_mode != "off");
+        #[cfg(feature = "otel")]
+        let _exporter = statistics_endpoint
+            .as_deref()
+            .map(|endpoint| crate::telemetry::otel::Exporter::start(node.statistics_registry(), endpoint))
+            .transpose()?;
+        #[cfg(not(feature = "otel"))]
+        let _ = statistics_endpoint;
+        if node.management_state().is_none() {
+            node.enable_management(management, None, initial, 0)?;
         }
-        if let Some(selection) = dataplane {
-            let selection = selection.for_member_policy(node.member_firewall_configured());
-            match selection.mode {
-                bee_platform::dco::Mode::Relay => {
-                    node.enable_member_relay(selection.relay_backend())?
-                }
-                bee_platform::dco::Mode::Endpoint if selection.kernel() => {
-                    node.set_endpoint_backend(true, initial, 0)?
-                }
-                bee_platform::dco::Mode::Endpoint => {}
-            }
-            node.dataplane = Some(selection);
+        if let Some(policy) = auto_claim {
+            node.set_auto_claim_policy(policy)?;
         }
-        let guest = match host.as_ref() {
-            Some(policy) => Some(super::guest::member::Member::open(node, policy.clone())?),
-            None => None,
-        };
-        let bridge = match host {
-            Some(policy) => {
-                let mtu = if node.transports.tcp_only {
-                    bee_core::packetizer::DEFAULT_INNER_MTU
-                } else {
-                    host_tun_mtu(crate::bind::discover().ok()
-                        .and_then(|current| crate::bind::member_tun_mtu(&current, &binds, &bind_interfaces, &policy.tun_name)), host_ipv6)
-                };
-                let (tun, routes, tun_index) = bee_platform::host::open(policy, mtu)?;
-                startup_stage("tun_open");
-                last_host_mtu = Some(mtu);
-                node.exclude_tun_pmtu(tun_index);
-                node.transports.tun_mtu = tun.mtu();
-                Bridge::host(tun, routes)
+        if let Some(signer) = signer {
+            node.attach_management_signer(signer)?;
+        }
+        node.attach_peering_control_file(&peering_control, initial)?;
+        node.set_guest_publications(
+            guest_publications
+                .into_iter()
+                .map(|entry| (entry.relation, entry.guest, entry.valid_until)),
+        )?;
+        node.require_bridge_forwarding(host_mode && dataplane.is_none())?;
+        if let Some(config) = aggregate {
+            node.configure_aggregate(config)?;
+        }
+        node.configure_egress(egress)?;
+        let multicast_port = multicast_runtime.as_ref().map(|config| config.port);
+        if let Some(config) = multicast_runtime {
+            node.configure_multicast(config)?;
+        }
+        node.set_path_mode(path_mode)?;
+        let service_dir = directory.join("service");
+        node.enable_service_plane(&service_dir, initialize, initial, 0)?;
+        let mut last_host_mtu = None;
+        let (mut bridge, guest) = open_initialized_service(&mut node, &directory, initialize, initialized, |node| {
+            for (ticket, endpoints) in bootstraps {
+                node.add_bootstrap(ticket, endpoints, initial, 0)?;
             }
-            None => Bridge::default(),
-        };
-        Ok((bridge, guest))
-    })?;
-    bridge.set_local_multicast(multicast);
-    bridge.set_multicast_port(multicast_port);
-    let tun_name = bridge.tun_name().map(str::to_owned);
-    // 自有 TUN 属于硬禁止档：显式声明也不能把它当作出口。
-    if let Some(name) = &tun_name
-        && (bind_interfaces.iter().flatten().any(|bound| bound == name)
-            || dynamic_bindings
-                .as_ref()
-                .is_some_and(|bindings| bindings.declares_interface(name)))
-    {
-        return Err(Error::Invalid("BIND_USES_OWN_TUN"));
-    }
-    let mut dns_published = super::dns::DnsPublisher::default();
-    if let Some(address) = dns_bind {
-        let server = super::dns::DnsServer::bind(address, super::dns::DnsZone::default()).await?;
-        dns_published.publish(&node, &server, []);
-        dns = Some(server);
-    }
-    if connectivity.needs_management() {
-        let deadline = host_start + Duration::from_secs(5);
-        let prepared: Result<bool> = async {
-            loop {
-                if Instant::now() >= deadline {
-                    return Err(Error::ServiceRuntime(bee_core::ServiceRuntimeError::StartupTimeout));
+            if let Some(selection) = dataplane {
+                let selection = selection.for_member_policy(node.member_firewall_configured());
+                match selection.mode {
+                    bee_platform::dco::Mode::Relay => node.enable_member_relay(selection.relay_backend())?,
+                    bee_platform::dco::Mode::Endpoint if selection.kernel() => {
+                        node.set_endpoint_backend(true, initial, 0)?
+                    }
+                    bee_platform::dco::Mode::Endpoint => {}
                 }
-                let now = host_start.elapsed().as_millis() as u64;
-                let wall = wall()?;
-                node.poll(wall, now)?;
-                if let Some(server) = &dns {
-                    dns_published.publish(&node, server, []);
+                node.dataplane = Some(selection);
+            }
+            let guest = match host.as_ref() {
+                Some(policy) => Some(super::guest::member::Member::open(node, policy.clone())?),
+                None => None,
+            };
+            let bridge = match host {
+                Some(policy) => {
+                    let mtu = if node.transports.tcp_only {
+                        bee_core::packetizer::DEFAULT_INNER_MTU
+                    } else {
+                        host_tun_mtu(
+                            crate::bind::discover().ok().and_then(|current| {
+                                crate::bind::member_tun_mtu(&current, &binds, &bind_interfaces, &policy.tun_name)
+                            }),
+                            host_ipv6,
+                        )
+                    };
+                    let (tun, routes, tun_index) = bee_platform::host::open(policy, mtu)?;
+                    startup_stage("tun_open");
+                    last_host_mtu = Some(mtu);
+                    node.exclude_tun_pmtu(tun_index);
+                    node.transports.tun_mtu = tun.mtu();
+                    Bridge::host(tun, routes)
                 }
-                if let Some(permit) = &node.native_io.native { permit.check()?; }
-                if bridge.prepare(&mut node, wall, now)? {
+                None => Bridge::default(),
+            };
+            Ok((bridge, guest))
+        })?;
+        bridge.set_local_multicast(multicast);
+        bridge.set_multicast_port(multicast_port);
+        let tun_name = bridge.tun_name().map(str::to_owned);
+        // 自有 TUN 属于硬禁止档：显式声明也不能把它当作出口。
+        if let Some(name) = &tun_name
+            && (bind_interfaces.iter().flatten().any(|bound| bound == name)
+                || dynamic_bindings
+                    .as_ref()
+                    .is_some_and(|bindings| bindings.declares_interface(name)))
+        {
+            return Err(Error::Invalid("BIND_USES_OWN_TUN"));
+        }
+        let mut dns_published = super::dns::DnsPublisher::default();
+        if let Some(address) = dns_bind {
+            let server = super::dns::DnsServer::bind(address, super::dns::DnsZone::default()).await?;
+            dns_published.publish(&node, &server, []);
+            dns = Some(server);
+        }
+        if connectivity.needs_management() {
+            let deadline = host_start + Duration::from_secs(5);
+            let prepared: Result<bool> = async {
+                loop {
+                    if Instant::now() >= deadline {
+                        return Err(Error::ServiceRuntime(bee_core::ServiceRuntimeError::StartupTimeout));
+                    }
+                    let now = host_start.elapsed().as_millis() as u64;
+                    let wall = wall()?;
+                    node.poll(wall, now)?;
                     if let Some(server) = &dns {
                         dns_published.publish(&node, server, []);
                     }
-                    return Ok(true);
-                }
-                tokio::select! {
-                    _ = stop_signal(&mut signals) => return Ok(false),
-                    ready = node.ready() => ready?,
-                    ready = std::future::poll_fn(|cx| bridge.poll_ready(cx)) => ready?,
-                    _ = tokio::time::sleep(Duration::from_millis(5)) => {},
+                    if let Some(permit) = &node.native_io.native {
+                        permit.check()?;
+                    }
+                    if bridge.prepare(&mut node, wall, now)? {
+                        if let Some(server) = &dns {
+                            dns_published.publish(&node, server, []);
+                        }
+                        return Ok(true);
+                    }
+                    tokio::select! {
+                        _ = stop_signal(&mut signals) => return Ok(false),
+                        ready = node.ready() => ready?,
+                        ready = std::future::poll_fn(|cx| bridge.poll_ready(cx)) => ready?,
+                        _ = tokio::time::sleep(Duration::from_millis(5)) => {},
+                    }
                 }
             }
-        }.await;
-        if !prepared? {
-            return bridge.close_host();
+            .await;
+            if !prepared? {
+                return bridge.close_host();
+            }
         }
-    }
-    let mut queued_command = None;
-    let mut deferred_response: Option<(Result<bee_control_protocol::proto::Response>, Id, oneshot::Sender<bee_control_protocol::proto::Response>)> = None;
-    let start = host_start;
-    let mut proxies = std::collections::BTreeMap::<[u8; 16], ManagedProxy>::new();
-    let mut exposures = std::collections::BTreeMap::<[u8; 16], ManagedExposure>::new();
-    let mut retiring = RetiringProxies::default();
-    let mut establishing = EstablishState::default();
-    let mut udp_buffer = vec![[0; 65536]; crate::native::UDP_BATCH];
-    let mut next_proxy_refresh = 0;
-    let mut next_bind_refresh = 0;
-    let mut host_udp_budget: Option<usize> = None;
-    let mut network_changes = (!node.transports.tcp_only
-        && (binds.iter().any(|a| !a.ip().is_loopback()) || dynamic_bindings.is_some()))
-        .then(network::Changes::listen);
-    let watch_binds = host_mode
-        || network_changes.is_some()
-        || dynamic_bindings.is_some()
-        || bind_interfaces.iter().any(Option::is_some);
-    let mut stop = false;
-    let mut transport = match tcp_config {
-        None => None,
-        Some(config) => match super::transport::Transport::open(&node, config) {
-            Ok(transport) => Some(transport),
-            Err(error) => {
-                // A partially opened transport closes the shared capability before retirement.
-                if let Some(permit) = &node.native_io.native {
-                    permit.close();
-                }
-                let _ = node.poll(initial, 0);
-                return Err(error);
-            }
-        },
-    };
-    let result: Result<()> = async {    // Defer optional I/O until transports open, and keep failed starts inside backend cleanup.
-    let now = start.elapsed().as_millis() as u64;
-    if host_mode && !node.transports.tcp_only && node.native_io.native.is_none() {
-        node.crypto = std::sync::Arc::new(crate::crypto::Workers::new()?);
-    }
-    connectivity.start(&mut node, now)?;
-    let publish_startup = |event: &str, node: &Node, wall| -> Result<()> {
-        lifecycle::publish_ready(
-            host_mode,
-            event,
-            node,
-            tun_name.as_deref(),
-            path_mode.as_str(),
-            wall,
-        )
-    };
-    let startup_wall = wall()?;
-    let mut ready = emit_startup(host_mode, &mut node, |node| bridge.prepare(node, startup_wall, now), |node, event| publish_startup(event, node, startup_wall))?;
-
-        while !stop {
-            inputs.check().await?;
-            tokio::select! { biased; _ = stop_signal(&mut signals) => break, _ = std::future::ready(()) => {} }
-            retiring.reap(false).await?;
-            let now = start.elapsed().as_millis() as u64;
-            let wall = wall()?;
-            if watch_binds && now >= next_bind_refresh {
-                next_bind_refresh = now.saturating_add(1_000);
-                let current = crate::bind::discover();
-                let (links_changed, active_binds, active_names) =
-                    if let Some(bindings) = dynamic_bindings.as_mut() {
-                        let changed = if let Ok(interfaces) = &current {
-                            bindings.refresh(&mut node, interfaces, transport.is_none(), wall, now)
-                        } else {
-                            if bindings.has_interface_declaration() {
-                                node.set_bind_stale(true);
-                            }
-                            bindings.publish_status(&mut node);
-                            false
-                        };
-                        (changed, bindings.addresses(), bindings.names())
-                    } else {
-                        let changed = current.as_ref().is_ok_and(|interfaces| {
-                            network::Bindings {
-                                addresses: &mut binds,
-                                names: &bind_interfaces,
-                                automatic: initial_binds.automatic,
-                                literals: &initial_binds.literals,
-                            }
-                            .refresh(&mut node, interfaces, transport.is_none(), wall, now)
-                        });
-                        (changed, binds.clone(), bind_interfaces.clone())
-                    };
-                if links_changed {
-                    rpc.update_bind_interfaces(&active_names);
-                }
-                if current.is_err()
-                    && (bind_interfaces.iter().any(Option::is_some)
-                        || dynamic_bindings
-                            .as_ref()
-                            .is_some_and(network::DynamicBindings::has_interface_declaration))
-                {
-                    node.set_bind_stale(true);
-                }
-                if links_changed {
-                    #[cfg(feature = "connectivity-mapping")]
-                    connectivity.refresh_mapping(&mut node, &active_binds, now);
-                    node.invalidate_local_publication();
-                    #[cfg(feature = "connectivity-dht")]
-                    node.discovery_revoke_announcement();
-                }
-                if network_changes.as_mut().is_some_and(|watch| watch.poll(links_changed, wall, now)) {
-                    node.transports.reset_path_mtu(now);
-                    connectivity.network_changed(&mut node);
-                    if let Err(error) = node.probe_all(wall, now) {
-                        node.record_drop(error);
+        let transport = match tcp_config {
+            None => None,
+            Some(config) => match super::transport::Transport::open(&node, config) {
+                Ok(transport) => Some(transport),
+                Err(error) => {
+                    // A partially opened transport closes the shared capability before retirement.
+                    if let Some(permit) = &node.native_io.native {
+                        permit.close();
                     }
-                }
-                #[cfg(target_os = "linux")]
-                if let Ok(interfaces) = &current {
-                    let _ = node
-                        .transports
-                        .refresh_udp_links(interfaces, &active_binds, &active_names, now);
-                }
-                host_udp_budget = current.as_ref().ok().and_then(|interfaces| {
-                    tun_name.as_deref().and_then(|name| {
-                        crate::bind::member_udp_budget(interfaces, &active_binds, &active_names, name)
-                    })
-                });
-            }
-            // A probe with no answer must not block the next attempt forever: the lab controller
-            // expires half-open handshakes itself, and a native loop has no other mechanism.
-            if node.expire_initial_handshakes(now) > 0 {
-                let _ = emit(NodeEvent::HandshakeExpired);
-            }
-            if let Err(error) = node.poll_with_buffer(wall, now, &mut udp_buffer) {
-                let recover = dynamic_bindings
-                    .is_some()
-                    .then(|| network::socket_error_refresh(&error))
-                    .flatten();
-                if let Some(refresh) = recover {
-                    node.record_drop(error);
-                    if refresh {
-                        next_bind_refresh = 0;
-                    }
-                } else {
+                    let _ = node.poll(initial, 0);
                     return Err(error);
                 }
-            }
-            if let Some(server) = &dns {
-                dns_published.publish(&node, server, running::dns_listeners(&node, &proxies));
-            }
-            #[cfg(feature = "connectivity-mapping")]
-            connectivity.poll_mapping(&mut node, now).await;
-            connectivity.poll(&mut node, now)?;
-            node.check_host_routes()?;
-            if node.native_io.native.as_ref().is_some_and(|permit| permit.check().is_err()) {
-                return Err(Error::ServiceRuntime(bee_core::ServiceRuntimeError::NativeCapabilityClosed));
-            }
-            if node.management_pending() || node.service_pending() {
-                pause_proxies(&proxies, &exposures);
-                next_proxy_refresh = now;
-            }
-            if !node.transports.tcp_only && bridge.tun_name().is_some() {
-                let overhead = node.peering_tun_overhead(wall);
-                let requested = host_tun_mtu(
-                    crate::bind::member_tun_mtu_from_budget(host_udp_budget, overhead),
-                    host_ipv6,
-                );
-                if last_host_mtu != Some(requested) {
-                    node.transports.tun_mtu = bridge.refresh_owned_mtu(requested)?;
-                    last_host_mtu = Some(requested);
-                }
-            }
-            // 已有连接、授权和路由已由本批 poll 更新。先收发业务包，再建立新连接。
-            if transport.is_some() {
-                node.transport_policy().check_alive()?;
-            }
-            if let Err(error) = bridge.pump(&mut node, wall, now) {
-                let recover = dynamic_bindings
-                    .is_some()
-                    .then(|| network::socket_error_refresh(&error))
-                    .flatten();
-                if let Some(refresh) = recover {
-                    node.record_drop(error);
-                    if refresh {
-                        next_bind_refresh = 0;
-                    }
-                } else {
-                    return Err(error);
-                }
-            }
-            if node.multicast_enabled() {
-                node.multicast_tick(wall, now)?;
-            }
-            node.drain_egress(wall, now)?;
-            for event in establish(&mut node, wall, now, &mut establishing) {
-                // A closed stdout must not stop the next establishment attempt.
-                let _ = emit(event);
-            }
-            if let Some(transport) = &mut transport {
-                transport.tick(&mut node, wall, now)?;
-            }
-            node.poll_publications(wall, now)?;
-            if !ready && node.kernel_route_version().is_some()
-                && [false, true].into_iter().any(|v6| node.business_ip(node.id(), v6, wall).is_some())
-            {
-                node.resume_initial_requests(None, now);
-                publish_startup("ready", &node, wall)?;
-                ready = true;
-            }
-            rpc.tick(&mut node, wall, now).await;
-            let mut context = super::mgmt_api::Context { node: &mut node, connectivity: &mut connectivity, wall, now,
-                bridge: &bridge,
-                running: Running::new(&mut proxies, &mut exposures, &mut retiring, host_mode, guest.as_ref()).with_startup_ready(ready) };
-            if let Some((reply, id, journal, key)) = rpc.poll_journal(&mut context).await {
-                *stop_reply = Some(PendingStop::Management(Box::new(ManagementStop { reply, id, journal, key })));
-                break;
-            }
-            node.bench_tick(now);
-            if let Some(active) = &mut guest && let Err(error) = active.pump(&mut node, wall, now) {
-                if let Err(cleanup) = active.close(&mut node, wall, now) {
-                    let _ = emit(NodeEvent::GuestCleanupFailed {
-                        reason: cleanup.to_string(),
-                    });
-                }
-                guest = None;
-                let _ = emit(NodeEvent::GuestHostDisabled {
-                    reason: error.to_string(),
-                });
-            }
-            if !node.management_pending() && !node.service_pending() && now >= next_proxy_refresh {
-                maintain_proxies(&mut node, &mut proxies, wall, now);
-                maintain_exposures(&mut node, &mut exposures, wall, now, &mut retiring);
-                next_proxy_refresh = now.saturating_add(100);
-            }
-
-            if !node.service_pending()
-                && let Some((response, id, reply)) = deferred_response.take()
-            {
-                let durable = node
-                    .service_plane
-                    .as_ref()
-                    .map(|plane| plane.store.ensure_healthy())
-                    .unwrap_or(Ok(()));
-                let _ = reply.send(local_response(&id, durable.and(response)));
-            }
-            for _ in 0..16 {
-                if node.service_pending() || deferred_response.is_some() { break; }
-                let input = match queued_command.take().map(Ok).unwrap_or_else(|| inputs.receiver.try_recv()) {
-                    Ok(Some(input)) => input,
-                    Err(mpsc::error::TryRecvError::Empty) => break,
-                    _ => return Err(Error::ServiceRuntime(bee_core::ServiceRuntimeError::ListenerStopped)),
-                };
-                let super::control::Request { decoded, reply, admin, mut subscription, trusted } = input;
-                // 订阅连接的内部动作先于请求分派：它只由本机已认证连接构造，
-                // 外部请求没有对应分支。已登记的后续拉取在这里消费；首帧登记继续走
-                // 下面的 typed 分派，由 `handle` 建位置并用同一授权视图回帧。
-                if matches!(
-                    &subscription,
-                    Some(super::control::Subscription::Next { .. })
-                ) {
-                    let Some(
-                        next @ super::control::Subscription::Next { number, .. },
-                    ) = subscription.take()
-                    else {
-                        continue;
-                    };
-                    {
-                        let mut context = super::mgmt_api::Context { node: &mut node, connectivity: &mut connectivity, wall, now,
-                            bridge: &bridge,
-                            running: Running::new(&mut proxies, &mut exposures, &mut retiring, host_mode, guest.as_ref()).with_startup_ready(ready) };
-                        rpc.subscription(number, next, reply, &mut context);
-                    }
-                    continue;
-                }
-                let Some(decoded) = decoded else {
-                    continue;
-                };
-                if let Some(parsed) = local::parse_decoded(&decoded, trusted || admin.is_some()) {
-                    match parsed {
-                        Err(response) => { let _ = reply.send(response); }
-                        Ok(LocalRequest { id, command }) => {
-                            let outcome = match command {
-
-                                Command::Stop => {
-                                    *stop_reply = Some(PendingStop::Local { reply, id });
-                                    stop = true;
-                                    break;
-                                }
-
-                                #[cfg(feature = "connectivity-dht")]
-                                Command::DhtSeedsRefresh => LocalOutcome::Deferred(local_success(
-                                    &id,
-                                    local::dht_seeds_refresh(&mut node),
-                                 bee_control_protocol::proto::response::Outcome::LocalDhtSeedsRefresh)),
-                                #[cfg(feature = "connectivity-dht")]
-                                Command::DhtSecretRotate(params) => LocalOutcome::Deferred(local_success(
-                                    &id,
-                                    local::dht_secret_rotate(&mut node, &params),
-                                 bee_control_protocol::proto::response::Outcome::LocalDhtSecretRotate)),
-
-                                Command::Definition(params) => LocalOutcome::Deferred(local_success(
-                                    &id,
-                                    local::definition(&mut node, &params, wall, now),
-                                 bee_control_protocol::proto::response::Outcome::LocalDefinition)),
-                                Command::Instance(params) => LocalOutcome::Deferred(local_success(
-                                    &id,
-                                    local::instance(&mut node, &params, wall, now),
-                                 bee_control_protocol::proto::response::Outcome::LocalInstance)),
-                                Command::Policy(params) => LocalOutcome::Deferred(local_success(
-                                    &id,
-                                    local::policy(&mut node, &params, wall, now),
-                                 bee_control_protocol::proto::response::Outcome::LocalPolicy)),
-                                Command::Candidates(params) => LocalOutcome::Deferred(local_success(
-                                    &id,
-                                    local::candidates(&mut node, &params, wall, now),
-                                 bee_control_protocol::proto::response::Outcome::LocalCandidates)),
-                                Command::Proxy(params) => {
-                                    let mut running = Running::new(
-                                        &mut proxies,
-                                        &mut exposures,
-                                        &mut retiring,
-                                        host_mode,
-                                        guest.as_ref(),
-                                    );
-                                    let result = running
-                                        .bind_proxy(&mut node, params.service.0, params.ipv6, wall, now)
-                                        .map(|listen| LocalProxyStarted {
-                                            listen,
-                                            service: params.service,
-                                        });
-                                    LocalOutcome::Deferred(local_success(&id, result, bee_control_protocol::proto::response::Outcome::LocalProxy))
-                                }
-                                Command::StopProxy(params) => {
-                                    let mut running = Running::new(
-                                        &mut proxies,
-                                        &mut exposures,
-                                        &mut retiring,
-                                        host_mode,
-                                        guest.as_ref(),
-                                    );
-                                    let result = if running.stop_proxy(params.service.0) {
-                                        Ok(LocalProxyStopped {
-                                            service: params.service,
-                                        })
-                                    } else {
-                                        Err(Error::Rpc(RpcFailure::NotFound))
-                                    };
-                                    LocalOutcome::Deferred(local_success(&id, result, bee_control_protocol::proto::response::Outcome::LocalStopProxy))
-                                }
-                                Command::ProxyStatus(params) => {
-                                    let result = proxies
-                                        .get(&params.service.0)
-                                        .map(|entry| {
-                                            let stats = entry.proxy.stats();
-                                            LocalProxyStatus {
-                                                active: stats.active,
-                                                bytes: stats.bytes,
-                                                accepted: stats.accepted,
-                                                rejected: stats.rejected,
-                                                selections: stats.backend_selections,
-                                                healthy: stats.healthy_backends,
-                                                backends: stats
-                                                    .backends
-                                                    .into_iter()
-                                                    .map(|backend| LocalProxyBackend {
-                                                        addr: backend.addr,
-                                                        healthy: backend.healthy,
-                                                        selected: backend.selected,
-                                                    })
-                                                    .collect(),
-                                            }
-                                        })
-                                        .ok_or(Error::Rpc(RpcFailure::NotFound));
-                                    LocalOutcome::Deferred(local_success(&id, result, bee_control_protocol::proto::response::Outcome::LocalProxyStatus))
-                                }
-                                Command::ExposureLease(params) => LocalOutcome::Deferred(local_success(
-                                    &id,
-                                    local::exposure_lease(&mut node, &params, wall, now),
-                                 bee_control_protocol::proto::response::Outcome::LocalExposureLease)),
-                                Command::Expose(params) => {
-                                    let result = if !exposure_enabled {
-                                        Err(Error::Service(bee_core::ServiceError::ExposureDisabled))
-                                    } else {
-                                        let mut running = Running::new(
-                                            &mut proxies,
-                                            &mut exposures,
-                                            &mut retiring,
-                                            host_mode,
-                                            guest.as_ref(),
-                                        );
-                                        running
-                                            .bind_exposure(&mut node, params.exposure.0, None, wall, now)
-                                            .map(|listen| LocalExposed {
-                                                exposure: params.exposure,
-                                                listen,
-                                            })
-                                    };
-                                    LocalOutcome::Deferred(local_success(&id, result, bee_control_protocol::proto::response::Outcome::LocalExpose))
-                                }
-                                Command::ExposureStatus(params) => {
-                                    let status = exposures.get(&params.exposure.0).map_or(
-                                        LocalExposureStatus::Stopped {
-                                            listening: false,
-                                            active: 0,
-                                        },
-                                        |entry| {
-                                            let stats = entry.proxy.stats();
-                                            LocalExposureStatus::Listening {
-                                                listening: true,
-                                                active: stats.active,
-                                                accepted: stats.accepted,
-                                                rejected: stats.rejected,
-                                                bytes: stats.bytes,
-                                                selections: stats.backend_selections,
-                                            }
-                                        },
-                                    );
-                                    LocalOutcome::Deferred(local_success(&id, Ok(status), bee_control_protocol::proto::response::Outcome::LocalExposureStatus))
-                                }
-                                Command::StopExposure(params) => {
-                                    let result = if retire_exposure(
-                                        &mut exposures,
-                                        &mut retiring,
-                                        params.exposure.0,
-                                    ) {
-                                        Ok(LocalExposureStopped {})
-                                    } else {
-                                        Err(Error::Rpc(RpcFailure::NotFound))
-                                    };
-                                    LocalOutcome::Deferred(local_success(&id, result, bee_control_protocol::proto::response::Outcome::LocalStopExposure))
-                                }
-                                Command::Withdraw(params) => LocalOutcome::Deferred(local_success(
-                                    &id,
-                                    local::withdraw(&mut node, &params, wall, now),
-                                 bee_control_protocol::proto::response::Outcome::LocalWithdraw)),
-                                Command::Revoke(params) => LocalOutcome::Deferred(local_success(
-                                    &id,
-                                    local::revoke(&mut node, &params, wall, now),
-                                 bee_control_protocol::proto::response::Outcome::LocalRevoke)),
-                                command => {
-                                    let immediate = matches!(command, Command::Status | Command::Statistics | Command::BenchStart(_) | Command::BenchStatus(_));
-                                    let context = local::Context {
-                                        wall, now, bridge: &bridge, startup_ready: ready,
-                                        mode: if host_mode { Mode::Host } else { Mode::Userspace },
-                                    };
-                                    let result = context.execute(&mut node, command, &id, statistics_mode);
-                                    if immediate { LocalOutcome::Immediate(local_response(&id, result)) }
-                                    else { LocalOutcome::Deferred(result) }
-                                }
-                            };
-                            match outcome {
-                                LocalOutcome::Immediate(response) => {
-                                    let _ = reply.send(response);
-                                }
-                                LocalOutcome::Deferred(result) => {
-                                    if node.management_pending() || node.service_pending() {
-                                        pause_proxies(&proxies, &exposures);
-                                        next_proxy_refresh = now;
-                                    }
-                                    if node.service_pending() {
-                                         if matches!(&result, Err(Error::Rpc(RpcFailure::ServiceCommitBusy))) {
-                                            queued_command = Some(Some(super::control::Request {
-                                                decoded: Some(decoded),
-                                                reply,
-                                                admin,
-                                                trusted,
-                                                subscription: None,
-                                            }));
-                                        } else {
-                                            deferred_response = Some((result, id, reply));
-                                        }
-                                        break;
-                                    }
-                                    let _ = reply.send(local_response(&id, result));
-                                }
-                            }
-                        }
-                    }
-                    continue;
-                }
-                if let Some(request) = super::mgmt_api::parse_decoded(&decoded, admin.is_some()) {
-                    match request {
-                        Err(response) => { let _ = reply.send(response); }
-                        Ok(request) => {
-                            let mut context = super::mgmt_api::Context { node: &mut node, connectivity: &mut connectivity, wall, now,
-                                bridge: &bridge,
-                                running: Running::new(&mut proxies, &mut exposures, &mut retiring, host_mode, guest.as_ref()).with_startup_ready(ready) };
-                            if let Some((reply, id, journal, key)) = rpc.handle(request, reply, admin, subscription, &mut context) {
-                                *stop_reply = Some(PendingStop::Management(Box::new(ManagementStop { reply, id, journal, key })));
-                                stop = true;
-                                break;
-                            }
-                        }
-                    }
-                    continue;
-                }
-                let _ = reply.send(super::control::error(
-                    None::<String>,
-                    "INVALID_ARGUMENT",
-                    "Invalid request",
-                ));
-            }
-            if stop { break; }
-            let commands_enabled = queued_command.is_none() && deferred_response.is_none() && !node.service_pending();
-            let mut delay = if node.bench.running() {
-                bridge.maintenance_delay().min(Duration::from_millis(10))
-            } else {
-                bridge.maintenance_delay()
-            };
-            if let Some(egress) = node.egress_delay(now) {
-                delay = delay.min(egress);
-            };
-            if node.multicast_enabled() {
-                delay = delay.min(Duration::from_millis(50));
-            }
-            if let Some(server) = &dns {
-                dns_published.publish(&node, server, running::dns_listeners(&node, &proxies));
-            }
-            let next_command = tokio::select! {
-                biased;
-                _ = stop_signal(&mut signals) => { break; },
-                command = inputs.receiver.recv(), if commands_enabled => Some(command.flatten()),
-                ready = std::future::poll_fn(|cx| {
-                let mut readiness = crate::runtime::Readiness::default();
-                readiness.add(node.poll_ready(cx).map(|result| result.map_err(|error| std::io::Error::other(error.to_string()))));
-                if network_changes.as_mut().is_some_and(|watch| watch.notified(cx, now, &mut node)) {
-                    next_bind_refresh = 0;
-                    readiness.add(std::task::Poll::Ready(Ok(())));
-                }
-                readiness.add(bridge.poll_ready(cx));
-                if let Some(transport) = &mut transport {
-                    readiness.add(transport.poll_ready(cx));
-                }
-                if let Some(guest) = &mut guest {
-                    readiness.add(guest.poll_ready(cx));
-                }
-                readiness.finish()
-                }) => { ready?; None },
-                // 每批都有固定的工作量上限；就绪的业务 I/O 优先，未就绪时直接推进测速。
-                _ = tokio::task::yield_now(), if bridge.delivery_pending() || node.bench.sending() || node.egress_ready_now(now) => None,
-                _ = tokio::time::sleep(delay) => None,
-            };
-            if next_command.is_some() { queued_command = next_command; }
-        }
-        Ok(())
-    }.await;
-    let relay_cleanup = node.stop_kernel_relay(wall().unwrap_or(initial), start.elapsed().as_millis() as u64);
-    let endpoint_cleanup = node.stop_kernel_endpoint(wall().unwrap_or(initial), start.elapsed().as_millis() as u64);
-    // 先结束本节点所有计算任务，再释放运输与主机设备。
-    node.crypto = Default::default();
-    let dns_cleanup = match dns.take() {
-        Some(server) => server.shutdown().await.map_err(Error::from),
-        None => Ok(()),
-    };
-    rpc.cancel_waiters();
-    inputs.stop_accepting();
-    rpc.shutdown_journal().await;
-    let reload_cleanup = rpc.shutdown_reload().await;
-    // TCP teardown closes the shared Native permit; release owned backends before that.
-    let connectivity_cleanup = super::connectivity::shutdown(&mut node).await;
-    connectivity_closed = true;
-    let guest_cleanup = guest.as_mut().map_or(Ok(()), |active| {
-        active.close(&mut node, wall().unwrap_or(initial), start.elapsed().as_millis() as u64)
-    });
-    let host_cleanup = bridge.close_host();
-    if let Some(transport) = &mut transport {
-        transport.close_async().await;
-        // Retire native Node state only after every owned connect result and task is gone.
-        let _ = node.poll(
-            wall().unwrap_or(initial),
-            start.elapsed().as_millis() as u64,
-        );
-    }
-    for entry in exposures.values() { entry.proxy.cancel(); }
-    for entry in proxies.values() { entry.proxy.cancel(); }
-    let mut proxy_cleanup = Ok(());
-    for entry in exposures.values() { proxy_cleanup = proxy_cleanup.and(entry.proxy.close_async().await.map_err(Error::from)); }
-    for entry in proxies.values() { proxy_cleanup = proxy_cleanup.and(entry.proxy.close_async().await.map_err(Error::from)); }
-    drop(exposures);
-    drop(proxies);
-    proxy_cleanup = proxy_cleanup.and(retiring.reap(true).await);
-    let service_cleanup = node.shutdown_service().await;
-    service_closed = true;
-    if let Some((response, id, reply)) = deferred_response {
-        let response = match &service_cleanup {
-            Ok(()) => response,
-            Err(_) => Err(Error::Rpc(RpcFailure::ServicePersistenceFailed)),
+            },
         };
-        let _ = reply.send(local_response(&id, response));
+        driver::run(driver::Member {
+            node: &mut node,
+            connectivity: &mut connectivity,
+            inputs,
+            stop_reply,
+            dns: &mut dns,
+            dns_published,
+            start: host_start,
+            mode: if host_mode { Mode::Host } else { Mode::Userspace },
+            statistics_mode,
+            platform: driver::Platform {
+                signals,
+                rpc: &mut rpc,
+                bridge,
+                guest,
+                transport,
+                dynamic_bindings,
+                binds,
+                bind_interfaces,
+                automatic: initial_binds.automatic,
+                literals: initial_binds.literals,
+                host_ipv6,
+                last_host_mtu,
+                tun_name,
+                path_mode,
+                exposure_enabled,
+                initial,
+                service_closed: &mut service_closed,
+                connectivity_closed: &mut connectivity_closed,
+                stopped_event: &mut stopped_event,
+            },
+        })
+        .await
     }
-    result.and(dns_cleanup)?;
-    relay_cleanup?;
-    endpoint_cleanup?;
-    reload_cleanup?;
-    connectivity_cleanup?;
-    host_cleanup?;
-    guest_cleanup?;
-    proxy_cleanup?;
-    service_cleanup?;
-    let now = start.elapsed().as_millis() as u64;
-    stopped_event = Some(NodeEvent::StoppedDetailed(Box::new(
-        crate::service::event::StoppedDetails {
-            scheduler: scheduler_status(&node, now, &node.mesh_path_views(now)),
-            path_metrics_total: node.resources().path_metrics,
-            path_metrics_report_limit: 64,
-            path_metrics: path_metrics(&node),
-            bridge: bridge.stats.clone(),
-            egress: node.egress_stats(now),
-            multicast: node.multicast_status(now),
-            mesh: mesh_status(&node),
-        },
-    )));
-    Ok(())
-    }.await;
+    .await;
     let dns_cleanup = match dns.take() {
         Some(server) => server.shutdown().await.map_err(Error::from),
         None => Ok(()),

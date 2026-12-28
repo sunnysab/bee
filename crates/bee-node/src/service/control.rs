@@ -341,6 +341,12 @@ pub struct Request {
     pub subscription: Option<Subscription>,
 }
 
+impl Request {
+    pub(crate) fn reject_stopping(self) {
+        let _ = self.reply.send(stopping_response(self.decoded.as_ref()));
+    }
+}
+
 #[cfg(unix)]
 pub(super) struct Server {
     pub receiver: mpsc::Receiver<Option<Request>>,
@@ -440,7 +446,7 @@ impl Server {
         }
         self.receiver.close();
         while let Ok(Some(request)) = self.receiver.try_recv() {
-            let _ = request.reply.send(stopping_response(request.decoded.as_ref()));
+            request.reject_stopping();
         }
     }
 
