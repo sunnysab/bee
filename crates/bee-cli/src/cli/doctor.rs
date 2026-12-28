@@ -270,8 +270,15 @@ fn material_checks(config: &Value, owner: Owner) -> Result<String> {
     read_file(path_field(config, "ticket_file")?, Some(owner), TICKET_LEN as u64)?;
     let state = path_field(config, "state_dir")?;
     check_state_dir(state, owner)?;
-    let management = path_field(config.get("management").unwrap_or(&Value::Null), "state_file")?;
-    check_file(management, Some(owner))?;
+    let management = config
+        .get("management")
+        .filter(|v| v.is_object())
+        .context("缺少或无效的 management")?;
+    if management.get("state_file").is_some() {
+        check_file(path_field(management, "state_file")?, Some(owner))?;
+    } else {
+        check_file(&state.join("management.state"), Some(owner))?;
+    }
     Ok("身份、票据、状态目录和治理状态文件存在且权限符合要求".into())
 }
 fn ticket_check(config: &Value, owner: Owner, now: u64, status: Option<&bee::NodeStatus>) -> Result<String> {
@@ -754,11 +761,35 @@ fn inspect_target(
     if facts.lease_valid == Some(false) {
         report.add("lease", Level::Warning, "本侧成员租约检查未通过");
     }
-    let (limits, _): (Vec<_>, _) = rest
-        .into_iter()
-        .partition(|check| matches!(check.name, "packet_acl" | "config_checks"));
-    for check in limits {
-        report.add(check.name, check.status, check.detail);
+    if !local {
+        let source = facts.source.as_deref().unwrap_or("未知");
+        let mut policy = |name, label, decision| {
+            let (level, outcome) = match decision {
+                Some(false) => (Level::Error, "拒绝"),
+                Some(true) => (Level::Ok, "该项未拒绝"),
+                None => (Level::Warning, "未知，缺少运行事实或结果取决于源端口"),
+            };
+            report.add(
+                name,
+                level,
+                format!("{label}（候选源 {source}，新流，非零源端口）：{outcome}"),
+            );
+        };
+        if kind == "relation" {
+            policy("initiate_access", "本侧跨网发起访问", facts.initiate_access);
+        } else if matches!(kind, "member" | "route" | "unrouted_member") {
+            policy("node_acl", "本侧节点 ACL", facts.node_acl);
+        }
+        policy("local_acl", "运行中的本机包 ACL", facts.packet_acl);
+        policy("managed_acl", "本侧治理包 ACL", facts.managed_acl);
+        if facts.packet_acl.is_none() {
+            for check in rest
+                .into_iter()
+                .filter(|check| matches!(check.name, "packet_acl" | "config_checks"))
+            {
+                report.add(check.name, check.status, check.detail);
+            }
+        }
     }
     if local {
         report.add("credential", Level::Ok, "本机业务地址无需跨网凭据");
@@ -944,9 +975,22 @@ fn target_routes(report: &mut Report, routing: &bee::RoutingObservation, ip: std
     }
 }
 
-fn runtime_only(options: &Options, report: &mut Report, socket: &Path) {
+fn network_matches(report: &mut Report, status: &Result<Status>, expected: Option<&str>) -> bool {
+    let Some(expected) = expected else { return true };
+    match status {
+        Ok(s) if expected.eq_ignore_ascii_case(&hex_bytes(&s.response.node.network_id)) => return true,
+        Ok(_) => report.add("network", Level::Error, "运行节点与注册网络不一致，停止诊断"),
+        Err(e) => report.add("network", Level::Error, format!("无法核对注册网络：{e:#}")),
+    }
+    false
+}
+
+fn runtime_only(options: &Options, report: &mut Report, socket: &Path, expected: Option<&str>) {
     let target = diagnostic_target(options);
     let status = node_status(socket, target.as_ref());
+    if !network_matches(report, &status, expected) {
+        return;
+    }
     if let Some(target) = &target {
         inspect_target(target, report, None, status, Some(socket));
         return;
@@ -1013,24 +1057,6 @@ fn runtime_only(options: &Options, report: &mut Report, socket: &Path) {
     }
 }
 
-fn inspect_without_config(options: &Options, report: &mut Report, reason: String) {
-    // 显式传入的路径不一定是默认实例；不能把另一节点的状态当作该配置的诊断结果。
-    if options.only != Some(Section::Config)
-        && (options.config.is_none() || options.socket.is_some())
-        && let Ok(socket) =
-            bee::network_registry::control_socket(options.socket.clone(), options.instance.as_ref(), false)
-    {
-        report.add(
-            "config",
-            Level::Warning,
-            format!("{}；仅检查运行状态", reason.trim_end_matches('。')),
-        );
-        runtime_only(options, report, &socket);
-    } else {
-        report.add("config", Level::Error, reason);
-    }
-}
-
 fn inspect(options: &Options) -> Report {
     let mut report = Report::new();
     if options.target.is_none() && selected(options, Section::Version) {
@@ -1047,17 +1073,35 @@ fn inspect(options: &Options) -> Report {
             return report;
         }
         report.add("config", Level::Warning, "未指定配置；仅检查该控制入口的运行状态");
-        runtime_only(options, &mut report, socket);
+        runtime_only(options, &mut report, socket, None);
         return report;
     }
-    let path = match &options.config {
-        Some(path) => path.clone(),
-        None => match bee::network_registry::resolve(options.instance.as_ref()) {
-            Ok(network) => network.member_config,
+    use bee::network_registry::DiagnosticTarget;
+    let (path, socket, expected) = match &options.config {
+        Some(path) => (path.clone(), options.socket.clone(), None),
+        None => match bee::network_registry::diagnostic_target(options.instance.as_ref()) {
+            Ok(DiagnosticTarget::Member(network)) => (
+                network.member_config,
+                Some(network.member_socket),
+                Some(network.network),
+            ),
+            Ok(DiagnosticTarget::Runtime {
+                socket,
+                network,
+                reason,
+            }) => {
+                if options.only == Some(Section::Config) {
+                    report.add("config", Level::Error, reason.to_string());
+                } else {
+                    report.add("config", Level::Warning, format!("{reason}；仅检查运行状态"));
+                    runtime_only(options, &mut report, &socket, Some(&network));
+                }
+                return report;
+            }
             Err(error) => {
-                inspect_without_config(
-                    options,
-                    &mut report,
+                report.add(
+                    "config",
+                    Level::Error,
                     format!("{error}。也可用 --config 指定成员配置文件。"),
                 );
                 return report;
@@ -1072,8 +1116,12 @@ fn inspect(options: &Options) -> Report {
                     .downcast_ref::<std::io::Error>()
                     .is_some_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
             });
-            if denied {
-                inspect_without_config(options, &mut report, format!("{error:#}"));
+            if denied
+                && options.only != Some(Section::Config)
+                && let Some(socket) = socket.as_deref()
+            {
+                report.add("config", Level::Warning, format!("{error:#}；仅检查运行状态"));
+                runtime_only(options, &mut report, socket, expected.as_deref());
             } else {
                 report.add("config", Level::Error, format!("{error:#}"));
             }
@@ -1090,14 +1138,21 @@ fn inspect(options: &Options) -> Report {
     if options.only == Some(Section::Config) {
         return report;
     }
-    let socket = options
-        .socket
+    let socket = socket
         .as_deref()
         .or_else(|| config.get("control_socket").and_then(Value::as_str).map(Path::new));
     let target = diagnostic_target(options);
     let status = socket
         .context("缺少 control_socket；可用 --socket 指定")
         .and_then(|socket| node_status(socket, target.as_ref()));
+    // 成员离线时仍检查本地材料，但不能通过另一次查询采信未经核对的运行状态。
+    let socket = if expected.is_some() && status.is_err() {
+        None
+    } else if network_matches(&mut report, &status, expected.as_deref()) {
+        socket
+    } else {
+        return report;
+    };
     if let Some(target) = &target {
         inspect_target(target, &mut report, Some(&config), status, socket);
         return report;

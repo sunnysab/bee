@@ -146,6 +146,14 @@ pub struct TargetStatus {
     pub aggregate_queue: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub privacy_ready: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initiate_access: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_acl: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packet_acl: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_acl: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

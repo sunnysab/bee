@@ -15,7 +15,7 @@ pub use id::{AddressClaimId, CommitId, IdentifierError, OpId, PoolId, RealmId, R
 mod packet_acl;
 #[cfg(test)]
 mod packet_acl_governance_tests;
-pub use packet_acl::{PacketAddrMatch, PacketFilterRule, PacketProto, evaluate_packet_rules};
+pub use packet_acl::{PacketAddrMatch, PacketFilterRule, PacketProto, evaluate_packet_rules, packet_service_allowed};
 #[cfg(test)]
 mod connectivity_tests;
 #[cfg(test)]

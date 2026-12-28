@@ -339,6 +339,72 @@ impl Node {
         })
     }
 
+    /// 只看本侧新流发起策略，不把请求中的源端口占位值用于判定。
+    pub(crate) fn peering_initiate_access(&self, request: &AccessRequest, wall: u64) -> Option<bool> {
+        let relation = request.relation;
+        let state = self.management_state()?;
+        let entry = &state.peering_relation(&relation.bytes())?.relation;
+        if !entry.active_at(wall) || entry.id(state.network(), state.root()).ok() != Some(relation) {
+            return None;
+        }
+        let remote = self.peek_directory_target(relation, request.target, request.target_address, wall)?;
+        let Some(member) = state.member(&self.id(), wall).filter(|m| m.data) else {
+            return Some(false);
+        };
+        if self
+            .peering_member_address_deadline(self.id(), request.initiator_address, wall)
+            .is_none()
+            || self
+                .peering
+                .enforcement
+                .floors
+                .minimum_version(
+                    relation,
+                    state.network(),
+                    entry.generation,
+                    &[bee_core::peering::authorization::RevocationPurpose::Access],
+                )
+                .is_none()
+        {
+            return Some(false);
+        }
+        let initiator = PeeringSubjectInfo {
+            subject: PeeringSubject::Member(self.id()),
+            group: member.group.map(|group| group.get()),
+            active: true,
+        };
+        let target = PeeringSubjectInfo {
+            subject: remote.subject,
+            group: remote.group,
+            active: true,
+        };
+        let effective = effective_access_ports_subject(
+            state.peering_access_rules(&relation.bytes()).map(|entry| &entry.rule),
+            request,
+            &initiator,
+            &target,
+            wall,
+        );
+        let mut ranges: Vec<_> = effective
+            .into_iter()
+            .filter(|rect| rect.destination.contains(request.destination_port) && rect.source.end > 0)
+            .map(|rect| rect.source)
+            .collect();
+        ranges.sort_unstable_by_key(|range| range.start);
+        let mut end = 0u16;
+        for range in ranges {
+            if range.start > end.saturating_add(1) {
+                return None;
+            }
+            end = end.max(range.end);
+        }
+        match end {
+            0 => Some(false),
+            u16::MAX => Some(true),
+            _ => None,
+        }
+    }
+
     pub(super) fn peering_access_plan(
         &mut self,
         relation: PeeringRelationId,

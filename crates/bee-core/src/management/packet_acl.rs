@@ -96,6 +96,57 @@ pub fn evaluate_packet_rules(rules: &[PacketFilterRule], src_node: NodeId, dst_n
     )
 }
 
+/// 诊断本机新流：只有所有非零源端口的结果一致才给出结论。调用者筛选有效规则。
+pub fn packet_service_allowed<'a>(
+    rules: impl Iterator<Item = &'a PacketFilterRule>,
+    src: (NodeId, IpAddr),
+    dst: (NodeId, IpAddr),
+    protocol_number: u8,
+    destination_port: u16,
+) -> Option<bool> {
+    // 仅在源端口区间边界更新当前规则集，首项与逐包匹配的最优规则一致。
+    let mut events = BTreeMap::<u16, Vec<(Order, bool)>>::new();
+    events.entry(1).or_default();
+    for rule in rules {
+        if !rule.is_valid() {
+            return Some(false);
+        }
+        if !addr_matches(rule.src, src.0, src.1)
+            || !addr_matches(rule.dst, dst.0, dst.1)
+            || protocol(rule.proto).is_some_and(|p| p != protocol_number)
+            || (rule.dst_port_start != 0 && !(rule.dst_port_start..=rule.dst_port_end).contains(&destination_port))
+        {
+            continue;
+        }
+        events
+            .entry(rule.src_port_start.max(1))
+            .or_default()
+            .push((order(rule), true));
+        if rule.src_port_end != 0 && rule.src_port_end < u16::MAX {
+            events
+                .entry(rule.src_port_end + 1)
+                .or_default()
+                .push((order(rule), false));
+        }
+    }
+    let mut active = BTreeSet::new();
+    let mut result = None;
+    for changes in events.into_values() {
+        for (key, add) in changes {
+            if add {
+                active.insert(key);
+            } else {
+                active.remove(&key);
+            }
+        }
+        let allowed = active.first().is_none_or(|(_, allow, _)| *allow);
+        if result.replace(allowed).is_some_and(|previous| previous != allowed) {
+            return None;
+        }
+    }
+    result
+}
+
 fn protocol(proto: PacketProto) -> Option<u8> {
     match proto {
         PacketProto::Any => None,

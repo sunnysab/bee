@@ -46,6 +46,7 @@ pub(super) fn target_status(
         .collect();
     let owner = addresses.get(&destination).copied();
     let remote = node.peering_relation_destination(destination, wall);
+    let mut policy_peer = None;
     let kind = if owner == Some(node.id()) || node.peering_relation_owns_address(destination, wall) {
         "local"
     } else if bee_core::routing::reserved_destination(destination) {
@@ -53,6 +54,7 @@ pub(super) fn target_status(
     } else if (owner.is_some() && remote.is_some()) || node.peering_relation_address_conflict(destination, wall) {
         "conflict"
     } else if let Some((id, peer)) = remote {
+        policy_peer = Some(peer);
         result.peer = Some(hex(&peer));
         result.relation = Some(hex(&id.bytes()));
         result.relation_paths = Some(node.peering_target_paths(id, peer, wall, now));
@@ -66,21 +68,49 @@ pub(super) fn target_status(
                 destination_port,
             };
             let request = relation_request(id, node.id(), peer, &flow);
+            result.initiate_access = node.peering_initiate_access(&request, wall);
             result.credential = Some(node.peering_credential_matches(&request, wall, 5, true));
         }
         "relation"
     } else if let Some(peer) = next_hop(node, &addresses, destination) {
+        policy_peer = Some(peer);
         result.peer = Some(hex(&peer));
         result.mesh_ready = Some(node.mesh_path_ready(peer, now));
         result.lease_valid = Some(node.check_member_lease(peer, now, true).is_ok());
         result.privacy_ready = Some(owner == Some(peer) && node.privacy_relay_member_ready(peer, wall));
         if owner == Some(peer) { "member" } else { "route" }
     } else if let Some(peer) = owner {
+        policy_peer = Some(peer);
         result.peer = Some(hex(&peer));
         "unrouted_member"
     } else {
         "unknown"
     };
+    if let Some(peer) = policy_peer {
+        let gate = &node.access_gate;
+        if remote.is_none() {
+            result.node_acl = match node.check_management_access(peer, true, Some(now)) {
+                Ok(()) => Some(true),
+                Err(Error::Governance(bee_core::management::GovernanceError::AclDenied)) => Some(false),
+                Err(_) => None,
+            };
+        }
+        if let (Some(source), Some((protocol, port))) = (source, service) {
+            use bee_core::management::packet_service_allowed;
+            let src = (node.id(), source);
+            let dst = (peer, destination);
+            result.packet_acl = packet_service_allowed(gate.local_packet_acl.iter(), src, dst, protocol, port);
+            if let Some(view) = gate.management_view.as_ref().filter(|view| view.active()) {
+                let at = view.wall_at(Some(now));
+                let active = view
+                    .state
+                    .configured_packet_acls()
+                    .map(|(rule, _)| rule)
+                    .filter(|rule| at < rule.valid_until);
+                result.managed_acl = packet_service_allowed(active, src, dst, protocol, port);
+            }
+        }
+    }
     result.ownership = Some(kind.into());
     result
 }

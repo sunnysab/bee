@@ -3463,6 +3463,10 @@ impl From<status::TargetStatus> for p::TargetStatus {
             path_wait: v.path_wait,
             aggregate_queue: v.aggregate_queue,
             privacy_ready: v.privacy_ready,
+            initiate_access: v.initiate_access,
+            node_acl: v.node_acl,
+            packet_acl: v.packet_acl,
+            managed_acl: v.managed_acl,
         }
     }
 }
@@ -3550,6 +3554,10 @@ impl Wire<status::NodeStatusResponse> for p::NodeStatusResult {
                 path_wait: v.path_wait,
                 aggregate_queue: v.aggregate_queue,
                 privacy_ready: v.privacy_ready,
+                initiate_access: v.initiate_access,
+                node_acl: v.node_acl,
+                packet_acl: v.packet_acl,
+                managed_acl: v.managed_acl,
             }),
             node: status::NodeStatus {
                 node_id: wire(self.node_id.ok_or(BAD)?)?,

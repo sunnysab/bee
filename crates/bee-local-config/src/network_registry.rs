@@ -103,8 +103,39 @@ macro_rules! registration {
 }
 registration!(Network);
 registration!(PublicNetwork);
+registration!(RawNetwork);
 
-#[derive(Deserialize)]
+/// 同一次选择得到的成员信息，或本机材料不可用时的公开只读入口。
+pub enum DiagnosticTarget {
+    Member(Box<Network>),
+    Runtime {
+        socket: PathBuf,
+        network: String,
+        reason: io::Error,
+    },
+}
+
+pub fn diagnostic_target(instance: Option<&Instance>) -> Result<DiagnosticTarget, SelectionError> {
+    let directory = directory();
+    let entries = load_with(&directory, parse_raw).map_err(|e| SelectionError::Registry(directory, e))?;
+    let entry = entries.select(instance)?;
+    match verify_member(entry.clone()) {
+        Ok(network) => Ok(DiagnosticTarget::Member(Box::new(network))),
+        Err(reason) => match &entry.member_socket {
+            Some(socket) if reason.kind() == io::ErrorKind::PermissionDenied => Ok(DiagnosticTarget::Runtime {
+                network: entry.network.clone(),
+                socket: socket.clone(),
+                reason,
+            }),
+            _ => Err(SelectionError::InvalidEntry(
+                entry.member_config.clone(),
+                reason.to_string(),
+            )),
+        },
+    }
+}
+
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawNetwork {
     #[serde(default)]
@@ -438,8 +469,19 @@ fn parse_public(path: &Path, bytes: &[u8]) -> io::Result<PublicNetwork> {
 
 fn parse_entry(path: &Path, bytes: &[u8]) -> io::Result<Network> {
     let raw = parse_raw(path, bytes)?;
+    verify_member(raw)
+}
+
+fn member_read_error(field: &str, error: crate::ConfigError) -> io::Error {
+    match error {
+        crate::ConfigError::Io(e) => io::Error::new(e.kind(), format!("{field}: {e}")),
+        other => invalid(format!("{field}: {other}")),
+    }
+}
+
+fn verify_member(raw: RawNetwork) -> io::Result<Network> {
     let expected = hex::<6>(&raw.network, "network identifier")?;
-    let member = protected(&raw.member_config, MAX_CONFIG).map_err(|e| invalid(format!("member_config: {e}")))?;
+    let member = protected(&raw.member_config, MAX_CONFIG).map_err(|e| member_read_error("member_config", e))?;
     let member = member_view(&member)?;
     #[cfg(target_os = "linux")]
     let defaults = MemberPaths::for_config(&raw.member_config)?;
@@ -450,7 +492,7 @@ fn parse_entry(path: &Path, bytes: &[u8]) -> io::Result<Network> {
         #[cfg(windows)]
         None => return Err(invalid("missing ticket_file")),
     };
-    let ticket = protected(ticket_path, TICKET_LEN).map_err(|e| invalid(format!("ticket_file: {e}")))?;
+    let ticket = protected(ticket_path, TICKET_LEN).map_err(|e| member_read_error("ticket_file", e))?;
     let ticket = Ticket::decode(&ticket).map_err(|e| invalid(format!("invalid ticket: {e}")))?;
     if ticket.claims.network != expected {
         return Err(invalid("network does not match member ticket"));

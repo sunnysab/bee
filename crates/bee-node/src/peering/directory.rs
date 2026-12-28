@@ -416,6 +416,43 @@ impl Node {
         }
     }
 
+    /// 诊断不清理缓存，也不刷新目录。
+    pub(super) fn peek_directory_target(
+        &self,
+        relation: PeeringRelationId,
+        target: NodeId,
+        address: IpAddr,
+        wall: u64,
+    ) -> Option<&DirectoryMember> {
+        let state = self.management_state()?;
+        let entry = state.peering_relation(&relation.bytes())?;
+        let key = DirectoryCacheKey {
+            relation,
+            relation_generation: entry.relation.generation,
+            relation_op: entry.op,
+            requester: self.id(),
+            purpose: PeeringPurpose::Discovery,
+            policy_op: state
+                .peering_discovery(&relation.bytes())
+                .map_or(OpId::NONE, |entry| entry.op),
+        };
+        let enforcement = &self.peering.enforcement;
+        if let Some(Some(record)) = enforcement.directory.peek(&key, wall)
+            && let Some(member) = record
+                .members
+                .iter()
+                .find(|m| m.node == target && m.subject.id() == target)
+        {
+            return member.addresses.contains(&address).then_some(member);
+        }
+        let (member, expires) = enforcement.directory_target_members.get(&(relation, address))?;
+        (*expires > wall
+            && member.node == target
+            && member.subject.id() == target
+            && member.addresses.contains(&address))
+        .then_some(member)
+    }
+
     pub(crate) fn peering_directory_target_member(
         &mut self,
         relation: PeeringRelationId,
