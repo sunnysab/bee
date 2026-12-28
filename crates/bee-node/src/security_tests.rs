@@ -582,8 +582,7 @@ fn evidence(tally: &Tally, nodes: &[Node], outcome: &Result<()>) -> serde_json::
         "real_nat_evidence": serde_json::Value::Null,
         "sent_legit": tally.legit_sent,
         "delivered_legit": tally.legit_delivered,
-        "legit_success_rate": (tally.legit_sent > 0)
-            .then(|| tally.legit_delivered as f64 / tally.legit_sent as f64),
+        "legit_success_rate": if tally.legit_sent > 0 { Some(tally.legit_delivered as f64 / tally.legit_sent as f64) } else { None },
         "legit_false_reject": tally.legit_sent.saturating_sub(tally.legit_delivered),
         "zero_false_reject_claimed": false,
         "captured_baseline_frames": tally.captured_baseline,

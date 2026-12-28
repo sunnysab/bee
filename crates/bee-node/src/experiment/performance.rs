@@ -114,12 +114,20 @@ pub fn run(ipv6: bool) -> Result<Value> {
             0.0
         }
     };
-    let delivery_ratio = (measured.sent_ok > 0).then(|| measured.received as f64 / measured.sent_ok as f64);
+    let delivery_ratio = if measured.sent_ok > 0 {
+        Some(measured.received as f64 / measured.sent_ok as f64)
+    } else {
+        None
+    };
     if cpu_end < cpu_start {
         return Err(Error::Invalid("CPU_CLOCK_WENT_BACKWARDS"));
     }
     let cpu_seconds = cpu_end - cpu_start;
-    let cpu_percent = (measured_secs > 0.0).then(|| cpu_seconds / measured_secs * 100.0);
+    let cpu_percent = if measured_secs > 0.0 {
+        Some(cpu_seconds / measured_secs * 100.0)
+    } else {
+        None
+    };
     let limits = crate::Limits::default();
 
     let sender_metrics = nodes[0]

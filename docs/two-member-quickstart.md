@@ -11,7 +11,7 @@ cargo build -p bee-cli --release --locked
 ./scripts/local-demo.sh ./target/release/bee
 ```
 
-需要仓库指定的 Rust 1.100.0、Bash、Python 3、GNU Coreutils（`timeout`、`tail`、`realpath`） 和空闲的 loopback UDP 端口 51820、51821。脚本也接受其他已构建的 `bee` 可执行文件路径。它创建两个独立身份与成员包，刷新先签发的包，启动两个 userspace 成员，最多等待 60 秒，直到双方分别报告到指定对端的活动路径；退出前停止自己启动的成员。启动失败或超时会输出日志；Ctrl+C 也会停止成员。
+需要仓库指定的 Rust 1.101.0、Bash、Python 3、GNU Coreutils（`timeout`、`tail`、`realpath`） 和空闲的 loopback UDP 端口 51820、51821。脚本也接受其他已构建的 `bee` 可执行文件路径。它创建两个独立身份与成员包，刷新先签发的包，启动两个 userspace 成员，最多等待 60 秒，直到双方分别报告到指定对端的活动路径；退出前停止自己启动的成员。启动失败或超时会输出日志；Ctrl+C 也会停止成员。
 
 输出的私有目录含管理员私钥、成员私钥和永久证书，须妥善保护，用完由创建者删除。邀请票默认 1 小时过期，但包中永久证书不会随之失效。userspace 不创建 TUN，也不投送业务 IP；此演示只验证认证路径，不验证应用收发。
 
@@ -21,7 +21,7 @@ cargo build -p bee-cli --release --locked
 
 以下示例由管理员、主机 A 和主机 B 三个角色操作；管理员可以是独立主机。先确认：
 
-- A、B 均为 Linux，已部署与各自架构兼容的 `bee` 到 `/usr/local/bin/bee`，并有 Python 3、`ip`、`nft` 和 `/dev/net/tun`。构建方法为 `cargo build -p bee-cli --release --locked`；仓库固定 Rust 1.100.0。
+- A、B 均为 Linux，已部署与各自架构兼容的 `bee` 到 `/usr/local/bin/bee`，并有 Python 3、`ip`、`nft` 和 `/dev/net/tun`。构建方法为 `cargo build -p bee-cli --release --locked`；仓库固定 Rust 1.101.0。
 - 主机操作者可以使用 `sudo`。示例把身份、配置和成员进程都交给 root，`ip`、`nft` 子进程也继承网络管理权限。仅给 Bee 文件设置 capability 不足以保证子进程具有权限。
 - 双方 UDP 51820 在外层网络上可达，时钟同步，且宿主防火墙允许经 Bee 接口的示例 TCP 18080。先按实际环境取得授权并配置；本文不自动修改防火墙。若直连受 NAT 或网络过滤阻碍，需排查或配置[获授权中继](member-connectivity.md)。
 - 示例成员池 `172.29.0.0/24`、地址 `172.29.0.1`、`172.29.0.2` 不与两台主机现有网络、路由和其他 Bee 实例冲突。外层地址不能是 Bee 业务地址。若冲突，请统一替换下文中的网段和地址。

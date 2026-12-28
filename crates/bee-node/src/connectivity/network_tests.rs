@@ -1764,7 +1764,7 @@ fn owned_mapping_discovery_cycles_release_resources() -> Result<()> {
                         }
                     };
                     require(first_pending && second_pending, "LIFECYCLE_MAPPING_NOT_PENDING")?;
-                    let mut wait = Box::pin(cleanup.wait());
+                    let mut wait = std::pin::pin!(cleanup.wait());
                     match wait.as_mut().poll(&mut cx) {
                         Poll::Pending => "PENDING",
                         Poll::Ready(Ok(())) => "READY_OK",

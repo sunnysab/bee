@@ -277,8 +277,13 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
     let (hint_observed, (generation, sequence, unique_hints, attempted_unique_hints)) =
         first_hint_sample.ok_or(Error::Invalid("AUTOMATIC_JOIN_METRIC_NO_OBSERVED_HINT_BATCH"))?;
     let elapsed_ms = |at: Instant| at.duration_since(test_body_started).as_secs_f64() * 1000.0;
-    let conversion =
-        |numerator: usize, denominator: usize| (denominator > 0).then(|| numerator as f64 / denominator as f64);
+    let conversion = |numerator: usize, denominator: usize| {
+        if denominator > 0 {
+            Some(numerator as f64 / denominator as f64)
+        } else {
+            None
+        }
+    };
     assert!(conversion(new_authenticated_neighbors, 0).is_none());
     assert!(attempted_unique_hints <= unique_hints);
     assert!(new_authenticated_neighbors <= attempted_unique_hints);

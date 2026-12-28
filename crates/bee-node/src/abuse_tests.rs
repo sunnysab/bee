@@ -457,8 +457,7 @@ fn raw_cookie_admission_is_bounded() {
         "source_retry_burst": reply_cap,
         "rate_limited_requests": REQUESTS - replies.len() as u64,
         "unverified_response_bytes": node.stats.unverified_response_bytes,
-        "amplification_ratio": (input_bytes > 0)
-            .then(|| node.stats.unverified_response_bytes as f64 / input_bytes as f64),
+        "amplification_ratio": if input_bytes > 0 { Some(node.stats.unverified_response_bytes as f64 / input_bytes as f64) } else { None },
         "state_before_cookie": &state_before_cookie,
         "wrong_network_signal": {
             "drop_reason": "unauthorized",
@@ -939,8 +938,7 @@ fn raw_source_churn_and_key_rotation_are_bounded() {
         "sent_legit": legit_sent,
         "delivered_legit": legit_delivered,
         "legit_false_reject": legit_sent.saturating_sub(legit_delivered),
-        "legit_success_rate": (legit_sent > 0)
-                .then(|| legit_delivered as f64 / legit_sent as f64)
+        "legit_success_rate": if legit_sent > 0 { Some(legit_delivered as f64 / legit_sent as f64) } else { None }
         })
         .as_object()
         .expect("evidence group")

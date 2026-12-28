@@ -6,7 +6,7 @@ Bee 使用 Rust 编写，公开文档为中文，提交标题和正文统一使�
 
 ## 环境
 
-- Rust 1.100.0（见 `rust-toolchain.toml`），最低支持 Rust 1.99。
+- Rust 1.101.0（见 `rust-toolchain.toml`），最低支持 Rust 1.99。
 - Linux 下的完整检查需要 `rustfmt`、`clippy`、Bash、Python 3、`iproute2` 和 `nftables`。真实 TUN、跨网或隔离命名空间用例还需要 `/dev/net/tun`、`sudo` 和相应网络权限。Windows 构建与交叉打包见[打包说明](packaging/README.md)。
 
 ## 本地检查

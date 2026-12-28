@@ -252,7 +252,7 @@ impl Node {
     pub(crate) fn boot_id(&self) -> [u8; 16] {
         self.enrollment
             .as_ref()
-            .map_or_else(|| [1; 16], |state| state.autonomy.boot_id())
+            .map_or([1; 16], |state| state.autonomy.boot_id())
     }
 
     /// Persist the version floors this receiver must not forget across a restart.

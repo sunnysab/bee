@@ -67,7 +67,7 @@ fn status(socket: &std::path::Path) -> Result<bee::NodeStatusResponse, bee::Clie
 
 ## 构建与检查
 
-仓库通过 `rust-toolchain.toml` 固定开发工具链为 Rust 1.100.0，最低支持 Rust 1.99，并需要 `rustfmt` 和 `clippy`。`bee-control-protocol` 在构建时由 `prost-build` 调用 `protoc` 生成 Rust 类型，因此构建主机还需安装 `protoc`（例如 Arch 的 `protobuf` 或 Debian/Ubuntu 的 `protobuf-compiler`）；部署端不需要安装。从仓库根目录执行：
+仓库通过 `rust-toolchain.toml` 固定开发工具链为 Rust 1.101.0，最低支持 Rust 1.99，并需要 `rustfmt` 和 `clippy`。`bee-control-protocol` 在构建时由 `prost-build` 调用 `protoc` 生成 Rust 类型，因此构建主机还需安装 `protoc`（例如 Arch 的 `protobuf` 或 Debian/Ubuntu 的 `protobuf-compiler`）；部署端不需要安装。从仓库根目录执行：
 
 ```bash
 bash scripts/check.sh
