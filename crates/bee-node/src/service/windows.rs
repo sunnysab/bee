@@ -19,6 +19,7 @@ use crate::local_control as control;
 mod audit;
 mod member_plan;
 mod mgmt_api;
+mod reload;
 mod request_journal;
 mod run;
 pub use runtime::inspect_member_config;

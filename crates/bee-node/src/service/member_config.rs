@@ -1955,29 +1955,7 @@ pub(super) fn parse_guest_publications(value: Option<&ConfigValue>) -> Result<Ve
 }
 
 #[cfg(test)]
-pub(crate) fn fixture_value(value: serde_json::Value) -> ConfigValue {
-    match value {
-        serde_json::Value::Null => ConfigValue::Null,
-        serde_json::Value::Bool(value) => ConfigValue::Bool(value),
-        serde_json::Value::Number(value) => {
-            if let Some(value) = value.as_i64() {
-                ConfigValue::Integer(value)
-            } else if let Some(value) = value.as_u64() {
-                ConfigValue::Unsigned(value)
-            } else {
-                ConfigValue::String(value.to_string())
-            }
-        }
-        serde_json::Value::String(value) => ConfigValue::String(value),
-        serde_json::Value::Array(values) => ConfigValue::Array(values.into_iter().map(fixture_value).collect()),
-        serde_json::Value::Object(values) => ConfigValue::Table(
-            values
-                .into_iter()
-                .map(|(key, value)| (key, fixture_value(value)))
-                .collect(),
-        ),
-    }
-}
+pub(crate) use super::member_plan::fixture_value;
 
 #[cfg(test)]
 #[macro_export]

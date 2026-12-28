@@ -12,12 +12,10 @@ use bee_control_protocol::{
 };
 use errors::failure;
 
-use super::runtime;
 #[cfg(target_os = "linux")]
-use super::{
-    admin_artifacts::{self, Authority, Rejoin},
-    reload::{self, Reload},
-};
+use super::admin_artifacts::{self, Authority, Rejoin};
+use super::reload::{self, Reload};
+use super::runtime;
 use super::{
     audit,
     request_journal::{self, Journal},
@@ -38,7 +36,6 @@ use bee_core::{
     membership::Ticket,
     service::{exposure::Lease, policy, registry},
 };
-#[cfg(target_os = "linux")]
 use bee_local_config::toml_config::ConfigValue;
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, de};
@@ -137,7 +134,6 @@ pub(super) use super::control::{error, error_with_reason, result};
 
 pub(super) struct Context<'a> {
     pub node: &'a mut Node,
-    #[cfg(target_os = "linux")]
     pub connectivity: &'a mut connectivity::Config,
     pub wall: u64,
     pub now: u64,
@@ -456,7 +452,6 @@ pub(super) struct Dispatcher {
     pending: Option<Pending>,
     waiters: Vec<Waiter>,
     streams: Vec<Stream>,
-    #[cfg(target_os = "linux")]
     reload: Option<Reload>,
     #[cfg(target_os = "linux")]
     rejoin: Rejoin,
@@ -548,7 +543,6 @@ enum Pending {
         worker: JoinHandle<(Journal, Option<audit::Audit>, Result<Option<u64>>)>,
         request: Box<PendingRequest>,
     },
-    #[cfg(target_os = "linux")]
     Reload {
         worker: JoinHandle<Result<bool>>,
         prepared: Box<reload::PreparedReload>,
@@ -606,7 +600,6 @@ impl TryFrom<Operation> for Wait {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn reload_reply(method: Method, status: ConfigReloadStatus) -> Outcome {
     let status = wire(status)?;
     Ok(match method {
@@ -635,7 +628,7 @@ fn object_reply(method: Method, object_id: [u8; 32]) -> Outcome {
 
 impl Dispatcher {
     pub fn new(
-        #[cfg(target_os = "linux")] reload: Option<Reload>,
+        reload: Option<Reload>,
         #[cfg(target_os = "linux")] exposure_enabled: bool,
         statistics_mode: &'static str,
         #[cfg(target_os = "linux")] directory: std::path::PathBuf,
@@ -649,7 +642,6 @@ impl Dispatcher {
             pending: None,
             waiters: Vec::new(),
             streams: Vec::new(),
-            #[cfg(target_os = "linux")]
             reload,
             #[cfg(target_os = "linux")]
             rejoin: Rejoin::new(directory),
@@ -671,6 +663,7 @@ impl Dispatcher {
         // Windows 只接受具有完整执行和回执路径的写操作，查询历史结果也受此限制。
         #[cfg(windows)]
         if AuditMethod::from_rpc(method).is_some()
+            && !method.is_reload()
             && !matches!(
                 method,
                 Method::ManagementSubmitOp
@@ -745,7 +738,6 @@ impl Dispatcher {
     }
 
     /// 在既有 Outcome 任务中只追加 Unknown 观察终态，不改动 journal intent。
-    #[cfg(target_os = "linux")]
     fn observe_unknown(
         &mut self,
         journal: Option<Journal>,
@@ -1217,7 +1209,6 @@ impl Dispatcher {
             }
             return None;
         }
-        #[cfg(target_os = "linux")]
         let executed = authorization.and_then(|()| {
             if method == Method::ConfigReload {
                 let Operation::ConfigReload(request) = params else {
@@ -1239,7 +1230,6 @@ impl Dispatcher {
                     .map(|value| reload::Apply::Other(Box::new(value)))
             }
         });
-        #[cfg(target_os = "linux")]
         let executed = match executed {
             Ok(reload::Apply::Write { worker, prepared }) => {
                 self.pending = Some(Pending::Reload {
@@ -1257,8 +1247,6 @@ impl Dispatcher {
             Ok(reload::Apply::Other(value)) => Ok(*value),
             Err(err) => Err(err),
         };
-        #[cfg(windows)]
-        let executed = authorization.and_then(|()| self.execute(method, params, &mut target, admin, context));
         let trail = self.trail(method, principal, attempt);
         self.finish_execution(trail, executed, reply, id, key, context.wall);
         None
@@ -1343,7 +1331,6 @@ impl Dispatcher {
             Some(Pending::Intent { worker, .. }) => worker.is_finished(),
             #[cfg(target_os = "linux")]
             Some(Pending::Intent { worker, .. }) => worker.is_finished() && !context.node.service_pending(),
-            #[cfg(target_os = "linux")]
             Some(Pending::Reload { worker, .. }) => worker.is_finished(),
             #[cfg(target_os = "linux")]
             Some(Pending::Artifact { worker, .. }) => worker.is_finished(),
@@ -1382,7 +1369,6 @@ impl Dispatcher {
                     None
                 }
             },
-            #[cfg(target_os = "linux")]
             Pending::Reload {
                 worker,
                 prepared,
@@ -1536,7 +1522,6 @@ impl Dispatcher {
                 };
                 let _ = request.reply.send(response);
             }
-            #[cfg(target_os = "linux")]
             Some(Pending::Reload {
                 worker,
                 reply,
@@ -1614,7 +1599,6 @@ impl Dispatcher {
         }
     }
 
-    #[cfg(target_os = "linux")]
     pub async fn shutdown_reload(&mut self) -> Result<()> {
         match &mut self.reload {
             Some(reload) => reload.shutdown().await,
@@ -1811,12 +1795,25 @@ impl Dispatcher {
         }
     }
 
-    pub async fn tick(&mut self, node: &mut Node, wall: u64, now: u64, #[cfg(windows)] route_version: Option<u64>) {
+    pub async fn tick(
+        &mut self,
+        node: &mut Node,
+        wall: u64,
+        now: u64,
+        #[cfg(windows)] route_version: Option<u64>,
+        #[cfg(windows)] connectivity: &mut connectivity::Config,
+    ) {
         #[cfg(target_os = "linux")]
         self.rejoin.expire();
-        #[cfg(target_os = "linux")]
         if let Some(reload) = &mut self.reload {
-            reload.tick(node, now).await;
+            reload
+                .tick(
+                    node,
+                    now,
+                    #[cfg(windows)]
+                    connectivity,
+                )
+                .await;
         }
         let wall = management_wall(node, wall, now);
         let mut index = 0;

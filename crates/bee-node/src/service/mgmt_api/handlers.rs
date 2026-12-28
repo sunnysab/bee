@@ -28,7 +28,6 @@ fn parse_submit(method: Method, params: Operation) -> Result<(Op, Option<String>
     }
 }
 
-#[cfg(target_os = "linux")]
 fn config_table<const N: usize>(entries: [(&str, ConfigValue); N]) -> ConfigValue {
     ConfigValue::Table(
         entries
@@ -38,14 +37,12 @@ fn config_table<const N: usize>(entries: [(&str, ConfigValue); N]) -> ConfigValu
     )
 }
 
-#[cfg(target_os = "linux")]
 fn config_patch(field: &str, value: ConfigValue) -> ConfigPatch {
     let mut fields = BTreeMap::new();
     fields.insert(field.to_owned(), value);
     ConfigPatch::new(fields)
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn connectivity_patch(method: Method, params: Operation, reload: &Reload) -> Result<(u64, ConfigPatch)> {
     let (field, value, base) = match method {
         Method::ConnectivityMappingSet => {
@@ -361,13 +358,11 @@ impl Dispatcher {
                     Err(Error::Rpc(RpcFailure::Unsupported))
                 }
             }
-            #[cfg(target_os = "linux")]
             Method::ConfigGet => {
                 let mut snapshot = self.reload.as_ref().ok_or(INTERNAL)?.get();
                 snapshot.head = node.management_state().map(head_ref);
                 Ok(Reply::ConfigGet(wire(snapshot)?))
             }
-            #[cfg(target_os = "linux")]
             Method::ConfigValidate => {
                 let Operation::ConfigValidate(request) = params else { return Err(BAD) };
                 let patch: ConfigPatch = wire(request.patch.ok_or(BAD)?)?;
@@ -375,7 +370,6 @@ impl Dispatcher {
                     .validate(request.base_generation.ok_or(BAD)?, &patch, node, wall, now)?;
                 Ok(Reply::ConfigValidate(wire(result)?))
             }
-            #[cfg(target_os = "linux")]
             Method::ConfigReloadStatus => {
                 let Operation::ConfigReloadStatus(p) = params else { return Err(BAD) };
                 let result = self.reload.as_ref().ok_or(INTERNAL)?.status(&p.reload_id.ok_or(BAD)?)?;
@@ -922,7 +916,6 @@ pub(super) fn authorize(
             local()?;
             network(MANAGE_PEERING) && network(MANAGE_ACL)
         }
-        #[cfg(target_os = "linux")]
         Method::ConfigValidate | Method::ConfigReload => {
             local()?;
             if !network(MANAGE_PEERING) {

@@ -388,13 +388,13 @@ struct WindowsPlan {
     connectivity: connectivity::Config,
 }
 
-fn parse_config(source: &Source) -> Result<WindowsPlan> {
+fn parse_config(value: &ConfigValue) -> Result<WindowsPlan> {
     let cfg = Field {
-        value: &source.value,
+        value: value,
         path: "$".into(),
     };
     let config = declarations(&cfg)?;
-    let mut connectivity = connectivity::Config::parse_backends(source.value.get("connectivity"))?;
+    let mut connectivity = connectivity::Config::parse_backends(value.get("connectivity"))?;
     #[cfg(any(feature = "connectivity-dht", feature = "connectivity-mapping"))]
     connectivity.validate_source(|index| config.bind.get(index).map(WindowsBind::literal))?;
     let dns = member_plan::dns_config(cfg.optional("dns"))?;
@@ -423,7 +423,7 @@ fn parse_config(source: &Source) -> Result<WindowsPlan> {
             .into());
         }
     }
-    let statistics = crate::telemetry::config::parse(source.value.get("statistics"))?;
+    let statistics = crate::telemetry::config::parse(value.get("statistics"))?;
     let plan = MemberPlan {
         log_level: member_plan::log_level(&cfg).map_err(|_| BAD_CONFIG)?,
         dns,
@@ -476,14 +476,33 @@ fn parse_config(source: &Source) -> Result<WindowsPlan> {
 /// 只检查成员声明，不打开管道、设备或受保护材料。
 pub fn inspect_member_config(path: &Path, bytes: &[u8]) -> Result<ConfigValue> {
     member_plan::with_source(path, bytes, |source| {
-        parse_config(&source)?;
+        parse_config(&source.value)?;
         Ok(source.value)
     })
 }
 
-fn load_config(path: &Path) -> Result<WindowsPlan> {
+pub(super) type Bootstraps = Vec<(Ticket, Vec<SocketAddr>)>;
+
+pub(super) fn hot_options(
+    value: &ConfigValue,
+    reload_bootstraps: bool,
+) -> Result<(connectivity::Config, Option<Bootstraps>)> {
+    let plan = parse_config(value)?;
+    let pins = reload_bootstraps
+        .then(|| {
+            plan.config
+                .bootstraps
+                .into_iter()
+                .map(|entry| Ok((ticket(&entry.ticket_file)?, entry.endpoints)))
+                .collect::<Result<_>>()
+        })
+        .transpose()?;
+    Ok((plan.connectivity, pins))
+}
+
+fn load_config(path: &Path) -> Result<(WindowsPlan, Source)> {
     let bytes = protected(path, member_plan::MAX_CONFIG_BYTES)?;
-    member_plan::with_source(path, &bytes, |source| parse_config(&source))
+    member_plan::with_source(path, &bytes, |source| Ok((parse_config(&source.value)?, source)))
 }
 
 pub(super) fn wall() -> Result<u64> {
@@ -575,13 +594,16 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
     } else {
         None
     };
-    let WindowsPlan {
-        config,
-        level,
-        statistics,
-        dns,
-        mut connectivity,
-    } = load_config(config_path)?;
+    let (
+        WindowsPlan {
+            config,
+            level,
+            statistics,
+            dns,
+            mut connectivity,
+        },
+        source,
+    ) = load_config(config_path)?;
     super::output::set_log_level(level);
     if mode == Mode::Host
         && config
@@ -689,7 +711,7 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
     for (ticket, addresses) in bootstraps {
         node.add_bootstrap(ticket, addresses, initial, 0)?;
     }
-    let mut rpc = super::mgmt_api::Dispatcher::new(statistics.mode())?;
+    let mut rpc = super::mgmt_api::Dispatcher::new(Some(super::reload::Reload::new(source)?), statistics.mode())?;
     if admin.is_some() {
         let owner = node.id();
         let (journal, audit) = tokio::task::spawn_blocking(move || -> Result<_> {

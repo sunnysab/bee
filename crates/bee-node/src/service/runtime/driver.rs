@@ -677,8 +677,14 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
                     startup_ready: ready,
                     host: host.as_ref(),
                 };
-                rpc.tick(node, wall, now, view.route_version(node)).await;
-                let mut context = crate::service::mgmt_api::Context { node, wall, now, view };
+                rpc.tick(node, wall, now, view.route_version(node), connectivity).await;
+                let mut context = crate::service::mgmt_api::Context {
+                    node,
+                    connectivity,
+                    wall,
+                    now,
+                    view,
+                };
                 if let Some(stop) = rpc.poll_journal(&mut context).await {
                     *stop_reply = Some(PendingStop::Management(Box::new(stop)));
                     break;
@@ -773,7 +779,6 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
                     {
                         let mut context = crate::service::mgmt_api::Context {
                             node,
-                            #[cfg(target_os = "linux")]
                             connectivity,
                             wall,
                             now,
@@ -886,7 +891,6 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
                             Ok(request) => {
                                 let mut context = crate::service::mgmt_api::Context {
                                     node,
-                                    #[cfg(target_os = "linux")]
                                     connectivity,
                                     wall,
                                     now,
@@ -1033,10 +1037,8 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
         node.withdraw_address_forwarding();
     }
     rpc.cancel_waiters();
-    #[cfg(windows)]
-    rpc.shutdown_journal().await;
-    #[cfg(target_os = "linux")]
     let reload_cleanup = {
+        #[cfg(target_os = "linux")]
         inputs.stop_accepting();
         rpc.shutdown_journal().await;
         rpc.shutdown_reload().await
@@ -1045,7 +1047,7 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
     #[cfg(all(windows, feature = "connectivity-mapping"))]
     let connectivity_cleanup = connectivity_cleanup.and(connectivity.finish_rebind().await);
     #[cfg(windows)]
-    return [control_cleanup, dns_cleanup, connectivity_cleanup]
+    return [control_cleanup, dns_cleanup, reload_cleanup, connectivity_cleanup]
         .into_iter()
         .fold(result, combine);
     #[cfg(target_os = "linux")]

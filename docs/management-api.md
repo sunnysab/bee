@@ -451,11 +451,13 @@ Guest 网络接入只使用节点级 Guest 地址与精确数据包授权；管�
 | `config.reload` | `{base_generation,patch,durable?}`，需幂等 key | 默认更新运行期；`durable: true` 请求持久写入 |
 | `config.reload_status` | `{reload_id}` | 查询此次重载与后端激活状态 |
 
-这四项都需 `admin_local_operator` 和全网 `MANAGE_PEERING`；读配置、读重载状态或修改 `packet_acl` 还需全网 `MANAGE_ACL`。`base_generation` 为规范十进制字符串。patch 接受专用中继的 `kernel_relay`、[已配置端点](member-daemon.md#端点在线切换)的 `kernel_endpoint`、`bootstraps`、`packet_acl`、`path_policy`、`connectivity.stun`、`connectivity.mapping`、`connectivity.dht`（仅 `mode` / `bootstrap`）及 `connectivity.seeds`（受保护种子文件或该文件中的子集）；其余字段为 `RESTART_REQUIRED`。保留 pin 时更改其票据/端点或替换超出暂态容量时也需要重启。`base_generation` 和持久源文件均做 CAS，外部编辑不会被自动应用。
+这四项都需 `admin_local_operator` 和全网 `MANAGE_PEERING`；读配置、读重载状态或修改 `packet_acl` 还需全网 `MANAGE_ACL`。`base_generation` 为规范十进制字符串。两个平台均可修改 `bootstraps`、`connectivity.stun`、`connectivity.mapping`、`connectivity.dht`（仅 `mode` / `bootstrap`）及 `connectivity.seeds`（受保护种子文件或该文件中的子集）。Linux 还支持 `packet_acl`、`guest_publications`、`path_policy`、专用中继的 `kernel_relay` 和[已配置端点](member-daemon.md#端点在线切换)的 `kernel_endpoint`。Windows 对这些 Linux 专用热更新字段返回 `RESTART_REQUIRED`，这不表示 Windows 启动配置一定支持该字段。其余不可热更新的字段也需要重启。保留 pin 时更改其票据或端点、替换超出暂态容量时也需要重启。
+
+运行时按 `base_generation` 检查并发修改。持久更新会核对磁盘原文，外部编辑不会自动应用。Windows 通过同目录 `.bee-config.lock` 串行化协作写入；未使用该锁的编辑器仍可能在最后一次核对与替换之间写入，导致外部改动被覆盖。请勿同时手工编辑配置和提交持久更新。
 
 显式请求 `kernel_relay = true` 或 `kernel_endpoint = true` 时，`config.validate` 和 `config.reload` 会先检查内核能力。检查被拒绝时不改变配置代次或当前后端。`error.message` 给出[具体原因和恢复条件](operations.md#数据面回退与恢复)对应的标识符。未找到模块或能力不足时 `error.code` 为 `UNSUPPORTED`，查询权限不足为 `PERMISSION_DENIED`，查询超时为 `MANAGEMENT_UNAVAILABLE`。选择 `"auto"` 时，这些原因通过对应角色的 `fallback_reason` 返回。
 
-写文件和同步在后台执行。`applying` 时声明可能仍是旧配置；返回顶层 `durable` 只说明该 patch 文件写入并确认目录同步，`effective.durable` 才表示整份有效配置与磁盘一致并已经激活。临时 overlay 不随别的持久 patch 写入文件。目录同步或后端激活失败时文件可能已变更；对照 `config.reload_status` 与实际文件再修正，重启会读盘。后端失败不自动恢复旧允许或重试，`degraded` 可能来自其他尚未恢复的组件。
+写文件和同步在后台执行。`applying` 时声明可能仍是旧配置；返回顶层 `durable` 只说明该 patch 文件写入并确认目录同步，`effective.durable` 才表示整份有效配置与磁盘一致并已经激活。临时 overlay 不随别的持久 patch 写入文件。Windows 在受保护目录内核对原文件、刷新暂存文件并同卷替换，但不能确认目录项的断电持久性。因此，即使替换成功，`--durable` 也会返回 `durable:false` 和 `CONFIG_DIRECTORY_SYNC_FAILED`，CLI 退出码为 5。不要把这个结果当作文件未改变。目录同步或后端激活失败时文件可能已变更；对照 `config.reload_status` 与实际文件再修正，重启会读盘。后端失败不自动恢复旧允许或重试，`degraded` 可能来自其他尚未恢复的组件。
 
 ### 本地运行期连通性
 

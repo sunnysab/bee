@@ -1,22 +1,31 @@
 //! Owner-side compare-and-swap of the local TOML declaration.
-use super::{connectivity, member_config, runtime};
+#[cfg(target_os = "linux")]
+use super::member_config;
+#[cfg(windows)]
+use super::runtime as member_config;
+use super::{connectivity, member_plan};
+use crate::Node;
+#[cfg(target_os = "linux")]
+use crate::fs::read_protected as protected;
 use crate::management_rpc::{
     ConfigChange, ConfigChangeClassification, ConfigEffective, ConfigEffectiveState, ConfigPatch, ConfigReloadState,
     ConfigReloadStatus, ConfigSnapshot, ConfigSourceFormat, ConfigValidation,
 };
-use crate::{Node, fs::read_protected as protected};
 use bee_core::RpcFailure;
 use bee_core::{Error, Result};
 use bee_local_config::toml_config::ConfigValue;
 use std::{
     collections::{BTreeMap, VecDeque},
-    fs::{self, OpenOptions},
     io::Write,
+    path::{Path, PathBuf},
+};
+#[cfg(target_os = "linux")]
+use std::{
+    fs::{self, OpenOptions},
     os::{
         fd::AsRawFd,
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
-    path::{Path, PathBuf},
 };
 use toml_edit::{DocumentMut, Item, Table};
 
@@ -42,7 +51,7 @@ fn rejection(error: &Error) -> &'static str {
         Error::Io(source)
             if source
                 .get_ref()
-                .is_some_and(|cause| cause.is::<member_config::MemberDiagnostic>()) =>
+                .is_some_and(|cause| cause.is::<member_plan::MemberDiagnostic>()) =>
         {
             "CONFIG_INVALID"
         }
@@ -86,15 +95,19 @@ fn changed_field(fields: &[&'static str]) -> Option<&'static str> {
 }
 
 struct Candidate {
+    #[cfg(target_os = "linux")]
     dataplane: Option<crate::dco::Selection>,
     document: DocumentMut,
     value: ConfigValue,
     fields: connectivity::ReloadFields,
     changes: Vec<&'static str>,
+    #[cfg(target_os = "linux")]
     acl: Vec<bee_core::management::PacketFilterRule>,
     bootstraps: Option<member_config::Bootstraps>,
+    #[cfg(target_os = "linux")]
     guest_publications: Option<Vec<member_config::GuestPublication>>,
     connectivity: connectivity::Config,
+    #[cfg(target_os = "linux")]
     path_policy: Option<(
         bee_core::path_policy::CompiledPathPolicy,
         bee_core::path_policy::PolicyAuthority,
@@ -125,6 +138,7 @@ pub(super) enum Apply {
 
 pub(super) struct Reload {
     path: PathBuf,
+    #[cfg(target_os = "linux")]
     bind_interfaces: Vec<Option<String>>,
     disk: Vec<u8>,
     document: DocumentMut,
@@ -141,9 +155,13 @@ pub(super) struct Reload {
 }
 
 impl Reload {
-    pub fn new(source: member_config::Source, bind_interfaces: Vec<Option<String>>) -> Result<Self> {
+    pub fn new(
+        source: member_plan::Source,
+        #[cfg(target_os = "linux")] bind_interfaces: Vec<Option<String>>,
+    ) -> Result<Self> {
         Ok(Self {
             path: std::path::absolute(source.path)?,
+            #[cfg(target_os = "linux")]
             bind_interfaces,
             document: source.document,
             value: source.value,
@@ -160,6 +178,7 @@ impl Reload {
         })
     }
 
+    #[cfg(target_os = "linux")]
     pub(super) fn update_bind_interfaces(&mut self, names: &[Option<String>]) {
         names.clone_into(&mut self.bind_interfaces);
     }
@@ -248,6 +267,7 @@ impl Reload {
             return Err(Error::Rpc(RpcFailure::ReloadBusy));
         }
         let mut patch = flatten(patch)?;
+        #[cfg(target_os = "linux")]
         if (node.dedicated_relay() || node.endpoint_configured())
             && patch.keys().any(|key| key.starts_with("connectivity."))
         {
@@ -257,10 +277,13 @@ impl Reload {
         let mut changes = Vec::new();
         let mut fields = connectivity::ReloadFields::default();
         let mut reload_bootstraps = false;
+        #[cfg(target_os = "linux")]
         let mut reload_guest_publications = false;
+        #[cfg(target_os = "linux")]
         let mut dataplane = None;
         for (field, value) in &mut patch {
             match field.as_str() {
+                #[cfg(target_os = "linux")]
                 "kernel_relay" | "kernel_endpoint" => {
                     let (name, mode) = match field.as_str() {
                         "kernel_relay" if node.dedicated_relay() => ("kernel_relay", bee_platform::dco::Mode::Relay),
@@ -282,19 +305,23 @@ impl Reload {
                     replace(document.as_table_mut(), "bootstraps", value)?;
                     changes.push("bootstraps");
                 }
+                #[cfg(target_os = "linux")]
                 "packet_acl" => {
                     replace(document.as_table_mut(), "packet_acl", value)?;
                     changes.push("packet_acl");
                 }
+                #[cfg(target_os = "linux")]
                 "guest_publications" => {
                     replace(document.as_table_mut(), "guest_publications", value)?;
                     reload_guest_publications = true;
                     changes.push("guest_publications");
                 }
+                #[cfg(target_os = "linux")]
                 "path_policy" => {
                     replace(document.as_table_mut(), "path_policy", value)?;
                     changes.push("path_policy");
                 }
+                #[cfg(target_os = "linux")]
                 "path_policy.governance" | "path_policy.rules" => {
                     let parent = table(document.as_table_mut(), "path_policy")?;
                     let key = field.strip_prefix("path_policy.").expect("matched policy field");
@@ -387,25 +414,31 @@ impl Reload {
             }
         }
         let rendered = document.to_string();
-        if rendered.len() > member_config::MAX_CONFIG_BYTES {
+        if rendered.len() > member_plan::MAX_CONFIG_BYTES {
             return Err(BAD);
         }
         let value = ConfigValue::from_document(&document).map_err(|_| BAD)?;
+        #[cfg(target_os = "linux")]
         let guest_publications = reload_guest_publications
             .then(|| member_config::parse_guest_publications(value.get("guest_publications")))
             .transpose()?;
+        #[cfg(target_os = "linux")]
         let (acl, connectivity, bootstraps) =
             member_config::hot_options(&value, node, wall, reload_bootstraps, &self.bind_interfaces)?;
+        #[cfg(target_os = "linux")]
         if dataplane.is_some_and(|s| {
             s.mode == bee_platform::dco::Mode::Endpoint && s.requested != crate::dco::Preference::Userspace
         }) && !acl.is_empty()
         {
             return Err(Error::Rpc(RpcFailure::DcoIncompatibleConfig));
         }
+        #[cfg(windows)]
+        let (connectivity, bootstraps) = member_config::hot_options(&value, reload_bootstraps)?;
         connectivity.preflight_reload(node, fields.dht, fields.stun, (wall, now))?;
         if let Some(pins) = &bootstraps {
             node.validate_bootstrap_reload(pins, wall, now)?;
         }
+        #[cfg(target_os = "linux")]
         let path_policy = if changes.contains(&"path_policy") {
             let (policy, authority) = member_config::path_policy_options(&value, node.id())?;
             Some((policy.unwrap_or_default(), authority))
@@ -413,15 +446,19 @@ impl Reload {
             None
         };
         Ok(Candidate {
+            #[cfg(target_os = "linux")]
             dataplane,
             document,
             value,
             fields,
             changes,
+            #[cfg(target_os = "linux")]
             acl: acl.iter().map(Into::into).collect(),
             bootstraps,
+            #[cfg(target_os = "linux")]
             guest_publications,
             connectivity,
+            #[cfg(target_os = "linux")]
             path_policy,
         })
     }
@@ -471,6 +508,7 @@ impl Reload {
             context.wall,
             context.now,
         )?;
+        #[cfg(target_os = "linux")]
         if let Some((policy, authority)) = &candidate.path_policy {
             context
                 .node
@@ -480,7 +518,7 @@ impl Reload {
             .generation
             .checked_add(1)
             .ok_or(Error::Rpc(RpcFailure::ResourceExhausted))?;
-        let reload_id = runtime::hex(&bee_core::random::<16>()?);
+        let reload_id = crate::management_rpc::hex(&bee_core::random::<16>()?);
         if durable {
             // 持久候选只应用本次 patch，运行时 overlay 继续保留在有效候选中。
             let disk = bee_local_config::toml_config::document(&self.disk).map_err(|_| BAD)?;
@@ -489,6 +527,7 @@ impl Reload {
             let path = self.path.clone();
             let expected = self.disk.clone();
             let output = bytes.clone();
+            #[cfg(target_os = "linux")]
             if candidate.path_policy.is_some() {
                 // Keep readiness validation, disk CAS and policy publication in one owner turn.
                 // The ordinary asynchronous writer remains unchanged for other reloads.
@@ -620,6 +659,7 @@ impl Reload {
             return self.record_status(status);
         }
         let node = &mut *context.node;
+        #[cfg(target_os = "linux")]
         if let Some((policy, authority)) = candidate.path_policy.take()
             && let Err(error) = node.set_path_policy(policy, authority, context.wall, context.now)
         {
@@ -636,7 +676,9 @@ impl Reload {
             };
             return self.record_status(status);
         }
+        #[cfg(target_os = "linux")]
         node.set_local_packet_acl(candidate.acl);
+        #[cfg(target_os = "linux")]
         if let Some(publications) = candidate.guest_publications
             && let Err(error) = node.set_guest_publications(
                 publications
@@ -658,19 +700,28 @@ impl Reload {
             return self.record_status(status);
         }
         if let Some(pins) = candidate.bootstraps {
+            #[cfg(target_os = "linux")]
             let endpoints: Vec<_> = pins
                 .iter()
                 .filter(|(ticket, _)| ticket.claims.data)
                 .map(|(ticket, _)| bee_core::identity::node_id(&ticket.claims.subject))
                 .collect();
-            self.failed_bootstraps = node
-                .replace_bootstraps(pins, context.wall, context.now)
-                .and_then(|()| node.reload_kernel_endpoints(&endpoints, context.wall, context.now))
-                .is_err();
+            #[cfg(target_os = "linux")]
+            {
+                self.failed_bootstraps = node
+                    .replace_bootstraps(pins, context.wall, context.now)
+                    .and_then(|()| node.reload_kernel_endpoints(&endpoints, context.wall, context.now))
+                    .is_err();
+            }
+            #[cfg(windows)]
+            {
+                self.failed_bootstraps = node.replace_bootstraps(pins, context.wall, context.now).is_err();
+            }
             if self.failed_bootstraps {
                 reason.get_or_insert("BOOTSTRAP_ACTIVATION_FAILED");
             }
         }
+        #[cfg(target_os = "linux")]
         if let Some(selection) = candidate.dataplane {
             let selection = selection.for_member_policy(node.member_firewall_configured());
             let result = match selection.mode {
@@ -694,12 +745,12 @@ impl Reload {
         if candidate.fields.stun {
             self.failed_connectivity.stun = false;
         }
-        context
+        let cleanup = context
             .connectivity
             .take_reload(&mut candidate.connectivity, candidate.fields, node);
         let mut state = ConfigReloadState::Active;
         if candidate.fields.mapping || candidate.fields.dht {
-            let stopped = connectivity::stop_changed(node, candidate.fields);
+            let stopped = connectivity::stop_changed(node, candidate.fields, cleanup);
             self.pending = Some(Activation {
                 worker: tokio::spawn(stopped),
                 connectivity: candidate.connectivity,
@@ -730,7 +781,7 @@ impl Reload {
         self.record_status(status)
     }
 
-    pub async fn tick(&mut self, node: &mut Node, now: u64) {
+    pub async fn tick(&mut self, node: &mut Node, now: u64, #[cfg(windows)] active: &mut connectivity::Config) {
         if !self
             .pending
             .as_ref()
@@ -750,6 +801,10 @@ impl Reload {
         } else {
             None
         };
+        #[cfg(all(windows, feature = "connectivity-mapping"))]
+        if fields.mapping {
+            active.adopt_mapping(&mut connectivity);
+        }
         // 同次更改的 mapping 和 DHT 共用启动结果，失败时保守保留两者的故障状态。
         if fields.mapping {
             self.failed_connectivity.mapping = error.is_some();
@@ -905,14 +960,17 @@ fn decorate_table(new: &mut Table, old: &Table) {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// 文件已替换，目录同步的结果决定能否确认持久化。
 pub(super) struct PublishedFile {
     pub(super) directory_sync: std::io::Result<()>,
 }
 
+#[cfg(target_os = "linux")]
 fn replace_config(path: &Path, expected: &[u8], bytes: &[u8]) -> Result<bool> {
     Ok(replace_file(path, expected, bytes)?.directory_sync.is_ok())
 }
+#[cfg(target_os = "linux")]
 pub(super) fn replace_file(path: &Path, expected: &[u8], bytes: &[u8]) -> Result<PublishedFile> {
     let parent = path.parent().ok_or(BAD)?;
     let name = path.file_name().ok_or(BAD)?;
@@ -957,7 +1015,7 @@ pub(super) fn replace_file(path: &Path, expected: &[u8], bytes: &[u8]) -> Result
         if !same_file()? {
             return Ok(false);
         }
-        match protected(&target, member_config::MAX_CONFIG_BYTES) {
+        match protected(&target, member_plan::MAX_CONFIG_BYTES) {
             Ok(actual) => Ok(actual == expected),
             Err(error) => {
                 if !same_file()? {
@@ -971,7 +1029,10 @@ pub(super) fn replace_file(path: &Path, expected: &[u8], bytes: &[u8]) -> Result
     if !unchanged()? {
         return Err(Error::Rpc(RpcFailure::StaleVersion));
     }
-    let temporary = anchored.join(format!(".bee-config-{}", runtime::hex(&bee_core::random::<16>()?)));
+    let temporary = anchored.join(format!(
+        ".bee-config-{}",
+        crate::management_rpc::hex(&bee_core::random::<16>()?)
+    ));
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -996,11 +1057,70 @@ pub(super) fn replace_file(path: &Path, expected: &[u8], bytes: &[u8]) -> Result
     })
 }
 
+#[cfg(windows)]
+fn replace_config(path: &Path, expected: &[u8], bytes: &[u8]) -> Result<bool> {
+    use bee_local_config::ProtectedDir;
+    use std::{ffi::OsStr, io::Read};
+
+    let dir = ProtectedDir::open(path.parent().ok_or(BAD)?)?;
+    let name = path.file_name().ok_or(BAD)?;
+    // 目标会被替换，使用稳定的同目录锁串行化发布者。
+    let lock_name = OsStr::new(".bee-config.lock");
+    let lock = match dir.open_file(lock_name, true) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => dir.create_file(lock_name)?,
+        Err(error) if error.raw_os_error() == Some(32) => return Err(Error::Rpc(RpcFailure::ReloadBusy)),
+        Err(error) => return Err(error.into()),
+    };
+    lock.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => Error::Rpc(RpcFailure::ReloadBusy),
+        std::fs::TryLockError::Error(error) => error.into(),
+    })?;
+    let check = || -> Result<()> {
+        let file = dir.open_file(name, false).map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => Error::Rpc(RpcFailure::StaleVersion),
+            _ => error.into(),
+        })?;
+        let mut current = Vec::new();
+        file.take(expected.len() as u64 + 1).read_to_end(&mut current)?;
+        if current != expected {
+            return Err(Error::Rpc(RpcFailure::StaleVersion));
+        }
+        Ok(())
+    };
+    check()?;
+    let temporary = format!(".bee-config-{}", crate::management_rpc::hex(&bee_core::random::<16>()?));
+    let staging = OsStr::new(&temporary);
+    let mut file = dir
+        .create_staging_file(staging)
+        .map_err(write_failure("CONFIG_CREATE_FAILED"))?;
+    let written = (|| -> Result<()> {
+        file.write_all(bytes).map_err(write_failure("CONFIG_WRITE_FAILED"))?;
+        file.sync_all().map_err(write_failure("CONFIG_FILE_SYNC_FAILED"))?;
+        dir.verify_file(staging, &file)
+            .map_err(write_failure("CONFIG_WRITE_FAILED"))?;
+        check()
+    })();
+    if let Err(error) = written {
+        let _ = ProtectedDir::discard(&file);
+        return Err(error);
+    }
+    drop(file);
+    if let Err(error) = dir.publish(staging, name, true) {
+        if let Ok(file) = dir.open_for_rename(staging) {
+            let _ = ProtectedDir::discard(&file);
+        }
+        return Err(write_failure("CONFIG_REPLACE_FAILED")(error));
+    }
+    // publish 会刷新文件并同卷替换，但不能确认目录项断电持久性。
+    Ok(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::patch_field;
     use crate::management_rpc::ConfigPatch;
-    use crate::service::member_config::fixture_value;
+    use crate::service::member_plan::fixture_value;
     use serde_json::json;
 
     fn patch(value: serde_json::Value) -> ConfigPatch {

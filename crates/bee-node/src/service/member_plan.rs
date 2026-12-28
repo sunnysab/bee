@@ -1,7 +1,6 @@
 //! 成员声明只从传入的字节解析。文件权限、接口快照和运行时资源由调用方负责。
 use bee_core::{Error, Result};
 use bee_local_config::toml_config::ConfigValue;
-#[cfg(any(target_os = "linux", feature = "connectivity-dht"))]
 use std::path::PathBuf;
 use std::{io, net::SocketAddr, path::Path};
 use toml_edit::DocumentMut;
@@ -93,11 +92,8 @@ pub(super) fn parse_toml(bytes: &[u8]) -> Result<(DocumentMut, ConfigValue)> {
 }
 
 pub(super) struct Source {
-    #[cfg(target_os = "linux")]
     pub path: PathBuf,
-    #[cfg(target_os = "linux")]
     pub bytes: Vec<u8>,
-    #[cfg(target_os = "linux")]
     pub document: DocumentMut,
     pub value: ConfigValue,
 }
@@ -299,19 +295,12 @@ pub(super) fn log_level(cfg: &Field<'_>) -> Result<u8> {
     })
 }
 
-pub(super) fn with_source<T>(_path: &Path, bytes: &[u8], apply: impl FnOnce(Source) -> Result<T>) -> Result<T> {
-    #[cfg(target_os = "linux")]
-    let path = _path;
+pub(super) fn with_source<T>(path: &Path, bytes: &[u8], apply: impl FnOnce(Source) -> Result<T>) -> Result<T> {
     let original = parse_document(bytes)?;
     let (document, value) = document_value(original.clone().into_mut())?;
-    #[cfg(windows)]
-    drop(document);
     let source = Source {
-        #[cfg(target_os = "linux")]
         path: path.to_owned(),
-        #[cfg(target_os = "linux")]
         bytes: bytes.to_vec(),
-        #[cfg(target_os = "linux")]
         document,
         value,
     };
@@ -351,4 +340,29 @@ pub(super) fn dht_seeds_path(dht: &Field<'_>) -> Result<(PathBuf, Option<PathBuf
         .map(|field| field.absolute_path())
         .transpose()?;
     Ok((secret, seeds))
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_value(value: serde_json::Value) -> ConfigValue {
+    match value {
+        serde_json::Value::Null => ConfigValue::Null,
+        serde_json::Value::Bool(value) => ConfigValue::Bool(value),
+        serde_json::Value::Number(value) => {
+            if let Some(value) = value.as_i64() {
+                ConfigValue::Integer(value)
+            } else if let Some(value) = value.as_u64() {
+                ConfigValue::Unsigned(value)
+            } else {
+                ConfigValue::String(value.to_string())
+            }
+        }
+        serde_json::Value::String(value) => ConfigValue::String(value),
+        serde_json::Value::Array(values) => ConfigValue::Array(values.into_iter().map(fixture_value).collect()),
+        serde_json::Value::Object(values) => ConfigValue::Table(
+            values
+                .into_iter()
+                .map(|(key, value)| (key, fixture_value(value)))
+                .collect(),
+        ),
+    }
 }

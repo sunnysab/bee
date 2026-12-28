@@ -322,7 +322,6 @@ impl Config {
         Ok(config)
     }
 
-    #[cfg(target_os = "linux")]
     pub(super) fn preflight_reload(
         &self,
         node: &Node,
@@ -350,8 +349,12 @@ impl Config {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
-    pub(super) fn take_reload(&mut self, candidate: &mut Self, changes: ReloadFields, node: &mut Node) {
+    pub(super) fn take_reload(
+        &mut self,
+        candidate: &mut Self,
+        changes: ReloadFields,
+        node: &mut Node,
+    ) -> Option<tokio::task::JoinHandle<Result<()>>> {
         if changes.stun {
             for &(socket, server) in &self.stun {
                 if !candidate.stun.contains(&(socket, server)) {
@@ -363,16 +366,26 @@ impl Config {
         }
         candidate.stun.clear();
         #[cfg(feature = "connectivity-mapping")]
-        if changes.mapping {
+        let cleanup = if changes.mapping {
             // 热更新接管原客户端的关闭确认，旧配置不能再发起请求。
-            self.rebinding = None;
+            self.rebinding.take().and_then(|pending| pending.cleanup)
         } else {
             candidate.mapping = None;
-        }
+            None
+        };
+        #[cfg(not(feature = "connectivity-mapping"))]
+        let cleanup = None;
         #[cfg(feature = "connectivity-dht")]
         if !changes.dht {
             candidate.dht = None;
         }
+        cleanup
+    }
+
+    #[cfg(all(windows, feature = "connectivity-mapping"))]
+    pub(super) fn adopt_mapping(&mut self, candidate: &mut Self) {
+        self.mapping = candidate.mapping.take();
+        self.rebinding = candidate.rebinding.take();
     }
 
     #[cfg(target_os = "linux")]
@@ -605,7 +618,6 @@ impl Config {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Default)]
 pub(super) struct ReloadFields {
     pub stun: bool,
@@ -613,10 +625,10 @@ pub(super) struct ReloadFields {
     pub dht: bool,
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn stop_changed(
     node: &mut Node,
     fields: ReloadFields,
+    cleanup: Option<tokio::task::JoinHandle<Result<()>>>,
 ) -> impl std::future::Future<Output = Result<()>> + use<> {
     #[cfg(feature = "connectivity-dht")]
     let dht = fields.dht.then(|| node.disable_discovery());
@@ -624,9 +636,18 @@ pub(super) fn stop_changed(
     let mapping = fields.mapping.then(|| node.disable_port_mapping());
     let _ = (node, fields.dht, fields.mapping);
     async move {
-        let result = Ok(());
+        let result = match cleanup {
+            Some(task) => task
+                .await
+                .unwrap_or(Err(Error::Invalid("PORT_MAPPING_SHUTDOWN_FAILED"))),
+            None => Ok(()),
+        };
         #[cfg(feature = "connectivity-dht")]
-        let result = if let Some(dht) = dht { dht.await } else { result };
+        let result = if let Some(dht) = dht {
+            result.and(dht.await)
+        } else {
+            result
+        };
         #[cfg(feature = "connectivity-mapping")]
         let result = if let Some(mapping) = mapping {
             result.and(mapping.await)
