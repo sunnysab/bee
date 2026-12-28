@@ -3,23 +3,21 @@ use clap::{ArgMatches, Command, FromArgMatches, Subcommand};
 use std::process::ExitCode;
 
 pub(super) enum Management {
-    #[cfg(target_os = "linux")]
     Admin(ArgMatches),
     Peering(ArgMatches),
 }
 
 impl Subcommand for Management {
     fn augment_subcommands(command: Command) -> Command {
-        let command = command.subcommand(super::peering::command());
-        #[cfg(target_os = "linux")]
-        let command = command.subcommand(super::admin::commands::command());
         command
+            .subcommand(super::peering::command())
+            .subcommand(super::admin::commands::command())
     }
     fn augment_subcommands_for_update(command: Command) -> Command {
         Self::augment_subcommands(command)
     }
     fn has_subcommand(name: &str) -> bool {
-        name == "peering" || (cfg!(target_os = "linux") && name == "admin")
+        matches!(name, "peering" | "admin")
     }
 }
 
@@ -29,7 +27,6 @@ impl FromArgMatches for Management {
     }
     fn from_arg_matches_mut(matches: &mut ArgMatches) -> clap::error::Result<Self> {
         match matches.remove_subcommand() {
-            #[cfg(target_os = "linux")]
             Some((name, args)) if name == "admin" => Ok(Self::Admin(args)),
             Some((name, args)) if name == "peering" => Ok(Self::Peering(args)),
             _ => Err(clap::Error::raw(
@@ -47,7 +44,6 @@ impl FromArgMatches for Management {
 impl Management {
     pub(super) fn run(self) -> ExitCode {
         match self {
-            #[cfg(target_os = "linux")]
             Self::Admin(args) => super::admin::dispatch(&args),
             Self::Peering(args) => super::peering::dispatch(&args),
         }

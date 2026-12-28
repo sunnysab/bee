@@ -5,6 +5,7 @@ pub(super) mod commands;
 mod declaration;
 mod directory;
 mod display;
+#[cfg(target_os = "linux")]
 mod epoch;
 mod governance;
 mod local;

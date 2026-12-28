@@ -410,12 +410,14 @@ pub(super) enum Governance {
         #[arg(long)]
         require_materialized: bool,
     },
+    #[cfg(target_os = "linux")]
     #[command(flatten)]
     Offline(super::epoch::Offline),
 }
 impl Governance {
     pub(super) fn run(self, connection: crate::cli::endpoint::Connection) -> anyhow::Result<()> {
         match self {
+            #[cfg(target_os = "linux")]
             Self::Offline(cmd) => cmd
                 .run(connection.json)
                 .map_err(anyhow::Error::from)

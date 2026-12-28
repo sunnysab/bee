@@ -31,6 +31,9 @@ Bee 的跨网 peering 以两个独立网络之间的关系为核心。管理员�
 证明期限不超过成员、关系和所选地址的最早截止时间。更新短期成员凭据时，如果同址租期延长或地址变更，成员会按新事实申请根签证明。根不可达时，原证明只能用到原截止时间；不能把本机租约当作根签授权。需要长时间离线运行时，使用已在治理中预留的 Bee 地址，不固定物理网卡 IP。
 
 #### 离线签发
+
+Windows 上，`--root`、`--output` 和 `install-issuer-delegation` 的位置参数 `<FILE>` 都要使用本地 NTFS 私有目录中的绝对路径。目录和文件须各自有受保护的 DACL，不能只依赖继承权限。`sign-member-delegation` 在已有私有目录中新建受保护的 PID1 文件，可直接交给同一账户的 `install-issuer-delegation`。跨机复制后须重新核对目标文件的 DACL，详见 [Windows 成员库](development.md#windows-成员库)。
+
 1. 在离线管理机核对当前治理记录。以下为 Linux 命令，变量取自已核验的本网络配置。成员公钥不是 NodeID；代次来自关系，证明版本必须高于相应用途的撤销水位。示例为无组、仅数据、单 IPv4 成员。不要将证书期限设在关系、成员资格或地址有效期之后。
 
 ```bash
@@ -108,7 +111,11 @@ uv --offline run --no-project scripts/migrate-peering-control.py --pid1 service.
 
 ### 关系 DHT 入口发现
 
-关系入口发现使用公共 Mainline DHT，独立于同网的 `[connectivity.dht]`。治理策略 `put-discovery --dht off|lookup|announce` 给出关系 DHT 权限上限；`--dht` 是必填参数，且属于整条发现策略，更新时必须提交完整的可见级别、受众、目标、字段掩码和有效期，不能把它当作只修改 DHT 的局部补丁。需要本机承担查询或公告的节点再登记关系 DHT 绑定：
+关系入口发现使用公共 Mainline DHT，独立于同网的 `[connectivity.dht]`。治理策略 `put-discovery --dht off|lookup|announce` 给出关系 DHT 权限上限；`--dht` 是必填参数，且属于整条发现策略，更新时必须提交完整的可见级别、受众、目标、字段掩码和有效期，不能把它当作只修改 DHT 的局部补丁。Windows 可提交这三种治理策略，供支持关系 DHT 的执行节点使用。
+
+Windows 本机关系 DHT 的有效模式始终为 `off`。`peering set-dht --mode lookup` 和 `--mode announce` 在发出请求前返回 `DHT_UNSUPPORTED`；`--mode off` 仍须指定出口，回执中的 `effective_mode` 为 `off`，保存结果看 `durable`。此限制不改变同网成员 DHT 设置。
+
+启用 `connectivity-dht` 的 Linux 节点可登记关系 DHT 绑定，例如：
 
 ```bash
 bee peering set-dht --relation "$RELATION" --ipv4-socket 0 --ipv6-socket 1 \
@@ -239,4 +246,4 @@ Linux 桥接在 TUN 出站时按目录或凭据索引选择关系目标，并按
 
 隔离验收至少覆盖：宽泛允许中的具体端口拒绝可由对端独立执行；合法 TCP 回包与 UDP/ICMP 有限窗口正确，过期流不能被新凭据复活；跨过原凭据截止时间的长连接连续续签且不中断；目标网中继覆盖 A 直连 C 优先、直连不可达后经 B 中继、B 未开放 `access_forward` 或 C 拒绝端口/五元组时失败、回程固定 B 路径以及授权/关系/成员/资源撤销或到期后停止；关系、访问与中继撤销、换址、重启和分区后不恢复已撤销权限；关闭跨网 IP 访问时隐私中继仍可用，提供者状态和注册材料中不出现借用成员长期身份。
 
-`bee peering` 管理子命令当前仅在 Linux 提供；Windows 成员运行同一跨网关系、访问执法、隐私中继和路径控制逻辑，可通过控制管道和管理 API 配置或核验。Windows 内核快速路径尚未实现；用户态 host 模式可安装跨网宿主路由并完成相同的授权和转发检查，但其他宿主控制能力仍有限。
+Linux 和 Windows 均提供 `bee peering`。Windows 成员通过本地命名管道提交管理请求，可配置跨网关系与策略、安装材料和查询状态；本机关系 DHT 仅支持关闭。Windows 内核快速路径尚未实现；用户态 host 模式可安装跨网宿主路由并完成相同的授权和转发检查，但其他宿主控制能力仍有限。

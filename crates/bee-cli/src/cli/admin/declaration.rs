@@ -8,19 +8,25 @@ use bee_local_config::network_config;
 use bee_node::management_rpc::ActionDto;
 use clap::Subcommand;
 use serde_json::json;
+#[cfg(target_os = "linux")]
 use std::{
     fs,
-    io::{self, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-    path::{Path, PathBuf},
+    path::Path,
+};
+use std::{
+    io::{self, Write},
+    path::PathBuf,
 };
 
 #[derive(Subcommand)]
 pub(super) enum Declaration {
     /// 以 TOML 导出网络声明。
     Export {
+        #[cfg(target_os = "linux")]
         #[arg(long)]
         output: Option<PathBuf>,
+        #[cfg(target_os = "linux")]
         #[arg(long, conflicts_with = "output")]
         split_dir: Option<PathBuf>,
     },
@@ -36,6 +42,7 @@ pub(super) enum Declaration {
         options: SigningArgs,
     },
     /// 将旧声明拆分到新目录，不修改原文件或运行状态。
+    #[cfg(target_os = "linux")]
     Migrate {
         file: PathBuf,
         #[arg(long)]
@@ -84,6 +91,7 @@ fn declaration_error(error: Box<network_config::DeclarationError>) -> anyhow::Er
     anyhow::Error::new(classified).context(context)
 }
 
+#[cfg(target_os = "linux")]
 fn create(path: &Path, text: &str) -> io::Result<()> {
     let mut file = fs::OpenOptions::new()
         .create_new(true)
@@ -93,6 +101,7 @@ fn create(path: &Path, text: &str) -> io::Result<()> {
     file.write_all(text.as_bytes())?;
     file.sync_all()
 }
+#[cfg(target_os = "linux")]
 fn write_pair(dir: &Path, (network, access): (String, String)) -> anyhow::Result<()> {
     fs::DirBuilder::new().mode(0o700).create(dir)?;
     create(&dir.join("access.toml"), &access)?;
@@ -119,6 +128,7 @@ impl Declaration {
 
     fn execute(self, connection: Connection) -> anyhow::Result<()> {
         match self {
+            #[cfg(target_os = "linux")]
             Declaration::Migrate { file, output_dir } => {
                 let files = network_config::migrate(&file, "access.toml").map_err(declaration_error)?;
                 write_pair(&output_dir, files)?;
@@ -136,19 +146,26 @@ impl Declaration {
                 }
                 Ok(())
             }
-            Declaration::Export { output, split_dir } => {
+            Declaration::Export {
+                #[cfg(target_os = "linux")]
+                output,
+                #[cfg(target_os = "linux")]
+                split_dir,
+            } => {
                 let client = Client::connect(connection)?;
                 let (text, view) = client.export()?;
+                #[cfg(target_os = "linux")]
                 if let Some(dir) = split_dir {
                     write_pair(
                         &dir,
                         network_config::split(text.as_bytes(), "access.toml").map_err(CliError::from)?,
                     )?;
-                    client.output(&json!({"output_dir":dir,"view":view}))
+                    return client.output(&json!({"output_dir":dir,"view":view}));
                 } else if let Some(path) = output {
                     create(&path, &text)?;
-                    client.output(&json!({"output":path,"view":view}))
-                } else if client.json {
+                    return client.output(&json!({"output":path,"view":view}));
+                }
+                if client.json {
                     client.output(&json!({"toml":text,"view":view}))
                 } else {
                     write!(io::stdout().lock(), "{text}")?;

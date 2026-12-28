@@ -1,30 +1,15 @@
 use clap::{ArgMatches, Command};
 use std::process::ExitCode;
 
-#[cfg(target_os = "linux")]
 pub(super) fn command() -> Command {
     super::admin::peering::command()
 }
 
-#[cfg(not(target_os = "linux"))]
-pub(super) fn command() -> Command {
-    Command::new("peering")
-        .about("管理跨网关系、策略与互联材料")
-        .subcommand_required(true)
-        .arg_required_else_help(true)
-}
-
-#[cfg(target_os = "linux")]
 pub(super) fn dispatch(matches: &ArgMatches) -> ExitCode {
     match super::admin::peering::run(matches) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => super::error::report_anyhow(&error),
     }
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(super) fn dispatch(_: &ArgMatches) -> ExitCode {
-    super::bad_arguments()
 }
 
 #[cfg(all(test, target_os = "linux"))]

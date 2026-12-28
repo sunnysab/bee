@@ -3,7 +3,7 @@ use std::{
     process::ExitCode,
 };
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod admin;
 pub(crate) mod diagnostic;
 #[cfg(any(target_os = "linux", windows))]

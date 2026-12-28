@@ -17,7 +17,8 @@ enum Domain {
     /// 检查和重载节点配置
     #[command(subcommand)]
     Config(super::local::Config),
-    /// 管理治理操作与离线轮换
+    #[cfg_attr(target_os = "linux", doc = "管理治理操作与离线轮换")]
+    #[cfg_attr(windows, doc = "管理治理操作")]
     #[command(subcommand)]
     Governance(super::governance::Governance),
     /// 管理网络 DNS 名称
