@@ -20,10 +20,6 @@ use std::{
 const MAX_ACCEPTED: usize = 1024;
 /// Bounded number of version floors, which outlive the advertisements they order.
 pub const MAX_FLOORS: usize = 4096;
-/// Bounded grants one local declaration may carry.
-const MAX_GRANTS: usize = 256;
-/// Bounded prefixes one node may publish itself.
-const MAX_PUBLISHED: usize = 32;
 /// Bounded reverse-flow expectations created by subnet and exit egress.
 const MAX_RETURNS: usize = 4096;
 /// How long a subnet or exit return stays expected after one packet left.
@@ -64,9 +60,7 @@ pub struct Config {
 
 impl Config {
     pub fn validate(&self) -> Result<()> {
-        if self.grants.len() > MAX_GRANTS
-            || self.publish.len() > MAX_PUBLISHED
-            || !(1_000..=600_000).contains(&self.interval_ms)
+        if !(1_000..=600_000).contains(&self.interval_ms)
             || self
                 .publish
                 .iter()
@@ -75,7 +69,7 @@ impl Config {
         {
             return Err(Error::Decode(DecodeError::InvalidValue {
                 field: "route configuration",
-                reason: "invalid counts, interval, TTL, or advertiser",
+                reason: "invalid interval, TTL, or advertiser",
             }));
         }
         // A blocked destination and a non-default local claim for it contradict each other: the

@@ -582,7 +582,7 @@ fn routing_config(value: Field<'_>) -> Result<bee_core::routing::Config> {
         .optional("grants")
         .map(|field| {
             field
-                .array(0..=256)?
+                .array(0..=usize::MAX)?
                 .iter()
                 .map(|item| {
                     item.keys(&["advertiser", "group", "prefix"])?;
@@ -601,7 +601,7 @@ fn routing_config(value: Field<'_>) -> Result<bee_core::routing::Config> {
         .optional("publish")
         .map(|field| {
             field
-                .array(0..=32)?
+                .array(0..=usize::MAX)?
                 .iter()
                 .map(|item| {
                     item.keys(&["prefix", "group", "mode", "metric", "masquerade", "ttl_secs"])?;
