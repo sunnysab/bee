@@ -346,7 +346,11 @@ pub async fn exchange(
         write_frame_until(&mut stream, frame::KIND_REQUEST, &request_payload, handshake_deadline)
             .await
             .map_err(|error| Control.caused_by(error))?;
-        let response = read_frame_until(&mut stream, handshake_deadline)
+        #[cfg(windows)]
+        let response_deadline = start + codec::local_response_deadline(method);
+        #[cfg(not(windows))]
+        let response_deadline = handshake_deadline;
+        let response = read_frame_until(&mut stream, response_deadline)
             .await
             .map_err(|error| Control.caused_by(error))?;
         if response.kind != frame::KIND_RESPONSE {

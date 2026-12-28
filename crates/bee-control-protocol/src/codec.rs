@@ -68,6 +68,16 @@ pub const MAX_REQUEST: usize = crate::frame::MAX_REQUEST;
 pub const MAX_RESPONSE: usize = crate::frame::MAX_RESPONSE;
 /// 普通请求期限。
 pub const DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Windows 本地停止应答需等到 Wintun 退出接口表；不延长连接或读取请求的期限。
+#[cfg(windows)]
+pub fn local_response_deadline(method: &str) -> std::time::Duration {
+    if method == "local.stop" {
+        std::time::Duration::from_secs(40)
+    } else {
+        DEADLINE
+    }
+}
 /// 等待提交期限。
 pub const WAIT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(35);
 /// 需要更长期限的方法。

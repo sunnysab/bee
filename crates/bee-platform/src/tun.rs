@@ -30,10 +30,20 @@ pub struct Tunnel {
 }
 
 #[cfg(windows)]
+fn with_cleanup(error: io::Error, cleanup: io::Result<()>) -> io::Error {
+    match cleanup {
+        Ok(()) => error,
+        Err(close) => io::Error::other(format!("{error}; cleanup: {close}")),
+    }
+}
+
+#[cfg(windows)]
 impl Tunnel {
-    pub fn create(identity: TunnelIdentity) -> io::Result<Self> {
-        let device = device::Device::create(identity)?;
-        routes::configure(&device)?;
+    pub async fn create(identity: TunnelIdentity) -> io::Result<Self> {
+        let device = device::Device::create(identity).await?;
+        if let Err(error) = routes::configure(&device) {
+            return Err(with_cleanup(error, device.close().await));
+        }
         Ok(Self {
             device,
             routes: routes::Routes::default(),
@@ -66,6 +76,15 @@ impl Tunnel {
 
     pub fn verify(&self, plan: &AddressPlan) -> io::Result<Option<Applied>> {
         self.routes.verify(&self.device, plan)
+    }
+
+    pub async fn close(mut self) -> io::Result<()> {
+        let withdraw = self.fence();
+        let close = self.device.close().await;
+        match withdraw {
+            Ok(()) => close,
+            Err(error) => Err(with_cleanup(error, close)),
+        }
     }
 
     pub fn fence(&mut self) -> io::Result<()> {

@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::{
     ffi::{OsStr, c_void},
     fs::File,
-    io::{self, Seek, SeekFrom, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     ptr,
     sync::{
@@ -22,9 +22,10 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{
-            ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_NOT_ACTIVE,
-            ERROR_SERVICE_SPECIFIC_ERROR,
+            ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_NEVER_STARTED,
+            ERROR_SERVICE_NOT_ACTIVE, ERROR_SERVICE_SPECIFIC_ERROR,
         },
+        Storage::FileSystem::DELETE,
         System::Services::{
             ChangeServiceConfig2W, CloseServiceHandle, ControlService, CreateServiceW, DeleteService, OpenSCManagerW,
             OpenServiceW, QueryServiceStatusEx, RegisterServiceCtrlHandlerExW, SC_ACTION, SC_ACTION_RESTART, SC_HANDLE,
@@ -32,9 +33,10 @@ use windows::{
             SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_FAILURE_ACTIONS,
             SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN,
             SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_FAILURE_ACTIONSW,
-            SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STATUS_PROCESS,
-            SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus,
-            StartServiceCtrlDispatcherW, StartServiceW,
+            SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS,
+            SERVICE_STATUS_HANDLE, SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED,
+            SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
+            StartServiceW,
         },
     },
     core::{PCWSTR, PWSTR},
@@ -121,16 +123,80 @@ pub struct ServiceInfo {
     pub name: String,
     pub state: &'static str,
     pub pid: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+// 主动停止必须向 SCM 报零；服务退出前刷新的最后一条受保护事件保留实际清理结果。
+fn check_stop_result(instance: &str, expected_pid: Option<u32>) -> io::Result<()> {
+    if !network_registry::valid_instance(instance) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid service instance"));
+    }
+    let dir = std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+        .join("Bee")
+        .join("logs")
+        .join(instance);
+    let directory = bee_local_config::ProtectedDir::open(&dir)?;
+    let mut file = directory.open_file(OsStr::new("member.jsonl"), false)?;
+    let length = file.metadata()?.len();
+    file.seek(SeekFrom::Start(length.saturating_sub(16384)))?;
+    let mut tail = Vec::new();
+    file.take(16384).read_to_end(&mut tail)?;
+    let unknown = || io::Error::other("SERVICE_STOP_OUTCOME_UNKNOWN");
+    let last = tail
+        .strip_suffix(b"\n")
+        .ok_or_else(unknown)?
+        .rsplit(|&b| b == b'\n')
+        .next()
+        .ok_or_else(unknown)?;
+    let event: Value = serde_json::from_slice(last).map_err(|_| unknown())?;
+    let pid = event["pid"]
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok())
+        .ok_or_else(unknown)?;
+    if event["instance"] != instance || pid == 0 || expected_pid.is_some_and(|expected| expected != pid) {
+        return Err(unknown());
+    }
+    match event["event"].as_str() {
+        Some("service_stopped") => Ok(()),
+        Some("service_error") => Err(io::Error::other(
+            event["error"].as_str().ok_or_else(unknown)?.to_owned(),
+        )),
+        _ => Err(unknown()),
+    }
 }
 
 pub fn status(instance: &str) -> io::Result<ServiceInfo> {
     let scm = open_scm(SC_MANAGER_CONNECT)?;
-    let service = open_service(scm.0, instance, SERVICE_ALL_ACCESS)?;
+    let service = open_service(scm.0, instance, SERVICE_QUERY_STATUS)?;
     let status = query_status(service.0)?;
     Ok(ServiceInfo {
         name: service_name(instance),
         state: state_name(status.dwCurrentState.0),
         pid: status.dwProcessId,
+        checkpoint: (status.dwCheckPoint != 0).then_some(status.dwCheckPoint),
+        // SCM 明确报告从未启动时没有本次运行的终止事件；退出码为零仍须核对日志。
+        last_error: if status.dwCurrentState == SERVICE_STOPPED
+            && status.dwWin32ExitCode != ERROR_SERVICE_NEVER_STARTED.0
+        {
+            let terminal = check_stop_result(instance, None).err();
+            if status.dwWin32ExitCode != 0 {
+                Some(format!(
+                    "SERVICE_STOPPED_WITH_ERROR: win32={} service={} detail={}",
+                    status.dwWin32ExitCode,
+                    status.dwServiceSpecificExitCode,
+                    terminal.map_or_else(String::new, |error| error.to_string())
+                ))
+            } else {
+                terminal.map(|error| format!("SERVICE_STOP_RESULT: {error}"))
+            }
+        } else {
+            None
+        },
     })
 }
 
@@ -138,6 +204,12 @@ fn wait_for_state(service: SC_HANDLE, want: u32, timeout: Duration) -> io::Resul
     let deadline = Instant::now() + timeout;
     loop {
         let status = query_status(service)?;
+        if status.dwCurrentState == SERVICE_STOPPED && status.dwWin32ExitCode != 0 {
+            return Err(io::Error::other(format!(
+                "SERVICE_STOPPED_WITH_ERROR: win32={} service={}",
+                status.dwWin32ExitCode, status.dwServiceSpecificExitCode
+            )));
+        }
         if status.dwCurrentState.0 == want {
             return Ok(status);
         }
@@ -145,9 +217,11 @@ fn wait_for_state(service: SC_HANDLE, want: u32, timeout: Duration) -> io::Resul
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!(
-                    "SERVICE_STATE_TIMEOUT: current={} expected={}",
+                    "SERVICE_STATE_TIMEOUT_OUTCOME_UNKNOWN: current={} expected={} checkpoint={} wait_hint_ms={}",
                     state_name(status.dwCurrentState.0),
-                    state_name(want)
+                    state_name(want),
+                    status.dwCheckPoint,
+                    status.dwWaitHint
                 ),
             ));
         }
@@ -245,12 +319,14 @@ pub fn install(instance: &str) -> io::Result<ServiceInfo> {
         name: service_name(instance),
         state: state_name(status.dwCurrentState.0),
         pid: status.dwProcessId,
+        checkpoint: (status.dwCheckPoint != 0).then_some(status.dwCheckPoint),
+        last_error: None,
     })
 }
 
 pub fn uninstall(instance: &str) -> io::Result<()> {
     let scm = open_scm(SC_MANAGER_CONNECT)?;
-    let service = open_service(scm.0, instance, SERVICE_ALL_ACCESS)?;
+    let service = open_service(scm.0, instance, SERVICE_QUERY_STATUS | SERVICE_STOP | DELETE.0)?;
     let current = query_status(service.0)?;
     if current.dwCurrentState.0 != SERVICE_STOPPED.0 {
         // SAFETY: service 是有效服务句柄，status 仅用于接收控制命令结果。
@@ -261,6 +337,7 @@ pub fn uninstall(instance: &str) -> io::Result<()> {
             Err(error) => return Err(system_error(error)),
         }
         wait_for_state(service.0, SERVICE_STOPPED.0, Duration::from_secs(40))?;
+        check_stop_result(instance, Some(current.dwProcessId))?;
     }
     // SAFETY: service 是有效服务句柄；调用成功后服务标记为删除，句柄关闭后生效。
     unsafe { DeleteService(service.0) }.map_err(system_error)?;
@@ -269,24 +346,34 @@ pub fn uninstall(instance: &str) -> io::Result<()> {
 
 pub fn start(instance: &str) -> io::Result<ServiceInfo> {
     let scm = open_scm(SC_MANAGER_CONNECT)?;
-    let service = open_service(scm.0, instance, SERVICE_ALL_ACCESS)?;
+    let service = open_service(scm.0, instance, SERVICE_QUERY_STATUS | SERVICE_START)?;
     // SAFETY: service 是有效服务句柄，本服务不接受额外启动参数。
     match unsafe { StartServiceW(service.0, None) } {
         Ok(()) => {}
         Err(error) if error.code().0 as u32 & 0xffff == ERROR_SERVICE_ALREADY_RUNNING.0 => {}
         Err(error) => return Err(system_error(error)),
     }
-    let status = wait_for_state(service.0, SERVICE_RUNNING.0, Duration::from_secs(40))?;
+    let timeout = bee_platform::tun::TunnelIdentity::RELEASE_WAIT + Duration::from_secs(40);
+    let status = wait_for_state(service.0, SERVICE_RUNNING.0, timeout)?;
     Ok(ServiceInfo {
         name: service_name(instance),
         state: state_name(status.dwCurrentState.0),
         pid: status.dwProcessId,
+        checkpoint: (status.dwCheckPoint != 0).then_some(status.dwCheckPoint),
+        last_error: None,
     })
 }
 
 pub fn stop(instance: &str) -> io::Result<ServiceInfo> {
     let scm = open_scm(SC_MANAGER_CONNECT)?;
-    let service = open_service(scm.0, instance, SERVICE_ALL_ACCESS)?;
+    let service = open_service(scm.0, instance, SERVICE_QUERY_STATUS | SERVICE_STOP)?;
+    let info = status(instance)?;
+    if info.state == state_name(SERVICE_STOPPED.0) {
+        if let Some(error) = info.last_error {
+            return Err(io::Error::other(error));
+        }
+        return Ok(info);
+    }
     let mut ignored = SERVICE_STATUS::default();
     // SAFETY: service 是有效服务句柄，ignored 接收控制命令即时状态。
     match unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut ignored) } {
@@ -295,10 +382,13 @@ pub fn stop(instance: &str) -> io::Result<ServiceInfo> {
         Err(error) => return Err(system_error(error)),
     }
     let status = wait_for_state(service.0, SERVICE_STOPPED.0, Duration::from_secs(40))?;
+    check_stop_result(instance, Some(info.pid))?;
     Ok(ServiceInfo {
         name: service_name(instance),
         state: state_name(status.dwCurrentState.0),
         pid: status.dwProcessId,
+        checkpoint: (status.dwCheckPoint != 0).then_some(status.dwCheckPoint),
+        last_error: None,
     })
 }
 
@@ -319,13 +409,25 @@ pub fn run(instance: &str) -> io::Result<()> {
         SERVICE_TABLE_ENTRYW::default(),
     ];
     // SAFETY: table 和里面的服务名在分派调用期间保持存活。
-    unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) }.map_err(system_error)
+    unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) }.map_err(system_error)?;
+    if TERMINAL_WRITE_FAILED.load(Ordering::Acquire) {
+        return Err(io::Error::other("SERVICE_TERMINAL_WRITE_FAILED"));
+    }
+    Ok(())
 }
+
+static TERMINAL_WRITE_FAILED: AtomicBool = AtomicBool::new(false);
 
 static SERVICE_INSTANCE: OnceLock<String> = OnceLock::new();
 static STATUS_HANDLE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static STOPPING: AtomicBool = AtomicBool::new(false);
 static STOP: Mutex<Option<tokio::sync::oneshot::Sender<()>>> = Mutex::new(None);
+
+fn stopping() {
+    if !STOPPING.swap(true, Ordering::AcqRel) {
+        set_status(SERVICE_STOP_PENDING, 0, 1, 30_000);
+    }
+}
 
 extern "system" fn service_handler(
     control: u32,
@@ -335,8 +437,7 @@ extern "system" fn service_handler(
 ) -> u32 {
     match control {
         SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
-            STOPPING.store(true, Ordering::Release);
-            set_status(SERVICE_STOP_PENDING, 0, 1, 30_000);
+            stopping();
             if let Ok(mut stop) = STOP.lock()
                 && let Some(sender) = stop.take()
             {
@@ -390,30 +491,34 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     };
     STATUS_HANDLE.store(handle.0, Ordering::Release);
     set_status(SERVICE_START_PENDING, 0, 1, 30_000);
-    match initialize_and_run(&instance) {
-        Ok(()) => set_status(SERVICE_STOPPED, 0, 0, 0),
-        Err(error) => {
-            let _ = log_event(NodeEvent::ServiceError {
-                instance: instance.clone(),
-                error: error.to_string(),
-            });
-            record_startup_error(&instance, &error);
-            set_status(SERVICE_STOPPED, ERROR_SERVICE_SPECIFIC_ERROR.0, 0, 0);
-        }
+    let result = initialize_and_run(&instance);
+    // 主动停止不能触发 SCM 非崩溃恢复，实际结果留在受保护日志。
+    let requested = STOPPING.load(Ordering::Acquire);
+    let event = match &result {
+        Ok(()) => NodeEvent::ServiceStopped { instance },
+        Err(error) => NodeEvent::ServiceError {
+            instance,
+            error: if requested {
+                format!("SERVICE_STOP_CLEANUP_FAILED: {error}")
+            } else {
+                error.to_string()
+            },
+        },
+    };
+    let mut terminal = event.to_value();
+    terminal["pid"] = std::process::id().into();
+    let logged = log_value(&terminal);
+    let failed = result.is_err() || logged.is_err();
+    if logged.is_err() {
+        TERMINAL_WRITE_FAILED.store(true, Ordering::Release);
     }
+    let exit = if failed && !requested {
+        ERROR_SERVICE_SPECIFIC_ERROR.0
+    } else {
+        0
+    };
+    set_status(SERVICE_STOPPED, exit, 0, 0);
     STATUS_HANDLE.store(ptr::null_mut(), Ordering::Release);
-}
-
-fn record_startup_error(instance: &str, error: &io::Error) {
-    let base = std::env::var_os("ProgramData")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
-        .join("Bee");
-    let _ = std::fs::create_dir_all(&base);
-    let path = base.join("service-error.log");
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(file, "instance={instance} error={error}");
-    }
 }
 
 fn initialize_and_run(instance: &str) -> io::Result<()> {
@@ -441,17 +546,14 @@ fn initialize_and_run(instance: &str) -> io::Result<()> {
         let service = runtime::ServiceControl {
             stop: receiver,
             ready: Box::new(running),
+            starting: |checkpoint| set_status(SERVICE_START_PENDING, 0, checkpoint, 30_000),
+            stopping,
         };
         runtime::run_service(&network.member_config, service)
             .map_err(|error: Error| io::Error::other(error.to_string()))
     })();
     if let Ok(mut stop) = STOP.lock() {
         let _ = stop.take();
-    }
-    if result.is_ok() {
-        let _ = log_event(NodeEvent::ServiceStopped {
-            instance: instance.to_owned(),
-        });
     }
     result
 }
@@ -505,9 +607,7 @@ fn log_published(event: &PublishedEvent) -> io::Result<()> {
 }
 
 fn log_value(value: &Value) -> io::Result<()> {
-    let Some(log) = LOG.get() else {
-        return Ok(());
-    };
+    let log = LOG.get().ok_or_else(|| io::Error::other("SERVICE_LOG_UNAVAILABLE"))?;
     let mut log = log.lock().map_err(|_| io::Error::other("LOG_LOCK"))?;
     if log
         .file

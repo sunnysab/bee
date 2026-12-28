@@ -177,10 +177,16 @@ impl Drop for ReadWait {
     }
 }
 
-pub(super) struct Device {
+struct Session {
     read_wait: ReadWait,
+    handle: NonNull<c_void>,
+    end: unsafe extern "system" fn(Raw),
+}
+
+pub(super) struct Device {
+    // 构造后出错或任务取消时，也必须先结束会话，再关闭适配器和 DLL。
+    session: Session,
     adapter: Adapter,
-    session: NonNull<c_void>,
     pub name: String,
     pub luid: NET_LUID_LH,
     pub guid: GUID,
@@ -193,6 +199,8 @@ pub(super) struct Device {
 #[derive(Clone)]
 struct InterfaceRecord {
     guid: GUID,
+    luid: u64,
+    index: u32,
     alias: String,
 }
 
@@ -214,6 +222,8 @@ fn interface_records() -> io::Result<Vec<InterfaceRecord>> {
         rows.iter()
             .map(|row| InterfaceRecord {
                 guid: row.InterfaceGuid,
+                luid: row.InterfaceLuid.Value,
+                index: row.InterfaceIndex,
                 alias: wide_text(&row.Alias),
             })
             .collect()
@@ -263,6 +273,8 @@ pub struct TunnelIdentity {
 }
 
 impl TunnelIdentity {
+    pub const RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
+
     pub async fn prepare(mut instance: [u8; 16], state_file: Option<&Path>, profile: &str) -> io::Result<Self> {
         use std::time::Duration;
         use tokio::time::{Instant, sleep_until};
@@ -275,7 +287,7 @@ impl TunnelIdentity {
         let saved = state_file.and_then(|path| read_saved_number(path, guid_key));
         let mut selected = None;
         // 旧进程退出后，Windows 可能仍在异步拆除设备。仅等待同一实例的接口。
-        let deadline = Instant::now() + Duration::from_secs(180);
+        let deadline = Instant::now() + Self::RELEASE_WAIT;
         let mut delay = Duration::from_millis(100);
         loop {
             let records = interface_records()?;
@@ -442,8 +454,48 @@ fn win(code: WIN32_ERROR) -> io::Result<()> {
     }
 }
 
+impl Adapter {
+    async fn close(
+        self,
+        luid: NET_LUID_LH,
+        guid: GUID,
+        index: Option<u32>,
+        generation: u64,
+        start: tokio::time::Instant,
+    ) -> io::Result<()> {
+        use std::time::Duration;
+        // SAFETY: LUID 来自本次创建的适配器，Value 是完整的 64 位表示。
+        let luid = unsafe { luid.Value };
+        drop(self);
+        // CloseAdapter 不返回移除结果。即使首次查表失败也有句柄提供的 LUID。
+        loop {
+            let records = interface_records()?;
+            let Some(row) = records.iter().find(|row| row.luid == luid) else {
+                return if records.iter().any(|row| row.guid == guid) {
+                    Err(occupied())
+                } else {
+                    Ok(())
+                };
+            };
+            if index.is_some_and(|index| row.guid != guid || row.index != index) {
+                return Err(occupied());
+            }
+            if start.elapsed() >= Duration::from_secs(20) {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "WINDOWS_HOST_DEVICE_NOT_RELEASED guid={:?} luid={luid} index={} generation={generation}",
+                        row.guid, row.index
+                    ),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
 impl Device {
-    pub fn create(identity: TunnelIdentity) -> io::Result<Self> {
+    pub async fn create(identity: TunnelIdentity) -> io::Result<Self> {
         let api = Api::load()?;
         if identity.present()? {
             return Err(occupied());
@@ -464,30 +516,72 @@ impl Device {
         let adapter = Adapter { api, handle };
         // SAFETY: Adapter 持有设备句柄，LUID 输出指向可写存储。
         unsafe { (adapter.api.luid)(handle.as_ptr(), &mut luid) };
-        let row = interface(luid)?;
-        if row.InterfaceGuid != requested
-            || !row.Alias.starts_with(&wide)
-            || !wide_text(&row.Description).starts_with(&description)
-            || row.InterfaceIndex == 0
-        {
-            return Err(io::Error::other("WINDOWS_HOST_DEVICE_IDENTITY"));
-        }
-        let read_wait = ReadWait::new()?;
-        // SAFETY: 适配器仍存活，容量为 SDK 允许的二次幂。
-        let session = unsafe { (adapter.api.start)(handle.as_ptr(), RING_CAPACITY) };
-        let session = NonNull::new(session).ok_or_else(io::Error::last_os_error)?;
+        let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+        let mut guid = requested;
+        let mut index = None;
+        let setup = (|| -> io::Result<Session> {
+            let row = interface(luid)?;
+            guid = row.InterfaceGuid;
+            index = Some(row.InterfaceIndex);
+            if guid != requested
+                || !row.Alias.starts_with(&wide)
+                || !wide_text(&row.Description).starts_with(&description)
+                || row.InterfaceIndex == 0
+            {
+                return Err(io::Error::other("WINDOWS_HOST_DEVICE_IDENTITY"));
+            }
+            let read_wait = ReadWait::new()?;
+            // SAFETY: 适配器仍存活，容量为 SDK 允许的二次幂。
+            let session = unsafe { (adapter.api.start)(handle.as_ptr(), RING_CAPACITY) };
+            Ok(Session {
+                read_wait,
+                handle: NonNull::new(session).ok_or_else(io::Error::last_os_error)?,
+                end: adapter.api.end,
+            })
+        })();
+        let session = match setup {
+            Ok(session) => session,
+            Err(error) => {
+                let close = adapter
+                    .close(luid, guid, index, generation, tokio::time::Instant::now())
+                    .await;
+                return Err(super::with_cleanup(error, close));
+            }
+        };
         Ok(Self {
-            read_wait,
-            adapter,
             session,
+            adapter,
             name,
             luid,
-            guid: row.InterfaceGuid,
-            index: row.InterfaceIndex,
-            generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
-            profile_named: Cell::new(set_profile_name(row.InterfaceGuid.to_u128(), &profile).unwrap_or(false)),
+            guid,
+            index: index.expect("validated interface index"),
+            generation,
+            profile_named: Cell::new(set_profile_name(guid.to_u128(), &profile).unwrap_or(false)),
             profile,
         })
+    }
+
+    pub async fn close(self) -> io::Result<()> {
+        use std::time::Duration;
+        use tokio::time::{Instant, sleep};
+        use windows::Win32::NetworkManagement::Ndis::MediaConnectStateDisconnected;
+
+        let start = Instant::now();
+        drop(self.session);
+        // 先让网络栈处理会话断链，再请求 PnP 移除。未收到断链也必须关闭自有句柄。
+        while start.elapsed() < Duration::from_secs(2) {
+            let Ok(row) = interface(self.luid) else { break };
+            if row.InterfaceGuid != self.guid
+                || row.InterfaceIndex != self.index
+                || row.MediaConnectState == MediaConnectStateDisconnected
+            {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        self.adapter
+            .close(self.luid, self.guid, Some(self.index), self.generation, start)
+            .await
     }
 
     pub fn check(&self) -> io::Result<()> {
@@ -503,17 +597,17 @@ impl Device {
 
     pub async fn ready(&self) -> io::Result<()> {
         // SAFETY: 事件归 session 所有；等待不关闭事件，也不移交其句柄。
-        let event = unsafe { (self.adapter.api.event)(self.session.as_ptr()) };
+        let event = unsafe { (self.adapter.api.event)(self.session.handle.as_ptr()) };
         if event.is_invalid() {
             return Err(io::Error::last_os_error());
         }
-        self.read_wait.ready(event).await;
+        self.session.read_wait.ready(event).await;
         Ok(())
     }
 
     pub fn read(&self) -> io::Result<Option<Vec<u8>>> {
         let mut length = 0;
-        let session = self.session.as_ptr();
+        let session = self.session.handle.as_ptr();
         // SAFETY: session 存活，length 为有效输出；返回的包归该 session 所有。
         let packet = unsafe { (self.adapter.api.receive)(session, &mut length) };
         if packet.is_null() {
@@ -531,7 +625,7 @@ impl Device {
     }
 
     pub fn write(&self, packet: &[u8]) -> io::Result<()> {
-        let session = self.session.as_ptr();
+        let session = self.session.handle.as_ptr();
         // SAFETY: session 存活，调用者已把包长限制在设备 MTU 以内。
         let buffer = unsafe { (self.adapter.api.allocate)(session, packet.len() as u32) };
         if buffer.is_null() {
@@ -561,10 +655,10 @@ fn interface(luid: NET_LUID_LH) -> io::Result<MIB_IF_ROW2> {
     Ok(row)
 }
 
-impl Drop for Device {
+impl Drop for Session {
     fn drop(&mut self) {
         self.read_wait.cancel();
-        // SAFETY: 独占 session 句柄，设备和 DLL 在此方法结束后才释放。
-        unsafe { (self.adapter.api.end)(self.session.as_ptr()) };
+        // SAFETY: 独占会话，回调已退出，持有 DLL 的 Adapter 在 Session 之后释放。
+        unsafe { (self.end)(self.handle.as_ptr()) };
     }
 }

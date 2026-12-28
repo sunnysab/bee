@@ -442,6 +442,8 @@ pub use super::run::{Mode, RunOptions};
 pub(super) struct ServiceControl {
     pub stop: oneshot::Receiver<()>,
     pub ready: Box<dyn FnOnce()>,
+    pub starting: fn(u32),
+    pub stopping: fn(),
 }
 
 impl Mode {
@@ -486,9 +488,14 @@ async fn wait_signal(receiver: &mut Option<oneshot::Receiver<()>>) {
 }
 
 async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) -> Result<()> {
-    let (mut service_stop, mut service_ready) = match service {
-        Some(ServiceControl { stop, ready }) => (Some(stop), Some(ready)),
-        None => (None, None),
+    let (mut service_stop, mut service_ready, starting, stopping) = match service {
+        Some(ServiceControl {
+            stop,
+            ready,
+            starting,
+            stopping,
+        }) => (Some(stop), Some(ready), Some(starting), Some(stopping)),
+        None => (None, None, None, None),
     };
     let mut console_stop = if service_stop.is_none() {
         let mut ctrl_c = tokio::signal::windows::ctrl_c()?;
@@ -529,11 +536,26 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
     // 等待旧设备释放期间不占用控制入口，也不提前冻结票据校验时钟。
     let profile_name = network_registry::name_for_member_config(config_path).unwrap_or_default();
     let tunnel = if mode == Mode::Host {
-        tokio::select! {
-            _ = wait_signal(&mut service_stop) => return Ok(()),
-            _ = wait_signal(&mut console_stop) => return Ok(()),
-            identity = Host::prepare(network, device.id(), &config.state_dir, &profile_name) => Some(identity?),
+        let prepare = Host::prepare(network, device.id(), &config.state_dir, &profile_name);
+        tokio::pin!(prepare);
+        let mut checkpoint = 1;
+        let identity = loop {
+            tokio::select! {
+                _ = wait_signal(&mut service_stop) => return Ok(()),
+                _ = wait_signal(&mut console_stop) => return Ok(()),
+                identity = &mut prepare => break identity?,
+                _ = tokio::time::sleep(Duration::from_secs(5)), if starting.is_some() => {
+                    checkpoint += 1;
+                    if let Some(progress) = starting {
+                        progress(checkpoint);
+                    }
+                }
+            }
+        };
+        if let Some(progress) = starting {
+            progress(checkpoint + 1);
         }
+        Some(identity)
     } else {
         None
     };
@@ -620,7 +642,19 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
     } else {
         None
     };
-    let mut host = tunnel.map(|identity| Host::open(&mut node, identity)).transpose()?;
+    let mut host = None;
+    enum WindowsStop {
+        Local {
+            reply: oneshot::Sender<proto::Response>,
+            id: String,
+        },
+    }
+    let mut stop_reply: Option<WindowsStop> = None;
+    let result: Result<()> = async {
+        if let Some(identity) = tunnel {
+            let opened = host.insert(Host::open(identity).await?);
+            opened.attach(&mut node)?;
+        }
     match crate::permit::interface::snapshot() {
         Ok(adapters) => {
             bindings.refresh(&mut node, &adapters, 0)?;
@@ -641,14 +675,6 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
     }
 
     let start = Instant::now();
-    enum WindowsStop {
-        Local {
-            reply: oneshot::Sender<proto::Response>,
-            id: String,
-        },
-    }
-    let mut stop_reply: Option<WindowsStop> = None;
-    let result: Result<()> = async {
         let mut next_targets = 0;
         let mut next_stun = 0;
         loop {
@@ -709,6 +735,9 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
                                     let _ = reply.send(response);
                                 }
                                 super::local_protocol::Command::Stop => {
+                                    if let Some(stopping) = stopping {
+                                        stopping();
+                                    }
                                     stop_reply = Some(WindowsStop::Local {
                                         reply,
                                         id: local.id,
@@ -834,16 +863,28 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
         Ok(())
     }
     .await;
+    let control_result = server.quiesce().await;
     let dns_result = match dns {
         Some(server) => server.shutdown().await.map_err(Error::from),
         None => Ok(()),
     };
-    let result = result
-        .and(dns_result)
-        .and(server.quiesce().await)
-        .and(host.map_or(Ok(()), |host| host.close(&mut node)))
-        .and(node.shutdown_management().await);
+    if host.is_some() {
+        node.withdraw_address_forwarding();
+    }
+    let management_result = node.shutdown_management().await;
     drop(node);
+    let host_result = match host {
+        Some(host) => host.close().await,
+        None => Ok(()),
+    };
+    let combine = |result: Result<()>, cleanup: Result<()>| match (result, cleanup) {
+        (Err(error), Err(close)) => Err(Error::Io(std::io::Error::other(format!("{error}; cleanup: {close}")))),
+        (Err(error), _) | (_, Err(error)) => Err(error),
+        _ => Ok(()),
+    };
+    let result = [control_result, dns_result, management_result, host_result]
+        .into_iter()
+        .fold(result, combine);
     if let Some(pending) = stop_reply {
         match pending {
             WindowsStop::Local { reply, id } => {
@@ -859,7 +900,7 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
             }
         }
     }
-    result.and(server.close().await)?;
+    combine(result, server.close().await)?;
     let _ = super::output::flush().await;
     emit(NodeEvent::Stopped)
 }

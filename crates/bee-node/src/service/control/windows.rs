@@ -72,13 +72,19 @@ impl Server {
                     let sender = sender.clone();
                     let (done, completed) = oneshot::channel();
                     let task = tokio::spawn(async move {
-                        let deadline = Instant::now() + DEADLINE;
+                        let start = Instant::now();
+                        let deadline = start + DEADLINE;
                         let peer = Peer {
                             pipe: &connection,
                             trusted: AtomicU8::new(0),
                         };
                         if let Ok(decoded) = read_request(&peer, admin, deadline).await {
                             let trusted = admin.is_none() && peer.trusted.load(Ordering::Acquire) == 2;
+                            let deadline = if trusted {
+                                start + bee_control_protocol::codec::local_response_deadline(decoded.method.name)
+                            } else {
+                                deadline
+                            };
                             let _ = submit(&peer, sender, admin, decoded, deadline, trusted).await;
                         }
                         // DisconnectNamedPipe 会丢弃尚未读取的响应。给客户端一个有界窗口，

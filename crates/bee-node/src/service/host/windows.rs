@@ -78,10 +78,8 @@ impl Host {
         .await?)
     }
 
-    pub fn open(node: &mut Node, identity: TunnelIdentity) -> Result<Self> {
-        let device = Tunnel::create(identity)?;
-        node.native_io.protect_windows_host(device.index())?;
-        node.require_address_forwarding()?;
+    pub async fn open(identity: TunnelIdentity) -> Result<Self> {
+        let device = Tunnel::create(identity).await?;
         Ok(Self {
             device,
             plan: AddressPlan::default(),
@@ -96,6 +94,12 @@ impl Host {
             stats: Stats::default(),
         })
     }
+
+    pub fn attach(&self, node: &mut Node) -> Result<()> {
+        node.native_io.protect_windows_host(self.device.index())?;
+        node.require_address_forwarding()
+    }
+
     pub fn status(&self) -> crate::status::WindowsTunStatus {
         crate::status::WindowsTunStatus {
             name: self.device.name().to_owned(),
@@ -118,9 +122,8 @@ impl Host {
         Ok(self.device.ready().await?)
     }
 
-    pub fn close(mut self, node: &mut Node) -> Result<()> {
-        node.withdraw_address_forwarding();
-        Ok(self.device.fence()?)
+    pub async fn close(self) -> Result<()> {
+        Ok(self.device.close().await?)
     }
 
     fn discard_waiting(&mut self, node: &mut Node) {
