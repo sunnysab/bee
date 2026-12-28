@@ -19,7 +19,7 @@ mod network;
 pub mod onboarding;
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 mod package;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod profile;
 #[cfg(target_os = "linux")]
 pub mod rejoin;

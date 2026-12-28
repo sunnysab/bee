@@ -20,7 +20,7 @@ mod identity;
 mod management;
 #[cfg(any(target_os = "linux", windows))]
 mod member;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod network;
 #[cfg(any(target_os = "linux", windows))]
 mod output;
@@ -88,8 +88,9 @@ enum Command {
     #[cfg(any(target_os = "linux", windows))]
     #[command(subcommand)]
     Guest(guest::Command),
-    /// 创建网络、配置网络和签发成员包
-    #[cfg(target_os = "linux")]
+    #[cfg_attr(target_os = "linux", doc = "创建网络、配置网络和签发成员包")]
+    #[cfg_attr(windows, doc = "生成可信网络配置")]
+    #[cfg(any(target_os = "linux", windows))]
     #[command(subcommand)]
     Network(network::Command),
     /// 创建或查看身份
@@ -162,7 +163,7 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
         Some(Command::Member(command)) => member::run(command),
         #[cfg(windows)]
         Some(Command::Service(command)) => service::run(command),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         Some(Command::Network(command)) => network::run(command),
         #[cfg(any(target_os = "linux", windows))]
         Some(Command::Identity(command)) => identity::run(command),

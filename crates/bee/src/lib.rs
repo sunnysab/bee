@@ -97,10 +97,11 @@ pub use bee_provision::hostconfig;
 #[cfg(any(target_os = "linux", windows))]
 pub use bee_provision::ticket;
 
-/// Linux 离线建网和成员包签发。
-#[cfg(target_os = "linux")]
+/// 可信网络配置，以及 Linux 离线建网和成员包签发。
+#[cfg(any(target_os = "linux", windows))]
 pub mod network {
     pub use bee_provision::profile;
+    #[cfg(target_os = "linux")]
     pub use bee_provision::{
         CommittedMember, CreateError, MemberAdd, MemberPackage, NetworkCreated, add_member, create_network as create,
         create_network_with_authority, issue_committed_member, refresh_member,

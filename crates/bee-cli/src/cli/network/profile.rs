@@ -13,7 +13,7 @@ pub(in crate::cli) struct Profile {
     /// 引导节点票据文件
     #[arg(long)]
     bootstrap_ticket: PathBuf,
-    /// 本机监听地址，最多四项
+    /// 本机监听地址，可重复指定
     #[arg(long = "bind", required = true, value_name = "IP:PORT|IFACE:PORT")]
     binds: Vec<String>,
     /// 远端引导地址，最多四项

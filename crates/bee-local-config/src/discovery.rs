@@ -237,25 +237,10 @@ fn encode_seeds(network: NetworkId, owner: NodeId, tickets: &[Ticket]) -> Result
 mod publication {
     use super::*;
     use crate::ProtectedDir;
-    use std::{ffi::OsStr, os::windows::io::AsRawHandle};
-    use windows::Win32::{
-        Foundation::HANDLE,
-        Storage::FileSystem::{FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle},
-    };
+    use std::ffi::OsStr;
 
-    // 只删除本次创建的对象，绝不按路径重新打开文件做清理。
     fn rollback(file: File, cause: Error) -> Error {
-        let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
-        // SAFETY: 暂存句柄具有 DELETE 权限，调用期间句柄和定长结构均有效。
-        let removed = unsafe {
-            SetFileInformationByHandle(
-                HANDLE(file.as_raw_handle()),
-                FileDispositionInfo,
-                &disposition as *const _ as *const _,
-                std::mem::size_of_val(&disposition) as u32,
-            )
-        };
-        if removed.is_err() {
+        if ProtectedDir::discard(&file).is_err() {
             // 即使种子清理失败也要清空本次新建的密钥，且不能掩盖前一次残留风险。
             let cleared = file.set_len(0).and_then(|()| file.sync_all());
             if cleared.is_err() || matches!(cause, Error::Store(StoreError::DiscoveryCleanupUnknown)) {

@@ -1,28 +1,37 @@
+#[cfg(target_os = "linux")]
 mod member;
 mod profile;
 
+#[cfg(target_os = "linux")]
 use super::diagnostic::Exit;
+#[cfg(target_os = "linux")]
 use bee_node::management_rpc::hex;
+#[cfg(target_os = "linux")]
 use serde_json::json;
+use std::process::ExitCode;
+#[cfg(target_os = "linux")]
 use std::{
     io::{self, Write},
     path::PathBuf,
-    process::ExitCode,
 };
 
 #[derive(clap::Subcommand)]
 pub(super) enum Command {
     /// 创建网络，默认使用随机 IPv6 ULA /48 地址池
+    #[cfg(target_os = "linux")]
     Create(Create),
     /// 邀请本地生成身份的设备并签发离线成员包
+    #[cfg(target_os = "linux")]
     Invite(member::Add),
     /// 生成包含可信引导节点的网络配置
     Profile(profile::Profile),
     /// 从已提交治理状态签发或刷新成员包
     #[command(subcommand)]
+    #[cfg(target_os = "linux")]
     Member(member::Command),
 }
 
+#[cfg(target_os = "linux")]
 #[derive(clap::Parser)]
 pub(super) struct Create {
     /// 网络显示名，默认使用目录名；不是注册实例名或网络 ID
@@ -47,6 +56,7 @@ pub(super) struct Create {
     json: bool,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum NodeDefault {
     Allow,
@@ -55,13 +65,17 @@ enum NodeDefault {
 
 pub(super) fn run(command: Command) -> ExitCode {
     match command {
+        #[cfg(target_os = "linux")]
         Command::Invite(args) => member::invite(args),
+        #[cfg(target_os = "linux")]
         Command::Member(action) => member::run(action),
         Command::Profile(options) => options.run(),
+        #[cfg(target_os = "linux")]
         Command::Create(options) => create(options),
     }
 }
 
+#[cfg(target_os = "linux")]
 fn create(options: Create) -> ExitCode {
     let output = match std::path::absolute(&options.output) {
         Ok(path) => path,
@@ -116,6 +130,7 @@ fn create(options: Create) -> ExitCode {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn delivered(result: io::Result<()>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -126,7 +141,7 @@ fn delivered(result: io::Result<()>) -> ExitCode {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use clap::Parser;

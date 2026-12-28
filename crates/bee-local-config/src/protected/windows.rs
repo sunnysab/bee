@@ -269,10 +269,16 @@ fn open_component_with_delete(
     }
     // SAFETY: NtCreateFile 成功返回由调用方拥有的文件句柄。
     let file = unsafe { File::from_raw_handle(handle.0) };
-    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "reparse point"));
+    let error = match file.metadata() {
+        Ok(meta) if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 => return Ok(file),
+        Ok(_) => io::Error::new(io::ErrorKind::PermissionDenied, "reparse point"),
+        Err(error) => error,
+    };
+    // 只有本次独占创建且取得删除权限的暂存文件才归调用方回收。
+    if create.is_some() && delete {
+        ProtectedDir::discard(&file)?;
     }
-    Ok(file)
+    Err(error)
 }
 
 /// 持有已核验的本地卷根及每一级目录句柄，阻止目录在使用期间被替换。
@@ -410,8 +416,26 @@ impl ProtectedDir {
     pub fn create_staging_file(&self, name: &OsStr) -> io::Result<File> {
         let descriptor = creation_descriptor(&self.user)?;
         let file = open_component_with_delete(self.parent(), name, false, true, false, Some(&descriptor), true)?;
-        check_object(&file, &self.user, false, Scope::Private)?;
+        if let Err(error) = check_object(&file, &self.user, false, Scope::Private) {
+            Self::discard(&file)?;
+            return Err(error);
+        }
         Ok(file)
+    }
+
+    /// 仅用于持有删除权限的自有文件句柄；不按文件名重新打开目标。
+    pub fn discard(file: &File) -> io::Result<()> {
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        // SAFETY: 调用期间文件句柄和定长结构均有效，系统检查句柄的删除权限。
+        unsafe {
+            SetFileInformationByHandle(
+                HANDLE(file.as_raw_handle()),
+                FileDispositionInfo,
+                &disposition as *const _ as *const _,
+                std::mem::size_of_val(&disposition) as u32,
+            )
+        }
+        .map_err(system_error)
     }
 
     /// 直接发布持有的文件对象，目标必须不存在。
@@ -673,20 +697,9 @@ impl SharedDir {
     }
 
     pub(crate) fn remove_file(&self, name: &OsStr) -> io::Result<()> {
-        use std::os::windows::io::AsRawHandle;
         let file = open_component_with_delete(self.parent(), name, false, false, true, None, true)?;
         check_object(&file, &self.user, false, Scope::PublicRead)?;
-        let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
-        // SAFETY: file 是已打开且具有 DELETE 权限的常规文件；结构体大小与 API 匹配。
-        unsafe {
-            SetFileInformationByHandle(
-                HANDLE(file.as_raw_handle()),
-                FileDispositionInfo,
-                &disposition as *const _ as *const _,
-                std::mem::size_of_val(&disposition) as u32,
-            )
-        }
-        .map_err(system_error)
+        ProtectedDir::discard(&file)
     }
 }
 
