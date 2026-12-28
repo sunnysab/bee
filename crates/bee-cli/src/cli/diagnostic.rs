@@ -365,7 +365,13 @@ pub(crate) fn fail(prefix: &str, error: &Error) -> ExitCode {
 }
 
 pub(crate) fn fail_with(prefix: &str, error: &Error, context: Option<Context>) -> ExitCode {
-    eprintln!("{prefix}: {error}");
+    match error {
+        Error::Rpc(failure) if prefix == "ONBOARDING_FAILED" => {
+            eprintln!("{prefix}: {}: {error}", failure.reason())
+        }
+        Error::Host(bee_core::HostError::RouteConflict) => eprintln!("{prefix}: HOST_ROUTE_CONFLICT: {error}"),
+        _ => eprintln!("{prefix}: {error}"),
+    }
     if let Some(key) = hint_key(error) {
         print_hint_with(key, context);
     }

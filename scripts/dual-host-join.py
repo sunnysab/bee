@@ -250,10 +250,9 @@ with socket.socket(family, socket.SOCK_DGRAM) as client:
         rows = {}
         for index in range(2):
             socket_path = self.configs[index]['control_socket']
-            text = checked([str(BINARY), 'member', 'show', '--socket', socket_path])
-            route_lines = [line.strip() for line in text.splitlines()
-                           if line.strip().startswith('route:')]
-            require(route_lines, 'SHOW_WITHOUT_ROUTE')
+            show = json.loads(checked([str(BINARY), 'member', 'show', '--json', '--socket', socket_path]))
+            routes = show['scheduler']['paths']
+            require(routes and show['scheduler']['paths_total'] >= len(routes), 'SHOW_WITHOUT_ROUTE')
             raw = checked([str(BINARY), 'member', 'stats', '--json', '--socket', socket_path])
             lines = [line for line in raw.splitlines() if line.strip()]
             require(len(lines) == 1, 'STATS_NOT_SINGLE_LINE')
@@ -262,9 +261,8 @@ with socket.socket(family, socket.SOCK_DGRAM) as client:
             require(document.get('statistics_error') is None, 'STATS_STATISTICS_UNAVAILABLE')
             require(document['members'] == 2, 'STATS_MEMBERS')
             rows[index] = {
-                'show_route_lines': route_lines,
-                'show_routes_summary': [l.strip() for l in text.splitlines()
-                                        if l.strip().startswith('routes:')],
+                'show_routes': routes,
+                'show_routes_total': show['scheduler']['paths_total'],
                 'stats_bytes': len(raw.encode()),
                 'stats_keys': sorted(document.keys()),
                 'stats_scheduler': document['scheduler'],
@@ -318,7 +316,7 @@ def fixture_plane():
         require(result.returncode == 0, f'JOIN_FAILED:{result.stderr[:400]}')
         joined = json.loads(result.stdout)
         require(joined['event'] == 'joined', 'JOIN_EVENT')
-        config = tomllib.loads((directory / 'member.toml').read_text())
+        config = member_config(directory)
         require(config['bind'] == [local_bind], 'JOIN_BIND_MISMATCH')
         require(config['bootstraps'][0]['endpoints'] == [peer_bind], 'JOIN_BOOTSTRAP_MISMATCH')
         require(config['roots'] == public['roots'], 'JOIN_ROOTS_MISMATCH')
@@ -336,6 +334,17 @@ def fixture_plane():
         'state_dir_created_by_join': True,
     }
     return Plane('fixture', configs, ports), public
+
+
+def member_config(directory):
+    # Plane 将副本写到工作目录，缺省路径必须先按原 member.toml 所在目录展开。
+    config = tomllib.loads((directory / 'member.toml').read_text())
+    for key, name in (('identity_file', 'identity'), ('ticket_file', 'member.tckt'),
+                      ('state_dir', 'state'), ('control_socket', 'member.sock')):
+        config.setdefault(key, str(directory / name))
+    if 'management' in config:
+        config['management'].setdefault('state_file', str(Path(config['state_dir']) / 'management.state'))
+    return config
 
 
 def onboarding_plane():
@@ -397,7 +406,7 @@ def onboarding_plane():
                                      str(device['package']), str(device['dir'])]))
         require(joined['event'] == 'joined' and joined['node'] == device['node']
                 and joined['network'] == network, 'ONBOARD_JOIN_EVENT')
-        config = tomllib.loads((device['dir'] / 'member.toml').read_text())
+        config = member_config(device['dir'])
         require(config['ticket_file'] == joined['ticket_file'], 'ONBOARD_TICKET_FILE')
         require(Path(config['management']['state_file']).is_file(), 'ONBOARD_GOVERNANCE_STATE')
         config['bind'] = [f'{UNDERLAY[index]}:{ports[index]}']
@@ -444,7 +453,7 @@ def reserve_onboarding_ipv6(plane, governance):
             # 用本机只读控制 socket 查提交结果；治理落盘期间 Admin 视图会暂时不可用。
             row = json.loads(checked([str(BINARY), 'admin', '--json', '--socket',
                                       plane.configs[0]['control_socket'], 'governance', 'op-status', op]))
-            return row if row['state'] == 'committed' else None
+            return row if row['state'] == 'committed' and row['committed'] and row['materialized'] else None
 
         BASE.wait_until(committed, f'onboarding IPv6 reserve {address}: {op}', timeout=30)
     return assigned
