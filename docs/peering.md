@@ -84,19 +84,25 @@ bee peering set-rendezvous-endpoint --relation "$RELATION" \
 
 #### 离线转换控制文件
 
-运行时只接受 v4 控制文件和固定 199 字节的 PID1。没有旧文件时无需转换。升级前停止对应实例，核对输入是权限为 `600` 的普通文件，输出路径必须不存在。在仓库根目录按输入格式选择命令：
+运行时只接受 v4 控制文件和固定 199 字节的 PID1。没有控制文件或已经是 v4 时无需转换。升级前停止对应实例，核对输入是权限为 `600` 的普通文件，输出路径必须不存在。以下命令在具备 Unix 文件权限的离线环境中运行，需预装 Python 3 和 uv。在仓库根目录按输入格式选择一条命令：
 
 ```bash
-# v2：按原 Mesh UDP 监听顺序逐个指定地址族，不能根据引导地址推断。
-uv run --no-project scripts/migrate-peering-control.py management.peering-control management.peering-control.v4 \
+# v0.6.6 的 v2：按原 Mesh UDP 监听顺序逐个指定地址族，不能根据引导地址推断。
+uv --offline run --no-project scripts/migrate-peering-control.py management.peering-control management.peering-control.v4 \
   --family ipv4 --family ipv6
 # v3：已配置分族出口。
-uv run --no-project scripts/migrate-peering-control.py management.peering-control management.peering-control.v4
+uv --offline run --no-project scripts/migrate-peering-control.py management.peering-control management.peering-control.v4
 # 单独保存的 PID1 二进制文件。
-uv run --no-project scripts/migrate-peering-control.py --pid1 service.pid1 service.new.pid1
+uv --offline run --no-project scripts/migrate-peering-control.py --pid1 service.pid1 service.new.pid1
 ```
 
-脚本不覆盖原文件，不读取治理私钥。通用委派补齐空作用域，权限不变，不会转换成成员证明。旧访问凭据中嵌套的签名不能直接改写，输出不包含这部分短期缓存。核对新文件的关系、委派、出口索引和权限后，在实例停机时由管理员安装至原控制文件路径。升级所有通信方再恢复业务，节点会重新验证证明并申请所需的短期材料。
+脚本只写新的 `0600` 文件，不修改输入，不读取治理私钥。v2 的每条 DHT 绑定仅保留原来的一族，另一族留空；v3 保留原分族索引。独立文件和 `delegations` 中的 156 字节通用 `PID1` 补齐空作用域，原签名和用途不变，不会变成成员证明。
+
+控制文件转换时，标准错误输出 `PAC1 retained=N needs_reissue=M`。`N` 是可原样复制的条数，不代表节点已验证通过。`M` 是嵌套旧 `PID1` 的条数：外层签名覆盖整个旧委托，不能替换其中的字节。旧文件没有标记凭据来源，不能把这些条目都当作自动缓存。
+
+1. 若 `M` 非零，脚本以状态码 `3` 退出，不创建输出。根据原文件和管理记录核对受影响的授权。请原签发网络按当前策略重新签发仍需手工安装的 `PAC1`。若签发方离线且没有其他有效授权，相关访问无法恢复；业务不能中断时应暂缓切换。确认可以排除这 `M` 条后，在原命令末尾追加 `--skip-legacy-credentials` 重跑，不要让包装脚本自动确认。
+2. 只有退出码为 `0` 时才使用输出。核对关系、委托和出口索引。保留原文件，在实例停机时将其移至未占用的安全位置，把 v4 文件安装到原路径，保持服务账户所有权和 `0600` 权限。若尚未启动新版且安装失败，恢复原文件并使用原版程序；不要将 v4 交给旧版或回退撤销水位。
+3. 升级通信双方并启动实例。对每份重新签发的原始二进制凭据，在相应 Linux 节点执行 `bee peering install-access-credential /secure/new.pac1 --socket /run/bee/member.sock --admin-key /secure/admin.key`，按实例替换路径。自动协商的凭据在签发能力恢复后由业务流量触发重新申请。核对 `bee peering status --json` 的 `missing[]`，并在两端确认实际业务收发。若仍有缺口，按保留的原文件核对遗漏的授权，不要把旧签名复制回 v4。
 
 未安装自用证明的成员可通过已认证的本网管理直邻发送签名的 `PSQ1`，签发服务依据当前治理状态返回 `PSR1` 材料，并随成功响应下发远程目录入口和关系会合材料。申请按关系、用途和请求内容合并，失败后重新申请；已有有效材料在服务暂时不可用时继续使用到自身截止期限。
 
