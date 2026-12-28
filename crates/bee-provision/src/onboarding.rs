@@ -5,6 +5,8 @@
 //! 候选地址会触发一次有界的系统解析，解析结果只作候选地址，对端身份仍由 profile 钉住，
 //! 不从票据参数或 DNS 结果推断。
 use crate::device as common;
+#[cfg(windows)]
+mod windows;
 #[cfg(target_os = "linux")]
 use bee_core::UncertainOperation;
 use bee_core::{
@@ -28,11 +30,12 @@ use serde::Deserialize;
 #[cfg(target_os = "linux")]
 use std::{
     collections::BTreeMap,
-    fs::{self, DirBuilder, File, OpenOptions},
+    fs::{DirBuilder, File, OpenOptions},
     io::Write,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
 };
 use std::{
+    fs,
     io::ErrorKind,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
     path::{Path, PathBuf},
@@ -295,13 +298,20 @@ impl Profile {
 }
 
 /// 建立设备身份。已存在的身份文件绝不被替换，也不重新生成密钥。
-#[cfg(target_os = "linux")]
 pub fn initialize(profile: &Profile, directory: &Path) -> Result<InitializedDevice> {
     let network = profile.network;
     let directory = checked_directory(directory)?;
     let path = directory.join("identity");
-    if fs::symlink_metadata(&path).is_ok() {
-        return Err(Error::Rpc(RpcFailure::InitIdentityExists));
+    // 身份缺失不表示设备是新的。不要为留有历史的目录生成另一份身份。
+    for (entry, conflict) in [
+        (path.as_path(), RpcFailure::InitIdentityExists),
+        (directory.join("state").as_path(), RpcFailure::StatePairMismatch),
+    ] {
+        match fs::symlink_metadata(entry) {
+            Ok(_) => return Err(Error::Rpc(conflict)),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
     }
     let device = identity::create(&path).map_err(|error| match error {
         Error::Io(error) if error.kind() == ErrorKind::AlreadyExists => Error::Rpc(RpcFailure::InitIdentityExists),
@@ -315,7 +325,6 @@ pub fn initialize(profile: &Profile, directory: &Path) -> Result<InitializedDevi
     })
 }
 
-#[cfg(target_os = "linux")]
 pub struct InitializedDevice {
     pub node_id: bee_core::NodeId,
     pub public: [u8; 32],
@@ -344,7 +353,6 @@ fn pinned_bootstrap(profile: &Profile, device: &Identity) -> Result<Option<Ticke
 }
 
 /// `member join` 写出成员配置的位置。
-#[cfg(target_os = "linux")]
 #[derive(Clone, Copy)]
 pub enum JoinTarget<'a> {
     /// 状态目录里的 `member.toml`，旧用法不变。
@@ -355,19 +363,20 @@ pub enum JoinTarget<'a> {
     Path(&'a Path),
 }
 
-#[cfg(target_os = "linux")]
 pub struct TicketJoin<'a> {
     pub ticket_path: &'a Path,
     pub directory: &'a Path,
     pub bootstrap: Option<&'a str>,
     pub binds: &'a [&'a str],
+    #[cfg(target_os = "linux")]
     pub announce: bool,
     pub target: JoinTarget<'a>,
+    #[cfg(target_os = "linux")]
     pub instance: Option<&'a Instance>,
+    #[cfg(target_os = "linux")]
     pub replace: bool,
 }
 
-#[cfg(target_os = "linux")]
 pub struct TicketInstallation {
     pub node_id: bee_core::NodeId,
     pub network_id: bee_core::NetworkId,
@@ -381,7 +390,9 @@ pub struct TicketInstallation {
 /// 只向钉住的受信 bootstrap 查询，`announce` 取 profile 的声明。这里不证明查询成功，
 /// 也不证明两端可以互通。
 ///
-/// 每个输入都先校验完，最后才以 `O_EXCL` 建立本机配置；重复执行只会拒绝，不会覆盖或
+/// Windows 需要完整成员包中的 member.tckt 和已钉住的引导票据，由成员包安装器建立治理与服务状态。
+/// 以下配置替换、实例和私有发现选项仅适用于 Linux。
+/// 每个输入都先校验完，最后才独占建立本机配置；重复执行只会拒绝，不会覆盖或
 /// 重建任何既有状态。
 ///
 /// `announce` 是公告开关：`--announce` 或 profile 的 `announce = true` 任一为真都允许公告，
@@ -394,7 +405,6 @@ pub struct TicketInstallation {
 /// 的 `node.toml`，`--config-output` 则用操作员给出的绝对路径。显式路径只要求书写即规范、
 /// 文件名可用、直属目录是当前账号所有的真实目录且无组和其他访问；不创建父链、不修改目录
 /// 权限，也不代表打包的服务会自动读取它。
-#[cfg(target_os = "linux")]
 pub fn join_with_ticket(profile: &Profile, output: TicketJoin<'_>) -> Result<TicketInstallation> {
     let TicketJoin {
         ticket_path,
@@ -403,10 +413,9 @@ pub fn join_with_ticket(profile: &Profile, output: TicketJoin<'_>) -> Result<Tic
         binds: bind,
         ..
     } = output;
-    #[cfg(feature = "connectivity-dht")]
-    let announce = output.announce;
     let directory = checked_directory(directory)?;
     // 显式路径是输入的一部分：和其它输入一样先校验完，再读身份或票据。
+    #[cfg(target_os = "linux")]
     if let JoinTarget::Path(path) = output.target {
         checked_config_output(path)?;
     }
@@ -414,6 +423,8 @@ pub fn join_with_ticket(profile: &Profile, output: TicketJoin<'_>) -> Result<Tic
         return Err(Error::Rpc(RpcFailure::BadOnboardingPath));
     }
     let identity_path = directory.join("identity");
+    #[cfg(windows)]
+    let _inputs = windows::pin_inputs(&identity_path, ticket_path, &profile.bootstrap_ticket)?;
     let device = match identity::load(&identity_path) {
         Ok(device) => device,
         Err(Error::Io(error)) if error.kind() == ErrorKind::NotFound => {
@@ -446,6 +457,27 @@ pub fn join_with_ticket(profile: &Profile, output: TicketJoin<'_>) -> Result<Tic
         }
         None => profile.endpoints.clone(),
     };
+    #[cfg(windows)]
+    {
+        windows::install(profile, output, &ticket, &binds, endpoints)
+    }
+    #[cfg(target_os = "linux")]
+    install_linux(profile, output, &directory, &device, binds, endpoints)
+}
+
+#[cfg(target_os = "linux")]
+fn install_linux(
+    profile: &Profile,
+    output: TicketJoin<'_>,
+    directory: &Path,
+    device: &Identity,
+    binds: Vec<String>,
+    endpoints: Vec<SocketAddr>,
+) -> Result<TicketInstallation> {
+    let identity_path = directory.join("identity");
+    let ticket_path = output.ticket_path;
+    #[cfg(feature = "connectivity-dht")]
+    let announce = output.announce;
     // profile 声明了私有 DHT 时，成员配置只能接线到已经建立的发现材料；这里只做只读校验，
     // 既不创建密钥或种子，也不证明向 bootstrap 的查询能够成功。
     #[cfg(feature = "connectivity-dht")]

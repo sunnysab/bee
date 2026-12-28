@@ -81,7 +81,7 @@ pub(super) enum Command {
     #[cfg(target_os = "linux")]
     Connectivity(Connection),
     /// 根据可信网络配置创建设备身份
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     Init {
         profile: PathBuf,
         #[arg(value_name = "state-dir")]
@@ -105,8 +105,8 @@ pub(super) enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// 从可信 profile 和单独签发的票据安装成员配置
-    #[cfg(target_os = "linux")]
+    /// 从可信 profile 和成员票据安装配置；Windows 需要完整成员包
+    #[cfg(any(target_os = "linux", windows))]
     Join(join::TicketJoin),
     /// 写入由 root 持有的宿主 TUN 策略
     #[cfg(target_os = "linux")]
@@ -184,7 +184,7 @@ pub(super) fn run(command: Command) -> ExitCode {
             inspection_result("STATS", inspect::stats(&socket, json, &mut std::io::stdout().lock()))
         }),
         Command::Bench(args) => crate::bench_cli::run(args),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         Command::Init {
             profile,
             directory,
@@ -198,7 +198,7 @@ pub(super) fn run(command: Command) -> ExitCode {
                     serde_json::json!({
                         "event":"initialized","node":hex(&device.node_id),"public":hex(&device.public),
                         "network":hex(&device.network_id),"identity_file":device.identity_file,
-                        "next":"request a ticket for this public key, then run bee member join",
+                        "next":if cfg!(windows) { "request a member package for this public key, then run bee member join with its member.tckt" } else { "request a ticket for this public key, then run bee member join" },
                     })
                 }),
         ),
@@ -220,7 +220,7 @@ pub(super) fn run(command: Command) -> ExitCode {
                     })
                 }),
         ),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         Command::Join(options) => super::output::report_with(
             "ONBOARDING_FAILED",
             options.json,

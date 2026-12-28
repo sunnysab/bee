@@ -111,6 +111,10 @@ bee join /absolute/member-package \
 
 ### Windows 用户态成员
 
+`bee member init <profile> <state-dir>` 只适用于首次初始化。设备目录须已存在并受保护；若已有 `identity` 或 `state`，命令会拒绝创建身份。身份遗失时请保留状态，从同一设备的一致备份恢复，不要删除状态后重试。
+
+Windows 的 `bee member join` 使用完整成员包中的 `member.tckt` 作为 `--ticket`，还需要同包的治理快照和 profile 指定的引导票据。单独一张票据不能提供治理上下文。请使用本地受保护目录和字面监听地址。此入口不支持替换已有配置、指定实例名、设置公告或使用声明私有 DHT 引导的 profile。
+
 在 Windows MSVC 上用 `cargo build --locked -p bee-cli` 构建 `bee.exe`。以下示例使用 Windows PowerShell 5.1 和本地 NTFS。首次入网时，让 Bee 在当前账号的 `LOCALAPPDATA` 下创建专用目录。已有身份请用 `identity show` 读取公钥，保留原身份和状态。
 
 ```powershell

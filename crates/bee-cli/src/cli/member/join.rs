@@ -98,7 +98,6 @@ impl Join {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[derive(clap::Args)]
 pub(in crate::cli) struct TicketJoin {
     #[arg(value_name = "state-dir")]
@@ -109,10 +108,10 @@ pub(in crate::cli) struct TicketJoin {
     /// 指定配置文件的绝对路径
     #[arg(long)]
     config_output: Option<PathBuf>,
-    /// 本机监听地址或接口
+    /// 本机监听地址；Linux 也支持接口
     #[arg(long)]
     bind: Vec<String>,
-    /// 成员票据
+    /// 成员票据；Windows 需指定完整成员包中的 member.tckt
     #[arg(long, value_name = "FILE")]
     ticket: PathBuf,
     /// 可信网络配置
@@ -121,12 +120,15 @@ pub(in crate::cli) struct TicketJoin {
     /// 覆盖可信网络配置中的引导地址
     #[arg(long, value_name = "HOST:PORT")]
     bootstrap_endpoint: Option<String>,
+    #[cfg(target_os = "linux")]
     /// 本机服务实例名，默认使用网络 ID
     #[arg(long)]
     instance: Option<bee::network_registry::Instance>,
+    #[cfg(target_os = "linux")]
     /// 允许发布发现公告
     #[arg(long)]
     announce: bool,
+    #[cfg(target_os = "linux")]
     /// 替换原配置并将旧文件保存为 <name>.previous
     #[arg(long)]
     replace_config: bool,
@@ -135,7 +137,6 @@ pub(in crate::cli) struct TicketJoin {
     node_config: bool,
 }
 
-#[cfg(target_os = "linux")]
 impl TicketJoin {
     pub(super) fn install(&self) -> Result<Value> {
         let binds: Vec<_> = self.bind.iter().map(String::as_str).collect();
@@ -153,9 +154,12 @@ impl TicketJoin {
                 directory: &self.directory,
                 bootstrap: self.bootstrap_endpoint.as_deref(),
                 binds: &binds,
+                #[cfg(target_os = "linux")]
                 announce: self.announce,
                 target,
+                #[cfg(target_os = "linux")]
                 instance: self.instance.as_ref(),
+                #[cfg(target_os = "linux")]
                 replace: self.replace_config,
             },
         )?;

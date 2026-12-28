@@ -19,7 +19,7 @@ pub fn run(options: RunOptions<'_>) -> bee_core::Result<()> {
 }
 
 pub use bee_provision::onboarding::{DiscoveryFiles, Profile, discovery};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub use bee_provision::onboarding::{
     InitializedDevice, JoinTarget, TicketInstallation, TicketJoin, initialize, join_with_ticket,
 };
