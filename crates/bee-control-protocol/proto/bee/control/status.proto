@@ -1173,6 +1173,8 @@ message MemberStatus {
   optional HeadRef head = 37;
   // @optional
   optional uint64 neighbors = 38;
+  // @optional
+  optional bool ready = 39;
 }
 
 message MemberStatistics {

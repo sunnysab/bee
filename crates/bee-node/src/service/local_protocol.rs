@@ -13,6 +13,195 @@ use bee_control_protocol::{codec::DecodedRequest, proto};
 use bee_core::{Error, NodeId, Result, RpcFailure};
 use std::net::IpAddr;
 
+use super::run::Mode;
+use crate::member_status::{MemberStatistics, MemberStatus};
+use crate::status::{NodeStatusResponse, PeeringStatus};
+
+impl Mode {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Userspace => "userspace",
+            Self::Host => "host",
+        }
+    }
+}
+
+pub(crate) fn peering_status(node: &Node, wall: u64, now: u64, target: Option<IpAddr>) -> PeeringStatus {
+    let mut relations = node.peering_relation_status(wall, now);
+    if let Some(ip) = target {
+        let matching = node
+            .peering_relation_destination(ip, wall)
+            .map(|(id, _)| crate::management_rpc::hex(&id.bytes()));
+        relations.retain(|relation| Some(&relation.relation) == matching.as_ref());
+    }
+    PeeringStatus {
+        configured: !relations.is_empty(),
+        relations,
+    }
+}
+
+pub(super) fn local_success<T, P>(
+    id: &Id,
+    result: Result<T>,
+    outcome: fn(P) -> bee_control_protocol::proto::response::Outcome,
+) -> Result<bee_control_protocol::proto::Response>
+where
+    T: crate::control_types::Wire<P>,
+{
+    result.and_then(|value| success(id, outcome(crate::control_types::wire(value)?)))
+}
+
+pub(super) fn local_response(
+    id: &Id,
+    result: Result<bee_control_protocol::proto::Response>,
+) -> bee_control_protocol::proto::Response {
+    match result {
+        Ok(response) => response,
+        Err(error) => failure(id.clone(), &error),
+    }
+}
+
+pub(super) struct Context<'a> {
+    pub wall: u64,
+    pub now: u64,
+    pub mode: Mode,
+    pub startup_ready: bool,
+    #[cfg(target_os = "linux")]
+    pub bridge: &'a super::bridge::Bridge,
+    #[cfg(windows)]
+    pub host: Option<&'a super::host::Host>,
+}
+
+impl Context<'_> {
+    fn route_version(&self, node: &Node) -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        {
+            node.kernel_route_version()
+        }
+        #[cfg(windows)]
+        {
+            // 已验证的计划仍须对应当前可转发的治理视图。
+            let applied = self.host?.status().applied?;
+            node.managed_business_ready().then_some(applied.version)
+        }
+    }
+
+    pub(super) fn node_status(&self, node: &mut Node, target: Option<IpAddr>) -> Result<NodeStatusResponse> {
+        let (wall, now) = (self.wall, self.now);
+        let snapshot = node.status(wall);
+        #[cfg(target_os = "linux")]
+        let platform = node.platform_status(now);
+        #[cfg(windows)]
+        let platform = {
+            let version = self.route_version(node);
+            crate::status::PlatformStatus {
+                kernel_route_version: version,
+                business_materialized: Some(version.is_some()),
+                ..Default::default()
+            }
+        };
+        #[cfg(target_os = "linux")]
+        let connectivity = super::connectivity::status(node, now);
+        #[cfg(windows)]
+        let connectivity = super::runtime::connectivity_status(node, now);
+        Ok(NodeStatusResponse {
+            target: None,
+            node: snapshot,
+            platform,
+            alias: Some(node.alias.clone()),
+            ready: Some(self.startup_ready),
+            peers: Some(crate::status::peer_status(node)),
+            management: Some(crate::status::management_status(node)),
+            peering: Some(peering_status(node, wall, now, target)),
+            head: Some(node.management_state().map(|state| {
+                let (seq, commit_id) = state.head();
+                crate::status::HeadRef { seq, commit_id }
+            })),
+            bind: Some(node.addresses()?),
+            transport: node.transport_status.clone(),
+            connectivity_summary: Some(connectivity),
+            mode: Some(self.mode.as_str().to_owned()),
+            #[cfg(windows)]
+            tun: self.host.map(super::host::Host::status),
+            #[cfg(target_os = "linux")]
+            tun: None,
+            members: Some(node.trust.members.len()),
+            neighbors: Some(node.live(now).len()),
+        })
+    }
+
+    fn member_status(&self, node: &mut Node) -> Result<MemberStatus> {
+        let (wall, now) = (self.wall, self.now);
+        let view = self.node_status(node, None)?;
+        let paths = node.mesh_path_views(now);
+        let mut status = MemberStatus::capture(node, wall, now, &paths, view)?;
+        #[cfg(target_os = "linux")]
+        {
+            status.bridge = Some((&self.bridge.stats).into());
+            status.egress = Some(node.egress_stats(now).into());
+            status.multicast = node.multicast_status(now);
+            status.topology = Some(super::runtime::topology_view(node, wall, now)?);
+        }
+        #[cfg(windows)]
+        {
+            status.bridge = self.host.map(|host| (&host.stats).into());
+        }
+        Ok(status)
+    }
+
+    // 停止回执和依赖平台服务的命令由运行循环处理。
+    pub(super) fn execute(
+        &self,
+        node: &mut Node,
+        command: Command,
+        id: &Id,
+        statistics_mode: &'static str,
+    ) -> Result<proto::Response> {
+        use proto::response::Outcome;
+        let (wall, now) = (self.wall, self.now);
+        match command {
+            Command::Status => local_success(id, self.member_status(node), Outcome::LocalStatus),
+            Command::Statistics => local_success(
+                id,
+                Ok(MemberStatistics::capture(node, wall, now, statistics_mode)),
+                Outcome::LocalStatistics,
+            ),
+            Command::BenchStart(params) => {
+                let peer = bench_peer(&params.target, |address| {
+                    #[cfg(target_os = "linux")]
+                    {
+                        self.bridge.bench_resolve(node, address, now)
+                    }
+                    #[cfg(windows)]
+                    {
+                        node.bench_resolve(address, now)
+                    }
+                })?;
+                local_success(
+                    id,
+                    bench_start(node, peer, params.channel.as_deref(), now),
+                    Outcome::LocalBenchStart,
+                )
+            }
+            Command::BenchStatus(run) => local_success(id, bench_status(node, run), Outcome::LocalBenchStatus),
+            Command::ConfigSubmit(params) => {
+                local_success(id, config_submit(node, &params, wall, now), Outcome::LocalConfigSubmit)
+            }
+            Command::ConfigStatus => local_success(
+                id,
+                config_status(node, self.route_version(node)),
+                Outcome::LocalConfigStatus,
+            ),
+            Command::Stun(params) => local_success(id, stun(node, &params, now), Outcome::LocalStun),
+            Command::StunStatus => local_success(id, Ok(stun_status(node, now)), Outcome::LocalStunStatus),
+            Command::Disconnect(params) => {
+                local_success(id, disconnect(node, &params, wall, now), Outcome::LocalDisconnect)
+            }
+            _ => Err(Error::Rpc(RpcFailure::Unsupported)),
+        }
+    }
+}
+
 pub(super) type Id = String;
 
 pub(super) struct LocalRequest {
@@ -191,8 +380,7 @@ pub(super) fn config_submit(
     })
 }
 
-#[cfg(target_os = "linux")]
-pub(super) fn config_status(node: &Node) -> Result<mc::LocalConfigStatus> {
+pub(super) fn config_status(node: &Node, route_version: Option<u64>) -> Result<mc::LocalConfigStatus> {
     let state = node
         .management_state()
         .ok_or(Error::Governance(bee_core::management::GovernanceError::NotEnabled))?;
@@ -218,8 +406,8 @@ pub(super) fn config_status(node: &Node) -> Result<mc::LocalConfigStatus> {
         digest: Hex(state.digest()?),
         acl_materialized: node.management_ready(),
         address_forwarding_ready: node.managed_business_ready(),
-        kernel_route_version: node.kernel_route_version(),
-        business_materialized: node.kernel_route_version().is_some(),
+        kernel_route_version: route_version,
+        business_materialized: route_version.is_some(),
         addresses,
     })
 }

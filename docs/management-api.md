@@ -2,6 +2,8 @@
 
 本地控制协议为版本 2：Linux Unix socket 与 Windows 命名管道上使用有界长度帧承载 Protobuf RPC（不使用 gRPC）。成员配置见[成员本地控制](member-daemon.md#控制权限与结果)。此页描述各方法的逻辑参数与结果；传输与消息定义见 `crates/bee-control-protocol`，不提供远程管理、多个配置公钥、强同 UID 隔离、事件历史重放或 Guest 私钥导出。
 
+升级时请同步更新本地控制客户端和成员服务。`local.status` 的可选字段 `ready`（编号 39）表示本地启动就绪，不表示路由已安装或应用已经连通。未报告该字段时应显示未知。旧客户端会拒绝包含未知字段的响应，即使双方帧版本相同，也不能据此判断服务已停止。管理查询 `node.status` 的 `ready` 仍使用编号 14。
+
 Linux 和 Windows 上，`member status`、`member show`、`member stats`、`member bench`、`member stop` 和在线管理命令可以用 `--socket PATH` 直接连接，也可以用 `--instance NAME` 选择已启用的实例。两个选项互斥。使用管理身份时，注册实例必须配置 `admin_socket`。显式指定路径会跳过注册表。Windows 的 `member connectivity` 尚不提供。
 
 未指定目标时，Linux 读取 `/etc/bee/networks.d`（root:root 0755、文件 0644），Windows 读取 `%ProgramData%\Bee\networks.d`（SYSTEM 和 Administrators 可写，普通登录用户只读），只启用一个实例时自动选中。多个实例同时启用时，可以在其中一个注册项写入 `default = true`；默认实例不唯一或存在无法读取、格式错误或重复网络的注册项时，自动选择报错。显式 `--instance` 不受其他无关注册项错误影响，但所选注册项无效或禁用时仍会报错。注册表不存在或不可读时不会猜测实例或套接字路径。

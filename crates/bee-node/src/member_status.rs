@@ -612,6 +612,8 @@ pub struct MemberStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_id: Option<Hex<6>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub management_ready: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address_forwarding_ready: Option<bool>,
@@ -644,9 +646,9 @@ impl MemberStatus {
         wall: u64,
         now: u64,
         paths: &[crate::ReadyTransport],
-        peering: PeeringStatus,
+        view: crate::status::NodeStatusResponse,
     ) -> Result<Self> {
-        let peers = crate::status::peer_status(node);
+        let peers = view.peers.unwrap_or_default();
         let governance_dns = crate::status::governance_dns(node, &peers, wall, now);
         let diagnostics = crate::status::diagnostics(node, wall, now, paths)?;
         Ok(Self {
@@ -654,9 +656,9 @@ impl MemberStatus {
             alias: node.alias.clone(),
             policy: node.policy_name().to_owned(),
             transport: node.transport_status.clone(),
-            kernel_relay: None,
-            kernel_endpoint: None,
-            kernel_dataplane: None,
+            kernel_relay: view.platform.kernel_relay,
+            kernel_endpoint: view.platform.kernel_endpoint,
+            kernel_dataplane: view.platform.kernel_dataplane,
             members: node.trust.members.len(),
             peers,
             bridge: None,
@@ -665,29 +667,30 @@ impl MemberStatus {
             mesh: crate::status::mesh_status(node),
             capability: crate::status::capability_status(node),
             scheduler: crate::status::scheduler_status(node, now, paths),
-            peering: Some(peering),
+            peering: view.peering,
             path_metrics: crate::status::path_metrics(node),
             path_metrics_total: node.resources().path_metrics,
             path_metrics_report_limit: 64,
             path_metrics_transport_order: transport_order(),
             path_quality_source: "host_confirmed_application_probe".to_owned(),
             diagnostics,
-            connectivity: None,
+            connectivity: view.connectivity_summary.clone(),
             topology: None,
-            node_id: None,
-            network_id: None,
-            management_ready: None,
-            address_forwarding_ready: None,
-            ipv4: None,
-            ipv6: None,
-            resources: None,
-            mode: None,
-            tun: None,
-            bind: None,
-            management: None,
-            connectivity_summary: None,
-            head: None,
-            neighbors: None,
+            node_id: Some(Hex(view.node.node_id)),
+            network_id: Some(Hex(view.node.network_id)),
+            ready: view.ready,
+            management_ready: Some(view.node.management_ready),
+            address_forwarding_ready: Some(view.node.address_forwarding_ready),
+            ipv4: view.node.ipv4,
+            ipv6: view.node.ipv6,
+            resources: Some(view.node.resources),
+            mode: view.mode,
+            tun: view.tun,
+            bind: view.bind,
+            management: view.management,
+            connectivity_summary: view.connectivity_summary,
+            head: view.head.flatten(),
+            neighbors: view.neighbors,
         })
     }
 }

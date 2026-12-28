@@ -100,7 +100,8 @@ pub(in crate::service) struct Running<'a> {
     proxies: &'a mut BTreeMap<[u8; 16], ManagedProxy>,
     exposures: &'a mut BTreeMap<[u8; 16], ManagedExposure>,
     retiring: &'a mut RetiringProxies,
-    host_io: bool,
+    pub(in crate::service) host_io: bool,
+    pub(in crate::service) startup_ready: bool,
 }
 impl<'a> Running<'a> {
     pub(super) fn new(
@@ -115,7 +116,13 @@ impl<'a> Running<'a> {
             exposures,
             retiring,
             host_io,
+            startup_ready: false,
         }
+    }
+
+    pub(super) fn with_startup_ready(mut self, ready: bool) -> Self {
+        self.startup_ready = ready;
+        self
     }
 
     /// 把一个本机代理加入运行表：容量、重复项、监听冲突、plan、监听能力和授权失败退役全部

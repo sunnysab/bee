@@ -3221,6 +3221,7 @@ impl Wire<p::MemberStatus> for member_status::MemberStatus {
             topology: self.topology.map(|v| -> Result<_> { wire(v) }).transpose()?,
             node_id: self.node_id.map(|v| -> Result<_> { wire(v) }).transpose()?,
             network_id: self.network_id.map(|v| -> Result<_> { wire(v) }).transpose()?,
+            ready: self.ready,
             management_ready: self.management_ready,
             address_forwarding_ready: self.address_forwarding_ready,
             node_ipv4: self.ipv4.map(|v| -> Result<_> { Ok(v.to_string()) }).transpose()?,
@@ -3283,6 +3284,7 @@ impl Wire<member_status::MemberStatus> for p::MemberStatus {
             topology: self.topology.map(|v| -> Result<_> { wire(v) }).transpose()?,
             node_id: self.node_id.map(|v| -> Result<_> { wire(v) }).transpose()?,
             network_id: self.network_id.map(|v| -> Result<_> { wire(v) }).transpose()?,
+            ready: self.ready,
             management_ready: self.management_ready,
             address_forwarding_ready: self.address_forwarding_ready,
             ipv4: self

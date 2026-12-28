@@ -20,12 +20,9 @@ use super::{
     request_journal::{self, Journal},
     runtime,
 };
+#[cfg(test)]
 pub(super) use crate::status::management_status;
-use crate::{
-    Node,
-    management_rpc::*,
-    status::{HeadRef, NodeStatusResponse},
-};
+use crate::{Node, management_rpc::*, status::HeadRef};
 use bee_control_protocol::{
     codec::DecodedRequest,
     schema::{FieldKind, MessageStyle, OneofStyle, Schema, schema},

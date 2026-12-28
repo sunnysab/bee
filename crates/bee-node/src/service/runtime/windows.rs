@@ -465,15 +465,6 @@ pub(super) struct ServiceControl {
     pub stopping: fn(),
 }
 
-impl Mode {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Userspace => "userspace",
-            Self::Host => "host",
-        }
-    }
-}
-
 /// 启动 Windows 前台成员，宿主模式需要管理员权限。
 pub fn run(options: RunOptions<'_>) -> Result<()> {
     let RunOptions {
@@ -681,17 +672,21 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
         Err(error) => return Err(error),
     }
     connectivity.start(&mut node, 0)?;
-    emit(NodeEvent::WindowsReady {
+    let notification = emit(NodeEvent::WindowsReady {
         node: hex(&node.id()),
         public: hex(&node.identity.public()),
         network: hex(&network),
         bind: node.addresses()?,
         mode: mode.as_str(),
         tun: host.as_ref().map(Host::status),
+    });
+    // 命名管道请求只在前台事件和可选服务通知均完成后分发。
+    let startup_ready = notification.map(|()| {
+        if let Some(ready) = service_ready.take() {
+            ready();
+        }
+        true
     })?;
-    if let Some(ready) = service_ready.take() {
-        ready();
-    }
 
     let start = Instant::now();
         let mut next_targets = 0;
@@ -717,6 +712,7 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
                     let Some(decoded) = decoded else {
                         continue;
                     };
+                    let context = super::local_protocol::Context { wall, now, mode, startup_ready, host: host.as_ref() };
                     if let Some(local) =
                         super::local_protocol::parse_decoded(&decoded, trusted)
                     {
@@ -725,33 +721,7 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
                                 let _ = reply.send(response);
                             }
                             Ok(local) => match local.command {
-                                super::local_protocol::Command::Status => {
-                                    let result = status_view(&mut node, wall, now, mode, host.as_ref())
-                                        .and_then(|value| super::local_protocol::success(&local.id, Outcome::LocalStatus(crate::control_types::wire(value)?)));
-                                    let response = result.unwrap_or_else(|error| {
-                                        super::local_protocol::failure(
-                                            local.id.clone(),
-                                            &error,
-                                        )
-                                    });
-                                    let _ = reply.send(response);
-                                }
-                                super::local_protocol::Command::Statistics => {
-                                    let value = crate::member_status::MemberStatistics::capture(
-                                        &mut node,
-                                        wall,
-                                        now,
-                                        statistics.mode(),
-                                    );
-                                    let response = crate::control_types::wire(value).and_then(|value| super::local_protocol::success(&local.id, Outcome::LocalStatistics(value)))
-                                        .unwrap_or_else(|error| {
-                                            super::local_protocol::failure(
-                                                local.id.clone(),
-                                                &error,
-                                            )
-                                        });
-                                    let _ = reply.send(response);
-                                }
+
                                 super::local_protocol::Command::Stop => {
                                     if let Some(stopping) = stopping {
                                         stopping();
@@ -762,51 +732,9 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
                                     });
                                     break;
                                 }
-                                super::local_protocol::Command::BenchStart(params) => {
-                                    let result = super::local_protocol::bench_peer(
-                                        &params.target,
-                                        |address| node.bench_resolve(address, now),
-                                    )
-                                    .and_then(|peer| {
-                                        super::local_protocol::bench_start(
-                                            &mut node,
-                                            peer,
-                                            params.channel.as_deref(),
-                                            now,
-                                        )
-                                    })
-                                    .and_then(|value| {
-                                        super::local_protocol::success(&local.id, Outcome::LocalBenchStart(crate::control_types::wire(value)?))
-                                    });
-                                    let response = result.unwrap_or_else(|error| {
-                                        super::local_protocol::failure(
-                                            local.id.clone(),
-                                            &error,
-                                        )
-                                    });
-                                    let _ = reply.send(response);
-                                }
-                                super::local_protocol::Command::BenchStatus(run_id) => {
-                                    let result = super::local_protocol::bench_status(
-                                        &node, run_id,
-                                    )
-                                    .and_then(|value| {
-                                        super::local_protocol::success(&local.id, Outcome::LocalBenchStatus(crate::control_types::wire(value)?))
-                                    });
-                                    let response = result.unwrap_or_else(|error| {
-                                        super::local_protocol::failure(
-                                            local.id.clone(),
-                                            &error,
-                                        )
-                                    });
-                                    let _ = reply.send(response);
-                                }
-                                _ => {
-                                    let error = Error::Rpc(RpcFailure::Unsupported);
-                                    let _ = reply.send(super::local_protocol::failure(
-                                        local.id.clone(),
-                                        &error,
-                                    ));
+                                command => {
+                                    let result = context.execute(&mut node, command, &local.id, statistics.mode());
+                                    let _ = reply.send(super::local_protocol::local_response(&local.id, result));
                                 }
                             },
                         }
@@ -815,10 +743,7 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
                     let response = command(
                         &mut node,
                         &decoded,
-                        wall,
-                        now,
-                        mode,
-                        host.as_ref(),
+                        &context,
                         statistics.mode(),
                     );
                     let _ = reply.send(response);
@@ -934,64 +859,30 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
     emit(NodeEvent::Stopped)
 }
 
-fn status_view(
-    node: &mut Node,
-    wall: u64,
-    now: u64,
-    mode: Mode,
-    host: Option<&Host>,
-) -> Result<crate::member_status::MemberStatus> {
-    let connectivity_summary = connectivity::status(node, now);
-    let paths = node.mesh_path_views(now);
-    let relations = node.peering_relation_status(wall, now);
-    let peering = crate::status::PeeringStatus {
-        configured: !relations.is_empty(),
-        relations,
-    };
-    let node_status = node.status(wall);
-    let mut status = crate::member_status::MemberStatus::capture(node, wall, now, &paths, peering)?;
-    status.node_id = Some(Hex(node_status.node_id));
-    status.network_id = Some(Hex(node_status.network_id));
-    status.management_ready = Some(node_status.management_ready);
-    status.address_forwarding_ready = Some(node_status.address_forwarding_ready);
-    status.ipv4 = node_status.ipv4;
-    status.ipv6 = node_status.ipv6;
-    status.resources = Some(node_status.resources);
-    status.mode = Some(mode.as_str().to_owned());
-    status.tun = host.map(Host::status);
-    status.bridge = host.map(|host| crate::member_status::BridgeStatus::from(&host.stats));
-    status.bind = Some(node.addresses()?);
-    status.management = Some(crate::status::management_status(node));
-    status.connectivity_summary = Some(connectivity_summary);
-    if let Some(state) = node.management_state() {
-        let (seq, commit_id) = state.head();
-        status.head = Some(crate::management_rpc::HeadRef { seq, commit_id });
-    }
-    status.neighbors = Some(node.live(now).len());
-    Ok(status)
+pub(super) fn connectivity_status(node: &mut Node, now: u64) -> crate::status::ConnectivitySummary {
+    connectivity::status(node, now)
 }
 
 fn command(
     node: &mut Node,
     request: &DecodedRequest,
-    wall: u64,
-    now: u64,
-    mode: Mode,
-    host: Option<&Host>,
+    context: &super::local_protocol::Context<'_>,
     statistics_mode: &'static str,
 ) -> bee_control_protocol::proto::Response {
-    use bee_control_protocol::proto::{self as p, request::Operation as Op, response::Outcome};
+    use bee_control_protocol::proto::{request::Operation as Op, response::Outcome};
+    let (wall, now, host) = (context.wall, context.now, context.host);
     let id = request.id.clone();
     let result: Result<Outcome> = if request.idempotency_key.is_none()
         && let Some(Op::NodeStatus(p)) = request.operation()
     {
-        status_view(node, wall, now, mode, host).and_then(|mut status| {
+        (|| {
             let (target, service) = super::first_packet::parse_target(p).ok_or(Error::Invalid("BAD_REQUEST"))?;
-            let diagnosis = target.map(|ip| {
+            let mut status = context.node_status(node, target)?;
+            status.target = target.map(|ip| {
                 let source = if ip.is_ipv4() {
-                    status.ipv4.map(Into::into)
+                    status.node.ipv4.map(Into::into)
                 } else {
-                    status.ipv6.map(Into::into)
+                    status.node.ipv6.map(Into::into)
                 };
                 let mut result =
                     super::first_packet::target_status(node, ip, service, source, wall, now, |_, addresses, ip| {
@@ -1000,43 +891,10 @@ fn command(
                 if let Some(host) = host {
                     host.target_queues(ip, service, &mut result);
                 }
-                if let Some(peering) = &mut status.peering {
-                    peering
-                        .relations
-                        .retain(|r| Some(&r.relation) == result.relation.as_ref());
-                }
-                result.into()
+                result
             });
-            let v: p::MemberStatus = crate::control_types::wire(status)?;
-            Ok(Outcome::NodeStatus(p::NodeStatusResult {
-                target: diagnosis,
-                node_id: v.node_id,
-                network_id: v.network_id,
-                management_ready: v.management_ready,
-                address_forwarding_ready: v.address_forwarding_ready,
-                node_ipv4: v.node_ipv4,
-                node_ipv6: v.node_ipv6,
-                resources: v.resources,
-                kernel_endpoint: v.kernel_endpoint,
-                kernel_relay: v.kernel_relay,
-                kernel_dataplane: v.kernel_dataplane,
-                kernel_route_version: None,
-                business_materialized: None,
-                alias: v.alias,
-                ready: None,
-                peers: Some(p::PeerStatusList { items: v.peers }),
-                management: v.management,
-                peering: v.peering,
-                head: v.head.map(|value| p::OptionalHead { value: Some(value) }),
-                bind: v.bind,
-                transport: v.transport,
-                connectivity_summary: v.connectivity_summary,
-                mode: v.mode,
-                tun: v.tun,
-                members: v.members,
-                neighbors: v.neighbors,
-            }))
-        })
+            Ok(Outcome::NodeStatus(crate::control_types::wire(status)?))
+        })()
     } else if request.idempotency_key.is_none() && matches!(request.operation(), Some(Op::ObservabilityStatistics(_))) {
         crate::management_rpc::observability_statistics(statistics_mode, node.statistics_registry().snapshot(wall, now))
             .and_then(|v| Ok(Outcome::ObservabilityStatistics(crate::control_types::wire(v)?)))

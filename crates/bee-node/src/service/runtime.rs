@@ -26,12 +26,12 @@ use crate::member_control::{
     LocalProxyStopped,
 };
 use crate::member_status::{
-    AutonomyResourcesStatus, BridgeStatus, EnabledTopologyStatus, LocalNodeGossipStatus, MemberStatistics,
-    MemberStatus, NodeGossipEventStatus, TopologyLinkStatus, TopologyNodeStatus, TopologyRouteStatus, TopologyStatus,
+    AutonomyResourcesStatus, EnabledTopologyStatus, LocalNodeGossipStatus, NodeGossipEventStatus, TopologyLinkStatus,
+    TopologyNodeStatus, TopologyRouteStatus, TopologyStatus,
 };
 #[cfg(test)]
 use crate::status::{PeerStatus, bound_device, diagnostics, peer_status};
-use crate::status::{PeeringStatus, mesh_status, path_metrics, scheduler_status};
+use crate::status::{mesh_status, path_metrics, scheduler_status};
 pub(super) type Id = String;
 #[cfg(test)]
 use super::guest::commands::keys;
@@ -43,7 +43,6 @@ use serde_json::json;
 #[cfg(test)]
 use std::net::TcpListener;
 use std::{
-    net::IpAddr,
     path::Path,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -62,26 +61,7 @@ pub(super) fn emit(event: NodeEvent) -> Result<()> {
     super::output::emit(event)
 }
 
-fn local_success<T, P>(
-    id: &Id,
-    result: Result<T>,
-    outcome: fn(P) -> bee_control_protocol::proto::response::Outcome,
-) -> Result<bee_control_protocol::proto::Response>
-where
-    T: crate::control_types::Wire<P>,
-{
-    result.and_then(|value| local::success(id, outcome(crate::control_types::wire(value)?)))
-}
-
-fn local_response(
-    id: &Id,
-    result: Result<bee_control_protocol::proto::Response>,
-) -> bee_control_protocol::proto::Response {
-    match result {
-        Ok(response) => response,
-        Err(error) => local::failure(id.clone(), &error),
-    }
-}
+use local::{local_response, local_success};
 
 /// Read-only connectivity facts for the local status command. Every value is read from state that
 /// already exists: no packet, Trust, Path, Hop epoch or metric is created by asking.
@@ -155,22 +135,6 @@ pub(super) fn topology_view(node: &Node, wall: u64, now: u64) -> Result<Topology
             .collect(),
         routing: routing_view(node),
     })))
-}
-
-fn member_status(node: &mut Node, bridge: &Bridge, wall: u64, now: u64) -> Result<MemberStatus> {
-    let paths = node.mesh_path_views(now);
-    let connectivity = super::connectivity::status(node, now);
-    let peering = peering_status(node, wall, now, None);
-    let mut status = MemberStatus::capture(node, wall, now, &paths, peering)?;
-    status.bridge = Some(BridgeStatus::from(&bridge.stats));
-    status.egress = Some(node.egress_stats(now).into());
-    status.multicast = node.multicast_status(now);
-    status.kernel_relay = Some(node.kernel_status(bee_platform::dco::Mode::Relay, now));
-    status.kernel_endpoint = Some(node.kernel_status(bee_platform::dco::Mode::Endpoint, now));
-    status.kernel_dataplane = node.kernel_statistics();
-    status.connectivity = Some(connectivity);
-    status.topology = Some(topology_view(node, wall, now)?);
-    Ok(status)
 }
 
 /// 路由广告的只读观察：候选、选择、冲突、期限与物化状态；未启用时为 `null`。
@@ -300,6 +264,7 @@ pub(super) struct ManagementStop {
     pub journal: Option<(super::request_journal::Journal, super::mgmt_api::Trail)>,
     pub key: String,
 }
+
 enum LocalOutcome {
     Immediate(bee_control_protocol::proto::Response),
     Deferred(Result<bee_control_protocol::proto::Response>),
@@ -313,20 +278,6 @@ pub(super) enum PendingStop {
     Management(Box<ManagementStop>),
 }
 type StopReply = Option<PendingStop>;
-
-pub(crate) fn peering_status(node: &Node, wall: u64, now: u64, target: Option<IpAddr>) -> PeeringStatus {
-    let mut relations = node.peering_relation_status(wall, now);
-    if let Some(ip) = target {
-        let matching = node
-            .peering_relation_destination(ip, wall)
-            .map(|(id, _)| crate::management_rpc::hex(&id.bytes()));
-        relations.retain(|relation| Some(&relation.relation) == matching.as_ref());
-    }
-    PeeringStatus {
-        configured: !relations.is_empty(),
-        relations,
-    }
-}
 
 fn host_tun_mtu(raw: Option<usize>, ipv6: bool) -> usize {
     let mtu = raw.unwrap_or(bee_core::packetizer::DEFAULT_INNER_MTU);
@@ -852,7 +803,7 @@ async fn serve_config(
             rpc.tick(&mut node, wall, now).await;
             let mut context = super::mgmt_api::Context { node: &mut node, connectivity: &mut connectivity, wall, now,
                 bridge: &bridge,
-                running: Running::new(&mut proxies, &mut exposures, &mut retiring, host_mode, guest.as_ref()) };
+                running: Running::new(&mut proxies, &mut exposures, &mut retiring, host_mode, guest.as_ref()).with_startup_ready(ready) };
             if let Some((reply, id, journal, key)) = rpc.poll_journal(&mut context).await {
                 *stop_reply = Some(PendingStop::Management(Box::new(ManagementStop { reply, id, journal, key })));
                 break;
@@ -909,7 +860,7 @@ async fn serve_config(
                     {
                         let mut context = super::mgmt_api::Context { node: &mut node, connectivity: &mut connectivity, wall, now,
                             bridge: &bridge,
-                            running: Running::new(&mut proxies, &mut exposures, &mut retiring, host_mode, guest.as_ref()) };
+                            running: Running::new(&mut proxies, &mut exposures, &mut retiring, host_mode, guest.as_ref()).with_startup_ready(ready) };
                         rpc.subscription(number, next, reply, &mut context);
                     }
                     continue;
@@ -922,63 +873,13 @@ async fn serve_config(
                         Err(response) => { let _ = reply.send(response); }
                         Ok(LocalRequest { id, command }) => {
                             let outcome = match command {
-                                Command::Status => LocalOutcome::Immediate(local_response(
-                                    &id,
-                                    local_success(
-                                        &id,
-                                        member_status(&mut node, &bridge, wall, now),
-                                     bee_control_protocol::proto::response::Outcome::LocalStatus),
-                                )),
-                                Command::Statistics => {
-                                    let value = MemberStatistics::capture(&mut node, wall, now, statistics_mode);
-                                    LocalOutcome::Immediate(local_response(&id, local_success(&id, Ok(value), bee_control_protocol::proto::response::Outcome::LocalStatistics)))
-                                }
+
                                 Command::Stop => {
                                     *stop_reply = Some(PendingStop::Local { reply, id });
                                     stop = true;
                                     break;
                                 }
-                                Command::BenchStart(params) => {
-                                    let result = local::bench_peer(
-                                        &params.target,
-                                        |address| bridge.bench_resolve(&node, address, now),
-                                    )
-                                    .and_then(|peer| {
-                                        local::bench_start(
-                                            &mut node,
-                                            peer,
-                                            params.channel.as_deref(),
-                                            now,
-                                        )
-                                    });
-                                    LocalOutcome::Immediate(local_response(
-                                        &id,
-                                        local_success(&id, result, bee_control_protocol::proto::response::Outcome::LocalBenchStart),
-                                    ))
-                                }
-                                Command::BenchStatus(run_id) => {
-                                    let result = local::bench_status(&node, run_id);
-                                    LocalOutcome::Immediate(local_response(
-                                        &id,
-                                        local_success(&id, result, bee_control_protocol::proto::response::Outcome::LocalBenchStatus),
-                                    ))
-                                }
-                                Command::ConfigSubmit(params) => LocalOutcome::Deferred(local_success(
-                                    &id,
-                                    local::config_submit(&mut node, &params, wall, now),
-                                 bee_control_protocol::proto::response::Outcome::LocalConfigSubmit)),
-                                Command::ConfigStatus => LocalOutcome::Deferred(local_success(
-                                    &id,
-                                    local::config_status(&node),
-                                 bee_control_protocol::proto::response::Outcome::LocalConfigStatus)),
-                                Command::Stun(params) => LocalOutcome::Deferred(local_success(
-                                    &id,
-                                    local::stun(&mut node, &params, now),
-                                 bee_control_protocol::proto::response::Outcome::LocalStun)),
-                                Command::StunStatus => LocalOutcome::Deferred(local_success(
-                                    &id,
-                                    Ok(local::stun_status(&mut node, now)),
-                                 bee_control_protocol::proto::response::Outcome::LocalStunStatus)),
+
                                 #[cfg(feature = "connectivity-dht")]
                                 Command::DhtSeedsRefresh => LocalOutcome::Deferred(local_success(
                                     &id,
@@ -989,10 +890,7 @@ async fn serve_config(
                                     &id,
                                     local::dht_secret_rotate(&mut node, &params),
                                  bee_control_protocol::proto::response::Outcome::LocalDhtSecretRotate)),
-                                Command::Disconnect(params) => LocalOutcome::Deferred(local_success(
-                                    &id,
-                                    local::disconnect(&mut node, &params, wall, now),
-                                 bee_control_protocol::proto::response::Outcome::LocalDisconnect)),
+
                                 Command::Definition(params) => LocalOutcome::Deferred(local_success(
                                     &id,
                                     local::definition(&mut node, &params, wall, now),
@@ -1132,6 +1030,16 @@ async fn serve_config(
                                     &id,
                                     local::revoke(&mut node, &params, wall, now),
                                  bee_control_protocol::proto::response::Outcome::LocalRevoke)),
+                                command => {
+                                    let immediate = matches!(command, Command::Status | Command::Statistics | Command::BenchStart(_) | Command::BenchStatus(_));
+                                    let context = local::Context {
+                                        wall, now, bridge: &bridge, startup_ready: ready,
+                                        mode: if host_mode { Mode::Host } else { Mode::Userspace },
+                                    };
+                                    let result = context.execute(&mut node, command, &id, statistics_mode);
+                                    if immediate { LocalOutcome::Immediate(local_response(&id, result)) }
+                                    else { LocalOutcome::Deferred(result) }
+                                }
                             };
                             match outcome {
                                 LocalOutcome::Immediate(response) => {
@@ -1169,7 +1077,7 @@ async fn serve_config(
                         Ok(request) => {
                             let mut context = super::mgmt_api::Context { node: &mut node, connectivity: &mut connectivity, wall, now,
                                 bridge: &bridge,
-                                running: Running::new(&mut proxies, &mut exposures, &mut retiring, host_mode, guest.as_ref()) };
+                                running: Running::new(&mut proxies, &mut exposures, &mut retiring, host_mode, guest.as_ref()).with_startup_ready(ready) };
                             if let Some((reply, id, journal, key)) = rpc.handle(request, reply, admin, subscription, &mut context) {
                                 *stop_reply = Some(PendingStop::Management(Box::new(ManagementStop { reply, id, journal, key })));
                                 stop = true;

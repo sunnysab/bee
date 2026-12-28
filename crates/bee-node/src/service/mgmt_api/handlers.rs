@@ -141,29 +141,16 @@ impl Dispatcher {
             Method::NodeStatus => {
                 let Operation::NodeStatus(p) = &params else { return Err(BAD) };
                 let (target,service) = super::super::first_packet::parse_target(p).ok_or(BAD)?;
-                let snapshot = node.status(wall);
-                let diagnosis = target.map(|ip: std::net::IpAddr| {
-                    let source = if ip.is_ipv4() {snapshot.ipv4.map(Into::into)} else {snapshot.ipv6.map(Into::into)};
+                let view = super::super::local_protocol::Context {
+                    wall, now, bridge: context.bridge, startup_ready: running.startup_ready,
+                    mode: if running.host_io { runtime::Mode::Host } else { runtime::Mode::Userspace },
+                };
+                let mut status = view.node_status(node, target)?;
+                status.target = target.map(|ip| {
+                    let source = if ip.is_ipv4() { status.node.ipv4.map(Into::into) } else { status.node.ipv6.map(Into::into) };
                     context.bridge.target_status(node, ip, service, source, wall, now)
                 });
-                Ok(Reply::NodeStatus(wire(NodeStatusResponse {
-                    target: diagnosis,
-                    node: snapshot,
-                    platform: node.platform_status(now),
-                    alias: Some(node.alias.clone()),
-                    ready: Some(true),
-                    peers: Some(crate::status::peer_status(node)),
-                    management: Some(management_status(node)),
-                    peering: Some(runtime::peering_status(node, wall, now, target)),
-                    head: Some(node.management_state().map(head_ref)),
-                    bind: Some(node.addresses()?),
-                    transport: node.transport_status.clone(),
-                    connectivity_summary: Some(connectivity::status(node, now)),
-                    mode: None,
-                    tun: None,
-                    members: None,
-                    neighbors: None,
-                })?))
+                Ok(Reply::NodeStatus(wire(status)?))
             }
             Method::NodeStop => Err(BAD),
             Method::NodeBenchStart => {
