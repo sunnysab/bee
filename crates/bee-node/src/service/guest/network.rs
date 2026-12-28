@@ -7,7 +7,7 @@ use super::super::{
 };
 use crate::{
     peer_session::{FeedOutcome, PeerSession, SessionIndex, parse_data_label, parse_handshake_frame},
-    peering::guest::GuestPeering,
+    peering::guest::{GuestPeering, GuestRoutes},
     udp::UdpSocketHandle,
 };
 use bee_core::{
@@ -24,7 +24,7 @@ use bee_wire::authorization as wire;
 use bee_wire::cookie::Retry as CookieRetry;
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io::ErrorKind,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
@@ -93,15 +93,39 @@ fn text_list(value: &ConfigValue, allow_scalar: bool) -> Result<Vec<&str>> {
     array.iter().map(|item| item.as_str().ok_or_else(bad)).collect()
 }
 
+fn parse_routes(
+    value: Option<&ConfigValue>,
+    addresses: &[IpAddr],
+    tun_routes: &mut Vec<CidrPrefix>,
+) -> Result<GuestRoutes> {
+    let mut routes = BTreeSet::new();
+    if let Some(value) = value {
+        for item in value.as_array().ok_or_else(bad)? {
+            let (address, length) = item.as_str().and_then(|text| text.split_once('/')).ok_or_else(bad)?;
+            let route = CidrPrefix::new(address.parse().map_err(|_| bad())?, length.parse().map_err(|_| bad())?)?;
+            if route.is_default()
+                || !route.routable()
+                || !addresses.iter().any(|local| local.is_ipv4() == route.addr().is_ipv4())
+                || !routes.insert(route)
+            {
+                return Err(bad());
+            }
+            tun_routes.push(route);
+        }
+    }
+    Ok(GuestRoutes::new(routes))
+}
+
 pub(super) struct Config {
     bind: Vec<SocketAddr>,
     bind_device: Option<(String, u16)>,
     pub addresses: Vec<IpAddr>,
     pub bootstraps: BTreeMap<u8, SocketAddr>,
     bootstrap_member: Option<NodeId>,
-    pub routes: Vec<CidrPrefix>,
-    pub peering_routes: Vec<CidrPrefix>,
-    pub names: BTreeMap<String, IpAddr>,
+    tun_routes: Vec<CidrPrefix>,
+    routes: GuestRoutes,
+    peering_routes: GuestRoutes,
+    names: BTreeMap<IpAddr, String>,
 }
 
 impl Config {
@@ -205,71 +229,30 @@ impl Config {
                 insert_bootstrap(text, None)?;
             }
         }
-        let mut parsed = Vec::new();
-        if let Some(routes) = value.get("routes") {
-            let routes = routes.as_array().ok_or_else(bad)?;
-            if routes.len() > 32 {
-                return Err(bad());
-            }
-            for route in routes {
-                let text = route.as_str().ok_or_else(bad)?;
-                let (address_text, length_text) = text.split_once('/').ok_or_else(bad)?;
-                let route_address: IpAddr = address_text.parse().map_err(|_| bad())?;
-                let length: u8 = length_text.parse().map_err(|_| bad())?;
-                let route = CidrPrefix::new(route_address, length)?;
-                let family = if route.addr().is_ipv4() { 4 } else { 6 };
-                if route.is_default() || !route.routable() || !families.contains_key(&family) || parsed.contains(&route)
-                {
-                    return Err(bad());
-                }
-                parsed.push(route);
-            }
-        }
-        let mut peering_routes = Vec::new();
-        if let Some(routes) = value.get("peering_routes") {
-            let routes = routes.as_array().ok_or_else(bad)?;
-            if routes.len() > 32 {
-                return Err(bad());
-            }
-            for route in routes {
-                let text = route.as_str().ok_or_else(bad)?;
-                let (address_text, length_text) = text.split_once('/').ok_or_else(bad)?;
-                let route_address: IpAddr = address_text.parse().map_err(|_| bad())?;
-                let length: u8 = length_text.parse().map_err(|_| bad())?;
-                let route = CidrPrefix::new(route_address, length)?;
-                let family = if route.addr().is_ipv4() { 4 } else { 6 };
-                if route.is_default()
-                    || !route.routable()
-                    || !families.contains_key(&family)
-                    || peering_routes.contains(&route)
-                    || parsed
-                        .iter()
-                        .any(|local| local.contains(route.addr()) || route.contains(local.addr()))
-                    || addresses.iter().any(|address| route.contains(*address))
-                {
-                    return Err(bad());
-                }
-                peering_routes.push(route);
-            }
+        let mut tun_routes = Vec::new();
+        let routes = parse_routes(value.get("routes"), &addresses, &mut tun_routes)?;
+        let peering_routes = parse_routes(value.get("peering_routes"), &addresses, &mut tun_routes)?;
+        if routes.overlaps(&peering_routes) || addresses.iter().any(|address| peering_routes.contains(*address)) {
+            return Err(bad());
         }
         let mut names = BTreeMap::new();
         if let Some(table) = value.get("names") {
             let table = table.as_object().ok_or_else(bad)?;
-            if table.len() > 32 {
-                return Err(bad());
-            }
+            let mut seen = BTreeSet::new();
             for (name, target) in table {
                 let target: IpAddr = target.as_str().ok_or_else(bad)?.parse().map_err(|_| bad())?;
                 let family = if target.is_ipv4() { 4 } else { 6 };
                 if !wire::valid_name(name)
                     || target.is_unspecified()
                     || !families.contains_key(&family)
-                    || !parsed.iter().any(|route| route.contains(target))
-                    || names.values().any(|existing| *existing == target)
+                    || !routes.contains(target)
                 {
                     return Err(bad());
                 }
-                names.insert(name.to_ascii_lowercase(), target);
+                let name = name.to_ascii_lowercase();
+                if !seen.insert(name.clone()) || names.insert(target, name).is_some() {
+                    return Err(bad());
+                }
             }
         }
         Ok(Self {
@@ -278,7 +261,8 @@ impl Config {
             addresses,
             bootstraps,
             bootstrap_member,
-            routes: parsed,
+            tun_routes,
+            routes,
             peering_routes,
             names,
         })
@@ -306,12 +290,6 @@ impl Config {
     fn query_outer(&self, inner_family: u8) -> Option<(u8, SocketAddr)> {
         let bootstrap = self.bootstrap_for(inner_family)?;
         Some((if bootstrap.is_ipv4() { 4 } else { 6 }, bootstrap))
-    }
-
-    fn tun_routes(&self) -> Vec<CidrPrefix> {
-        let mut routes = self.routes.clone();
-        routes.extend(self.peering_routes.iter().copied());
-        routes
     }
 }
 
@@ -425,12 +403,12 @@ impl Runtime {
         let (tun, network_guard) = match namespace {
             Some((pid, inode)) => {
                 let tun = Tun::open_in_owned_namespace(pid, inode, "bee-guest0")?;
-                let guard = GuestNetwork::open_routed(pid, inode, &config.addresses, &config.tun_routes())?;
+                let guard = GuestNetwork::open_routed(pid, inode, &config.addresses, &config.tun_routes)?;
                 (tun, guard)
             }
             None => {
                 let tun = Tun::open("bee-guest0")?;
-                let guard = GuestNetwork::open_routed_current(&config.addresses, &config.tun_routes())?;
+                let guard = GuestNetwork::open_routed_current(&config.addresses, &config.tun_routes)?;
                 (tun, guard)
             }
         };
@@ -508,7 +486,6 @@ impl Runtime {
             config.addresses.clone(),
             bootstrap,
             config.peering_routes.clone(),
-            config.names.clone(),
             peering_sender,
         )?);
         let mut listeners = BTreeMap::new();
@@ -633,9 +610,8 @@ impl Runtime {
     fn selector_for(&self, destination: IpAddr) -> wire::TargetSelector {
         self.config
             .names
-            .iter()
-            .find(|(_, address)| **address == destination)
-            .map_or(wire::TargetSelector::Ip(destination), |(name, _)| {
+            .get(&destination)
+            .map_or(wire::TargetSelector::Ip(destination), |name| {
                 wire::TargetSelector::Name(name.clone())
             })
     }
@@ -1402,9 +1378,7 @@ impl Runtime {
         {
             return false;
         }
-        if self.config.routes.iter().any(|route| route.contains(source))
-            || self.config.peering_routes.iter().any(|route| route.contains(source))
-        {
+        if self.config.routes.contains(source) || self.config.peering_routes.contains(source) {
             return true;
         }
         if let Some(last_seen) = self.return_routes.get_mut(&source) {
@@ -1493,12 +1467,7 @@ impl Runtime {
             }
             let destination = view.destination();
             // 新跨网流必须由 GuestPeering 的本地授权跨网前缀显式允许；拒绝或不可用也不落入本网查询。
-            if self
-                .config
-                .peering_routes
-                .iter()
-                .any(|route| route.contains(destination))
-            {
+            if self.config.peering_routes.contains(destination) {
                 if let Some(peering) = self.peering.as_mut()
                     && peering.allows_destination(destination)
                 {
@@ -1540,7 +1509,7 @@ impl Runtime {
                 let _ = session.peer.send_ip(&packet, wall, now);
                 continue;
             }
-            if !self.config.routes.iter().any(|route| route.contains(destination)) {
+            if !self.config.routes.contains(destination) {
                 continue;
             }
             if let Some(entry) = self.pending.get_mut(&flow) {

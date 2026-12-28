@@ -757,13 +757,39 @@ enum GuestPacketRoute {
     Gateway,
 }
 
+/// 仅用于授权匹配。按网络地址、前缀长度排序后，同组嵌套前缀不扩大覆盖范围。
+#[derive(Clone)]
+pub(crate) struct GuestRoutes(Arc<[CidrPrefix]>);
+
+impl GuestRoutes {
+    pub(crate) fn new(routes: BTreeSet<CidrPrefix>) -> Self {
+        let mut coverage = Vec::<CidrPrefix>::new();
+        for route in routes {
+            if !coverage.last().is_some_and(|outer| outer.covers(&route)) {
+                coverage.push(route);
+            }
+        }
+        Self(coverage.into())
+    }
+
+    pub(crate) fn contains(&self, address: IpAddr) -> bool {
+        let end = self.0.partition_point(|route| route.addr() <= address);
+        self.0[..end].last().is_some_and(|route| route.contains(address))
+    }
+
+    pub(crate) fn overlaps(&self, other: &Self) -> bool {
+        self.0.iter().any(|route| other.contains(route.addr()))
+            || other.0.iter().any(|route| self.contains(route.addr()))
+    }
+}
+
 pub(crate) struct GuestPeering {
     identity: Arc<Identity>,
     network: NetworkId,
     roots: Vec<[u8; 32]>,
     addresses: Vec<IpAddr>,
     bootstrap: SocketAddr,
-    routes: Vec<CidrPrefix>,
+    routes: GuestRoutes,
     sender: PermitUdpSender,
     registered: bool,
     registration_expires: u64,
@@ -878,18 +904,16 @@ fn packet_flow(packet: &[u8]) -> Option<GuestFlowTuple> {
 impl GuestPeering {
     /// 本实例被本地配置显式授权主动发起跨网目标的精确前缀集合；空集合只允许入站流。
     pub(crate) fn allows_destination(&self, destination: IpAddr) -> bool {
-        self.routes.iter().any(|route| route.contains(destination))
+        self.routes.contains(destination)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open(
         identity: Arc<Identity>,
         network: NetworkId,
         roots: Vec<[u8; 32]>,
         addresses: Vec<IpAddr>,
         bootstrap: SocketAddr,
-        routes: Vec<CidrPrefix>,
-        _names: BTreeMap<String, IpAddr>,
+        routes: GuestRoutes,
         sender: PermitUdpSender,
     ) -> Result<Self> {
         if roots.is_empty() || roots.len() > 4 || roots.contains(&[0; 32]) {
@@ -2395,7 +2419,7 @@ impl GuestPeering {
         if self.send_existing_ip(packet, wall, now)? {
             return Ok(true);
         }
-        if !self.routes.iter().any(|route| route.contains(flow.destination)) {
+        if !self.allows_destination(flow.destination) {
             return Ok(false);
         }
         if self.pending.len() >= PENDING_FLOW_LIMIT {

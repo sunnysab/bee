@@ -4,7 +4,7 @@ use super::network;
 use crate::fs::read_protected as protected;
 use bee_core::{Error, NetworkId, Result};
 use bee_local_config::identity;
-use bee_local_config::toml_config::{ConfigValue, deserialize, document};
+use bee_local_config::toml_config::{ConfigValue, document};
 use serde::Deserialize;
 use std::{
     path::Path,
@@ -49,9 +49,9 @@ struct GuestConfig {
 }
 
 fn parse_config(bytes: &[u8]) -> Result<GuestConfig> {
-    let raw: RawGuestConfig = deserialize(bytes).map_err(|_| bad())?;
     let document = document(bytes).map_err(|_| bad())?;
     let value = ConfigValue::from_document(&document).map_err(|_| bad())?;
+    let raw: RawGuestConfig = toml_edit::de::from_document(document).map_err(|_| bad())?;
     let network = network::Config::parse(&value)?;
     let namespace = match (raw.business_pid, raw.business_inode) {
         (Some(pid), Some(inode)) => Some((u32::try_from(pid).map_err(|_| bad())?, inode)),
