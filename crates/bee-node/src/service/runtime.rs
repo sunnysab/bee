@@ -306,7 +306,7 @@ async fn serve(config_path: &Path, permit_path: Option<&Path>, signals: Signals,
     super::output::set_log_level(cfg.log_level);
     let dataplane = cfg
         .dataplane
-        .map(|(role, preference)| preference.select(role, cfg.binds[0].is_ipv6()))
+        .map(|(role, preference)| preference.select(role, cfg.initial_binds.candidates[0].address.is_ipv6()))
         .transpose()?;
     let host = match mode {
         Mode::Host => Some(bee_platform::host::load(cfg.host_config.as_deref())?),
@@ -367,8 +367,14 @@ pub(super) enum PendingStop {
 }
 type StopReply = Option<PendingStop>;
 
-pub(crate) fn peering_status(node: &Node, wall: u64, now: u64, _target: Option<IpAddr>) -> PeeringStatus {
-    let relations = node.peering_relation_status(wall, now);
+pub(crate) fn peering_status(node: &Node, wall: u64, now: u64, target: Option<IpAddr>) -> PeeringStatus {
+    let mut relations = node.peering_relation_status(wall, now);
+    if let Some(ip) = target {
+        let matching = node
+            .peering_relation_destination(ip, wall)
+            .map(|(id, _)| crate::management_rpc::hex(&id.bytes()));
+        relations.retain(|relation| Some(&relation.relation) == matching.as_ref());
+    }
     PeeringStatus {
         configured: !relations.is_empty(),
         relations,
@@ -403,15 +409,10 @@ async fn serve_config(
         peers,
         auto_claim,
         enrollment,
-        mut binds,
-        automatic_binds,
-        literal_binds,
+        initial_binds,
         family_preference,
         interfaces,
-        bind_interfaces,
         bind_plan,
-        initial_candidates,
-        bind_waits,
         dynamic_binds,
         access,
         adoption,
@@ -443,6 +444,8 @@ async fn serve_config(
         dns: dns_bind,
         ..
     } = cfg;
+    let mut binds = initial_binds.addresses();
+    let bind_interfaces = initial_binds.interfaces();
     let host_ipv6 = host
         .as_ref()
         .is_some_and(|policy| policy.supports_ipv6(routing.is_some()));
@@ -499,7 +502,7 @@ async fn serve_config(
             .collect()
     };
     let mut dynamic_bindings =
-        dynamic_binds.then(|| network::DynamicBindings::new(bind_plan, &initial_candidates, bind_waits));
+        dynamic_binds.then(|| network::DynamicBindings::new(bind_plan, &initial_binds.candidates, initial_binds.waits));
     if let Some(bindings) = &dynamic_bindings {
         bindings.publish_status(&mut node);
     }
@@ -774,13 +777,16 @@ async fn serve_config(
                             network::Bindings {
                                 addresses: &mut binds,
                                 names: &bind_interfaces,
-                                automatic: automatic_binds,
-                                literals: &literal_binds,
+                                automatic: initial_binds.automatic,
+                                literals: &initial_binds.literals,
                             }
                             .refresh(&mut node, interfaces, transport.is_none(), wall, now)
                         });
                         (changed, binds.clone(), bind_interfaces.clone())
                     };
+                if links_changed {
+                    rpc.update_bind_interfaces(&active_names);
+                }
                 if current.is_err()
                     && (bind_interfaces.iter().any(Option::is_some)
                         || dynamic_bindings

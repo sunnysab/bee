@@ -296,8 +296,6 @@ impl Node {
             #[cfg(any(target_os = "linux", windows))]
             management_plane: None,
             #[cfg(any(target_os = "linux", windows))]
-            management_signer_override: None,
-            #[cfg(any(target_os = "linux", windows))]
             enrollment: None,
             #[cfg(target_os = "linux")]
             service_plane: None,

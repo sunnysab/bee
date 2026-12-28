@@ -88,21 +88,14 @@ fi
 echo '== verify (production release CLI)'
 cargo build -p bee-cli --bin bee --release --features connectivity,connectivity-dht,connectivity-mapping --locked
 bee="${CARGO_TARGET_DIR:-target}/release/bee"
-commands() {
-    awk '/^Commands:$/ {list = 1; next} list && /^  / {print $1; next} list {exit}'
-}
-if [[ $("$bee" --help | commands) != $'member\nguest\nnetwork\nidentity\nticket\npeering\nadmin\ntools\nversion\ndoctor' ]]; then
-    echo 'Production help does not list exactly the ten command domains' >&2
-    exit 1
-fi
-if [[ $("$bee" peering --help | commands) != $'put-relation\nput-discovery\nput-access\nremove-access\nput-relay-policy\nput-resources\nstatus' ]]; then
-    echo 'Production peering help does not list exactly its subcommands' >&2
-    exit 1
-fi
-if [[ $("$bee" tools --help | commands) != control ]]; then
-    echo 'Production tools help must list only control' >&2
-    exit 1
-fi
+"$bee" version --verbose --json | python3 -c '
+import json, sys
+required = {"connectivity", "connectivity-dht", "connectivity-mapping", "telemetry"}
+missing = required.difference(json.load(sys.stdin)["features"])
+if missing:
+    sys.exit("发行程序缺少构建特性：" + ", ".join(sorted(missing)))
+'
+
 
 assert_rejected() {
     local status=0

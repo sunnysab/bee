@@ -2,8 +2,8 @@
 //!
 //! 这里的三类事件（监听、附加成功、附加失败）都是观测：日志通道关闭只能丢掉这一行，
 //! 不能再被当成握手或重试的失败。
+use super::member_config::Field;
 use super::output::emit_best_effort;
-use super::runtime::decode;
 use crate::{Bucket, Node, permit::HostPermit, stream, tcp::SignalRole};
 use bee_core::{Error, NodeId, Result, control::Payload, native::Protocol};
 use bee_local_config::toml_config::ConfigValue;
@@ -66,23 +66,10 @@ pub(super) struct Config {
 fn invalid() -> Error {
     Error::Invalid("SERVICE_TCP_CONFIG_OR_CONTEXT")
 }
-fn command_error() -> Error {
-    Error::Invalid("BAD_SERVICE_CONFIG_OR_COMMAND")
-}
-fn keys(value: &ConfigValue, allowed: &[&str]) -> Result<()> {
-    let object = value.as_object().ok_or_else(command_error)?;
-    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
-        return Err(command_error());
-    }
-    Ok(())
-}
-fn text<'a>(value: &'a ConfigValue, key: &str) -> Result<&'a str> {
-    value.get(key).and_then(ConfigValue::as_str).ok_or_else(command_error)
-}
-fn address(value: &ConfigValue) -> Result<SocketAddr> {
-    let address: SocketAddr = value.as_str().ok_or_else(invalid)?.parse().map_err(|_| invalid())?;
+fn address(field: &Field<'_>) -> Result<SocketAddr> {
+    let address = field.parse::<SocketAddr>()?;
     if address.ip().is_unspecified() || address.ip().is_multicast() || address.port() == 0 {
-        return Err(invalid());
+        return Err(field.error("SERVICE_TCP_CONFIG_OR_CONTEXT"));
     }
     Ok(address)
 }
@@ -103,39 +90,33 @@ impl Config {
     /// through its own listeners and endpoints when the carrier opens.
     pub(super) fn parse(value: Option<&ConfigValue>, _native: bool) -> Result<Option<Self>> {
         let Some(value) = value else { return Ok(None) };
-        keys(value, &["listen", "dial"])?;
-        let listeners = value
-            .get("listen")
-            .and_then(ConfigValue::as_array)
-            .ok_or_else(invalid)?;
-        let dials = value.get("dial").and_then(ConfigValue::as_array).ok_or_else(invalid)?;
-        if listeners.len() > 4 || dials.len() > 4 {
-            return Err(invalid());
-        }
+        let tcp = Field {
+            value,
+            path: "$.tcp".into(),
+        };
+        tcp.keys(&["listen", "dial"])?;
         let mut config = Self::default();
-        for listener in listeners {
-            let listener = address(listener)?;
+        for item in tcp.child("listen").array(0..=4)? {
+            let listener = address(&item)?;
             if config.listen.contains(&listener) {
-                return Err(invalid());
+                return Err(item.error("DUPLICATE_TCP_LISTENER"));
             }
             config.listen.push(listener);
         }
-        for dial in dials {
-            keys(dial, &["peer", "source", "endpoint", "simultaneous_open_at"])?;
+        for item in tcp.child("dial").array(0..=4)? {
+            item.keys(&["peer", "source", "endpoint", "simultaneous_open_at"])?;
             let dial = Dial {
-                peer: decode(text(dial, "peer")?)?,
-                source: address(dial.get("source").ok_or_else(invalid)?)?,
-                endpoint: address(dial.get("endpoint").ok_or_else(invalid)?)?,
-                // Both operators configure the same UNIX second and each other's dedicated
-                // source tuple. This is one static rendezvous, not a recurring retry schedule.
-                simultaneous: dial
-                    .get("simultaneous_open_at")
+                peer: item.child("peer").decode()?,
+                source: address(&item.child("source"))?,
+                endpoint: address(&item.child("endpoint"))?,
+                simultaneous: item
+                    .optional("simultaneous_open_at")
                     .map(|value| {
-                        value
-                            .as_u64()
-                            .filter(|at| *at != 0 && at.checked_add(SIMULTANEOUS_WINDOW_SECS).is_some())
-                            .map(|at| SimultaneousOpen { at, started: false })
-                            .ok_or_else(invalid)
+                        let at = value.number()?;
+                        if at == 0 || at.checked_add(SIMULTANEOUS_WINDOW_SECS).is_none() {
+                            return Err(value.invalid());
+                        }
+                        Ok(SimultaneousOpen { at, started: false })
                     })
                     .transpose()?,
             };
@@ -147,7 +128,7 @@ impl Config {
                 })
                 || config.listen.contains(&dial.source)
             {
-                return Err(invalid());
+                return Err(item.error("SERVICE_TCP_CONFIG_OR_CONTEXT"));
             }
             config.dial.push(dial);
         }

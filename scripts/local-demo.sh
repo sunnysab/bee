@@ -56,15 +56,15 @@ A_PUBLIC=$(json_field public <<<"$A_ID")
 B_PUBLIC=$(json_field public <<<"$B_ID")
 A_NODE=$(json_field node <<<"$A_ID")
 B_NODE=$(json_field node <<<"$B_ID")
-"$BEE" network member add --network "$LAB/net" --public "$A_PUBLIC" --out "$LAB/pkg-a"
-"$BEE" network member add --network "$LAB/net" --public "$B_PUBLIC" --out "$LAB/pkg-b"
-"$BEE" network member refresh --network "$LAB/net" --public "$A_PUBLIC" --out "$LAB/pkg-a-current"
-"$BEE" member join --package "$LAB/pkg-a-current" --bind 127.0.0.1:51820 \
-  --bootstrap "$LAB/pkg-b/member.tckt" 127.0.0.1:51821 --local-socket "$LAB/a"
-"$BEE" member join --package "$LAB/pkg-b" --bind 127.0.0.1:51821 \
-  --bootstrap "$LAB/pkg-a-current/member.tckt" 127.0.0.1:51820 --local-socket "$LAB/b"
-"$BEE" member run --mode userspace "$LAB/a" >"$LAB/a/log" 2>&1 & A_PID=$!
-"$BEE" member run --mode userspace "$LAB/b" >"$LAB/b/log" 2>&1 & B_PID=$!
+"$BEE" network invite "$LAB/net" --public "$A_PUBLIC" --out "$LAB/pkg-a"
+"$BEE" network invite "$LAB/net" --public "$B_PUBLIC" --out "$LAB/pkg-b"
+"$BEE" network member refresh "$LAB/net" --public "$A_PUBLIC" --out "$LAB/pkg-a-current"
+"$BEE" join "$LAB/pkg-a-current" --bind 127.0.0.1:51820 \
+  --bootstrap "$LAB/pkg-b/member.tckt" 127.0.0.1:51821 "$LAB/a"
+"$BEE" join "$LAB/pkg-b" --bind 127.0.0.1:51821 \
+  --bootstrap "$LAB/pkg-a-current/member.tckt" 127.0.0.1:51820 "$LAB/b"
+"$BEE" up --config "$LAB/a/member.toml" >"$LAB/a/log" 2>&1 & A_PID=$!
+"$BEE" up --config "$LAB/b/member.toml" >"$LAB/b/log" 2>&1 & B_PID=$!
 
 has_path() {
   local member=$1 peer=$2

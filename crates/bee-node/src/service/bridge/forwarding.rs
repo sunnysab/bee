@@ -255,7 +255,14 @@ impl Bridge {
     }
 
     pub(crate) fn test_relation_flush(&mut self, node: &mut Node, clock: (u64, u64)) {
-        self.flush_relation_waiting(node, clock);
+        let addresses: BTreeMap<_, _> = node
+            .address_view()
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(|e| (e.address, e.node))
+            .collect();
+        self.flush_peering(node, &addresses, clock);
     }
 
     pub(crate) fn test_discovery_submit(&mut self, node: &mut Node, packet: &[u8], clock: (u64, u64)) -> Result<()> {
@@ -271,7 +278,6 @@ impl Bridge {
     }
 
     pub(crate) fn test_discovery_flush(&mut self, node: &mut Node, clock: (u64, u64)) {
-        self.flush_discovery_waiting(node, clock);
-        self.flush_relation_waiting(node, clock);
+        self.test_relation_flush(node, clock);
     }
 }

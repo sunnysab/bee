@@ -32,14 +32,6 @@ impl Endpoint {
             .map_err(|source| EndpointError::Selection { source })
     }
 
-    /// 按注册实例解析预期网络标识，供管理挑战核对；显式 socket 没有可核对的网络元数据。
-    #[cfg(any(target_os = "linux", windows))]
-    fn expected_network(&self) -> Option<[u8; 6]> {
-        let instance = self.instance.as_ref()?;
-        let network = bee::network_registry::resolve(Some(instance)).ok()?;
-        bee_core::encoding::decode::<6>(&network.network)
-    }
-
     pub(crate) fn with_member(self, run: impl FnOnce(PathBuf) -> ExitCode) -> ExitCode {
         match self.resolve(false) {
             Ok(socket) => run(socket),
@@ -62,25 +54,19 @@ pub(super) struct Connection {
 
 impl Connection {
     pub(super) fn connect(self) -> Result<bee::Client, CliError> {
-        #[cfg(any(target_os = "linux", windows))]
-        let expected_network = self.endpoint.expected_network();
-        let socket = self
-            .endpoint
-            .resolve(self.admin_key.is_some())
-            .map_err(CliError::from)?;
-        let client = bee::Client::new(socket);
-        match self.admin_key {
-            Some(file) => {
-                let client = client.with_admin(&file).map_err(CliError::from)?;
-                #[cfg(any(target_os = "linux", windows))]
-                let client = match expected_network {
-                    Some(network) => client.with_network(network),
-                    None => client,
-                };
-                Ok(client)
-            }
-            None => Ok(client),
-        }
+        let target = bee::network_registry::control_target(
+            self.endpoint.socket,
+            self.endpoint.instance.as_ref(),
+            self.admin_key.is_some(),
+        )
+        .map_err(|source| EndpointError::Selection { source })?;
+        let client = bee::Client::new(target.socket);
+        let Some(file) = self.admin_key else { return Ok(client) };
+        let client = client.with_admin(&file)?;
+        Ok(match target.network {
+            Some(network) => client.with_network(network),
+            None => client,
+        })
     }
 
     fn query<T: serde::Serialize>(self, call: impl FnOnce(&bee::Client) -> Result<T, bee::ClientError>) -> ExitCode {

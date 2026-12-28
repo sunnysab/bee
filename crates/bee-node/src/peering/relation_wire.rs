@@ -1405,7 +1405,7 @@ impl Node {
         let frame = self.wrap_relation_frame(gateway_route, &inner)?;
         self.peering_wire_frame_fits(socket, frame.len(), 0)?;
         if self.send_udp_checked(socket, None, endpoint, &frame)? != frame.len() {
-            return Err(Error::Invalid("RELATION_HANDSHAKE_SHORT_WRITE"));
+            return Err(Error::Transport(bee_core::TransportError::PartialDatagram));
         }
         self.peering.enforcement.relation_wire.pending.insert(
             key,
@@ -2163,7 +2163,7 @@ impl Node {
             let response = self.wrap_relation_frame(response_route, &response)?;
             self.peering_wire_frame_fits(socket_index, response.len(), 0)?;
             if self.send_udp_checked(socket_index, None, address, &response)? != response.len() {
-                return Err(Error::Invalid("RELATION_HANDSHAKE_SHORT_WRITE"));
+                return Err(Error::Transport(bee_core::TransportError::PartialDatagram));
             }
         }
         Ok(())

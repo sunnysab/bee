@@ -132,7 +132,9 @@ fn status(monotonic: u64, policy: &'static str) -> Value {
             "membership_last_rejection": null, "membership_last_denial": null,
             "sent": 6, "queued": 0, "queued_packets": 0, "queued_retained_bytes": 0,
             "queue_peak_bytes": 0, "paced": 0, "path_wait": empty_queue(),
-            "path_wait_expired": 0, "aggregate_queue": empty_queue()
+            "path_wait_expired": 0, "aggregate_queue": empty_queue(),
+            "discovery_queue": empty_queue(), "relation_queue": empty_queue(),
+            "discovery_queue_expired": 0, "relation_queue_expired": 0
         },
         "mesh": {
             "sent_data": 7, "delivered": 8, "wire_sent_data": 9, "dropped": 0,
@@ -595,6 +597,9 @@ fn show_reports_unified_peering_relation_status() {
         "full":4,"invalidated":3,"send_failed":1
     });
     current["bridge"]["path_wait_expired"] = json!(2);
+    current["bridge"]["discovery_queue"]["pending"] = json!(3);
+    current["bridge"]["relation_queue"]["pending"] = json!(4);
+    current["bridge"]["queued_packets"] = json!(8);
     current["mesh"]["reassembly_expired"] = json!(2);
     current["mesh"]["reassembly_evicted"] = json!(3);
     let purpose = json!({"approved":true,"state":"approved","reason":null,"version":1,"expires":7000,"rules":0});
@@ -636,6 +641,8 @@ fn show_reports_unified_peering_relation_status() {
     assert!(
         text.contains("路径等待  等待=1 已发送=2 平均等待(ms)=635 最长等待(ms)=900 队列满=4 失效=3 发送失败=1 过期=2")
     );
+    assert!(text.contains("发现队列  等待=3"));
+    assert!(text.contains("关系队列  等待=4"));
     assert!(text.contains("分片重组  过期=2 淘汰=3"));
     assert_eq!(server.join().unwrap().len(), 2);
 }

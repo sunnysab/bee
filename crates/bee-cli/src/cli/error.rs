@@ -25,14 +25,6 @@ pub(crate) enum CliError {
         source: Option<Box<dyn StdError + Send + Sync>>,
     },
 
-    /// 参数取值不符合该项要求，命令尚未发出请求；`source` 保留解析失败。
-    #[cfg(any(target_os = "linux", windows))]
-    #[error("{source}")]
-    InvalidValue {
-        #[source]
-        source: bee::network_registry::SelectionError,
-    },
-
     /// 本地控制入口无法解析。
     #[error(transparent)]
     Endpoint(#[from] EndpointError),
@@ -56,6 +48,9 @@ pub(crate) enum CliError {
     /// 终态 bench 测量缺少完整样本。
     #[error("BENCH_INCOMPLETE")]
     BenchIncomplete,
+
+    #[error("CONFIG_SAVE_UNCONFIRMED: 当前设置已生效，但未确认保存。请检查目录权限和可用空间，核对磁盘配置后再保存。")]
+    SaveUnconfirmed,
 
     /// 命令与当前状态冲突或缺少必要前提，操作没有生效。
     #[error("{code}")]
@@ -124,8 +119,6 @@ impl CliError {
     pub(crate) fn exit(&self) -> Exit {
         match self {
             Self::BadArguments { .. } => Exit::Usage,
-            #[cfg(any(target_os = "linux", windows))]
-            Self::InvalidValue { .. } => Exit::Usage,
             Self::Client(source) => client_exit(source),
             Self::Core(source) => core_exit(source),
             Self::BadResponse
@@ -133,7 +126,7 @@ impl CliError {
             | Self::Io { .. }
             | Self::Encode { .. }
             | Self::Endpoint(_) => Exit::Failure,
-            Self::MissingArtifact { .. } | Self::BenchIncomplete => Exit::Incomplete,
+            Self::MissingArtifact { .. } | Self::BenchIncomplete | Self::SaveUnconfirmed => Exit::Incomplete,
             Self::TicketRevocationFailed { source } => source.exit(),
             Self::Undelivered { .. } => Exit::Unknown,
         }

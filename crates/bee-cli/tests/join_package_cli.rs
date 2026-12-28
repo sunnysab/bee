@@ -25,7 +25,7 @@ impl Fixture {
             .unwrap();
         assert!(output.status.success(), "{output:?}");
         let output = bee_command()
-            .args(["network", "member", "add", "--network"])
+            .args(["network", "invite"])
             .arg(&net)
             .arg("--public")
             .arg(hex(&identity.public()))
@@ -45,7 +45,7 @@ impl Fixture {
     }
     fn join(&self) -> Output {
         bee_command()
-            .args(["member", "join", "--json", "--package"])
+            .args(["join", "--json"])
             .arg(&self.package)
             .arg(&self.device)
             .output()
@@ -72,9 +72,9 @@ fn redeem_writes_permanent_ticket_config_and_owner_bound_governance() {
         common::write(path, &Ticket::sign(claims, &authority).unwrap().encode().unwrap());
     }
     let output = bee_command()
-        .args(["member", "join", "--json", "--package"])
+        .args(["join", "--json"])
         .arg(&fixture.package)
-        .args(["--local-socket", "--bootstrap"])
+        .args(["--bootstrap"])
         .arg(&peer)
         .args(["127.0.0.1:51821", "--bind", "127.0.0.1:51820", "--bootstrap"])
         .arg(&other)
@@ -93,15 +93,15 @@ fn redeem_writes_permanent_ticket_config_and_owner_bound_governance() {
         .unwrap()
         .parse()
         .unwrap();
-    assert_eq!(
-        doc["ticket_file"].as_str().unwrap(),
-        fixture.device.join("member.tckt").to_str().unwrap()
-    );
+    for key in ["identity_file", "ticket_file", "state_dir", "control_socket"] {
+        assert!(!doc.contains_key(key));
+    }
+    assert!(doc["management"].get("state_file").is_none());
+    let defaults =
+        bee_local_config::network_registry::MemberPaths::for_config(&fixture.device.join("member.toml")).unwrap();
+    assert_eq!(defaults.ticket_file, fixture.device.join("member.tckt"));
     assert_eq!(doc["bind"][0].as_str(), Some("127.0.0.1:51820"));
-    assert_eq!(
-        doc["control_socket"].as_str(),
-        fixture.device.join("member.sock").to_str()
-    );
+    assert_eq!(defaults.control_socket, fixture.device.join("member.sock"));
     assert_eq!(doc["bind"][1].as_str(), Some("[::1]:51820"));
     assert_eq!(doc["bootstraps"].as_array().unwrap().len(), 2);
     for (i, source) in [&peer, &other].into_iter().enumerate() {
@@ -121,7 +121,7 @@ fn redeem_writes_permanent_ticket_config_and_owner_bound_governance() {
 fn verified_package_produces_android_config_and_tunnel() {
     let fixture = Fixture::new();
     let network =
-        bee_local_config::network_config::parse(&fs::read(fixture.package.join("network.toml")).unwrap()).unwrap();
+        bee_local_config::network_config::parse(&fs::read(fixture.net.join("network.toml")).unwrap()).unwrap();
     let verified = bee_provision::verify_package(&fixture.package, &fixture.device).unwrap();
     let reservation = network
         .ip_reservations
@@ -323,8 +323,7 @@ fn signed_default_route_pool_is_rejected() {
     use bee_core::management::{Action, Op, OperationClaims, PERMANENT, SetIpPool, State};
     let fixture = Fixture::new();
     let authority = bee_local_config::identity::load(&fixture.net.join("authority.identity")).unwrap();
-    let config =
-        bee_local_config::network_config::parse(&fs::read(fixture.package.join("network.toml")).unwrap()).unwrap();
+    let config = bee_local_config::network_config::parse(&fs::read(fixture.net.join("network.toml")).unwrap()).unwrap();
     let path = fixture.package.join("governance.snap");
     let mut state = State::new(config.network, authority.public(), config.epoch).unwrap();
     state.install_snapshot(&fs::read(&path).unwrap()).unwrap();
@@ -425,9 +424,9 @@ fn tampered_certificate_is_rejected() {
 #[test]
 fn substituted_governance_root_is_rejected() {
     let fixture = Fixture::new();
-    let path = fixture.package.join("member.toml.template");
+    let path = fixture.package.join("membership.toml");
     let mut doc: toml_edit::DocumentMut = fs::read_to_string(&path).unwrap().parse().unwrap();
-    doc["management"]["root"] = toml_edit::value(hex(&bee_core::identity::Identity::generate().unwrap().public()));
+    doc["root"] = toml_edit::value(hex(&bee_core::identity::Identity::generate().unwrap().public()));
     rewrite(&path, doc.to_string().as_bytes());
     fixture.rejected("The governance root does not match the issuer");
 }
@@ -445,7 +444,7 @@ fn failed_config_publication_can_be_retried() {
     common::set_mode(&output_dir, 0o500);
     let run = || {
         bee_command()
-            .args(["member", "join", "--json", "--package"])
+            .args(["join", "--json"])
             .arg(&fixture.package)
             .arg("--config-output")
             .arg(&output)

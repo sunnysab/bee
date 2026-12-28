@@ -16,86 +16,214 @@ use bee_core::{
 };
 
 #[cfg(any(target_os = "linux", windows))]
+/// 服务只借用本次关系的签发身份。成员自用委派不能用于代签。
+pub(crate) struct ServiceIssuer<'a> {
+    root: Option<&'a bee_core::identity::Identity>,
+    identity: &'a bee_core::identity::Identity,
+    delegation: Option<&'a PeeringIssuerDelegation>,
+    relation: PeeringRelationId,
+    view: &'a crate::ManagementView,
+    wall: u64,
+}
+#[cfg(any(target_os = "linux", windows))]
 impl Node {
+    pub(crate) fn service_issuer<'a>(
+        root: Option<&'a bee_core::identity::Identity>,
+        identity: &'a bee_core::identity::Identity,
+        relation: PeeringRelationId,
+        view: &'a crate::ManagementView,
+        wall: u64,
+    ) -> ServiceIssuer<'a> {
+        ServiceIssuer {
+            root,
+            identity,
+            delegation: None,
+            relation,
+            view,
+            wall,
+        }
+    }
+}
+#[cfg(any(target_os = "linux", windows))]
+impl<'a> ServiceIssuer<'a> {
+    pub(super) fn with_delegation(mut self, delegation: Option<&'a PeeringIssuerDelegation>) -> Self {
+        self.delegation = delegation;
+        self
+    }
+    pub(super) fn state(&self) -> &bee_core::management::State {
+        &self.view.state
+    }
+    pub(super) fn local_id(&self) -> bee_core::NodeId {
+        self.identity.id()
+    }
+    pub(super) fn member_only(&self) -> bool {
+        self.root.is_none() && self.delegation.is_some_and(|d| d.scope.is_some())
+    }
+    pub(super) fn can_issue(&self, purpose: u8) -> bool {
+        self.root.is_some()
+            || self.delegation.is_some_and(|d| {
+                d.scope.is_none()
+                    && d.issuer == self.identity.public()
+                    && d.purposes & purpose == purpose
+                    && d.not_before <= self.wall
+                    && (d.expires == u64::MAX || self.wall < d.expires)
+            })
+    }
+    fn verified(&self, purpose: u8) -> Result<&PeeringIssuerDelegation> {
+        let d = self
+            .delegation
+            .filter(|d| {
+                d.scope.is_none()
+                    && d.issuer == self.identity.public()
+                    && d.network == self.view.state.network()
+                    && d.purposes & purpose == purpose
+            })
+            .ok_or(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated))?;
+        d.verify_scoped(
+            self.view.state.root(),
+            self.view.state.network(),
+            self.relation,
+            purpose,
+            self.wall,
+        )?;
+        Ok(d)
+    }
+    pub(super) fn deadline(&self, purpose: u8) -> Result<u64> {
+        if self.root.is_some() {
+            Ok(u64::MAX)
+        } else {
+            Ok(self.verified(purpose)?.expires)
+        }
+    }
+    pub(super) fn sign_directory_query(&self, material: DirectoryQuery) -> Result<DirectoryQuery> {
+        if material.relation != self.relation {
+            return Err(Error::Rpc(RpcFailure::PeeringDenied));
+        }
+        if let Some(root) = self.root {
+            return material.sign(root);
+        }
+        let delegation = self.verified(DELEGATION_PURPOSE_DISCOVERY)?;
+        material.with_delegation(delegation.clone())?.sign(self.identity)
+    }
+    pub(super) fn sign_access_credential(&self, material: PeeringAccessCredential) -> Result<PeeringAccessCredential> {
+        if material.relation != self.relation {
+            return Err(Error::Rpc(RpcFailure::PeeringDenied));
+        }
+        if let Some(root) = self.root {
+            return material.sign(root);
+        }
+        let delegation = self.verified(DELEGATION_PURPOSE_ACCESS)?;
+        material.with_delegation(delegation.clone())?.sign(self.identity)
+    }
+    pub(super) fn sign_relay_credential(&self, material: RelayCredential) -> Result<RelayCredential> {
+        if material.relation != self.relation {
+            return Err(Error::Rpc(RpcFailure::PeeringDenied));
+        }
+        if let Some(root) = self.root {
+            return material.sign(root);
+        }
+        let delegation = self.verified(DELEGATION_PURPOSE_RELAY)?;
+        material.with_delegation(delegation.clone())?.sign(self.identity)
+    }
+    pub(super) fn sign_member_credential(&self, material: PeeringMemberCredential) -> Result<PeeringMemberCredential> {
+        if material.relation != self.relation {
+            return Err(Error::Rpc(RpcFailure::PeeringDenied));
+        }
+        if let Some(root) = self.root {
+            return material.sign(root);
+        }
+        let delegation = self.verified(DELEGATION_PURPOSE_MEMBER)?;
+        material.with_delegation(delegation.clone())?.sign(self.identity)
+    }
     /// 仅根可把已生效的身份和地址事实签成自用证明。请求中不接受角色、版本或地址。
     pub(super) fn issue_member_proof(
         &self,
-        relation: PeeringRelationId,
+        floors: &bee_core::peering::authorization::PeeringAuthorizationFloor,
         public: [u8; 32],
-        wall: u64,
     ) -> Result<Option<PeeringIssuerDelegation>> {
-        let Some(root) = self.management_signer() else {
+        let Some(root) = self.root else {
             return Ok(None);
         };
-        let Some((network, scope, expires)) =
-            self.member_proof_facts(relation, bee_core::identity::node_id(&public), wall)?
+        let Some((network, scope, expires)) = member_proof_facts(
+            self.view,
+            floors,
+            self.relation,
+            bee_core::identity::node_id(&public),
+            self.wall,
+        )?
         else {
             return Ok(None);
         };
-        PeeringIssuerDelegation::sign_member(root, network, relation, public, scope, wall, expires).map(Some)
+        PeeringIssuerDelegation::sign_member(root, network, self.relation, public, scope, self.wall, expires).map(Some)
     }
-
-    fn member_proof_facts(
-        &self,
-        relation: PeeringRelationId,
-        node: bee_core::NodeId,
-        wall: u64,
-    ) -> Result<Option<(bee_core::NetworkId, MemberScope, u64)>> {
-        use std::net::IpAddr;
-        let state = self
-            .management_state()
-            .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
-        let entry = state
-            .peering_relation(&relation.bytes())
-            .filter(|entry| {
-                entry.relation.active_at(wall)
-                    && entry.relation.id(state.network(), state.root()).ok() == Some(relation)
-            })
-            .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
-        let Some(member) = state.member(&node, wall).filter(|member| member.data) else {
-            return Ok(None);
-        };
-        let generation = entry.relation.generation;
-        let purposes = if member.relay {
-            &[RevocationPurpose::Access, RevocationPurpose::Relay][..]
-        } else {
-            &[RevocationPurpose::Access][..]
-        };
-        let version = self
-            .peering
-            .enforcement
-            .floors
-            .minimum_version(relation, state.network(), generation, purposes)
-            .ok_or(Error::Rpc(RpcFailure::PeeringRevoked))?;
-        let mut scope = MemberScope {
-            generation,
-            version,
-            group: member.group.map(|g| g.get()),
-            relay: member.relay,
-            ipv4: None,
-            ipv6: None,
-        };
-        let mut expires = entry.relation.expires.min(member.expires);
-        // 治理预留优先于运行期租约，每个地址族至多选一个已验证的成员地址。
-        for ipv6 in [false, true] {
-            let Some(address) = self.peering_forward_address(node, wall, ipv6) else {
-                continue;
-            };
-            let Some(deadline) = self.peering_member_address_deadline(node, address, wall) else {
-                continue;
-            };
-            match address {
-                IpAddr::V4(ip) => scope.ipv4 = Some(ip),
-                IpAddr::V6(ip) => scope.ipv6 = Some(ip),
-            }
-            expires = expires.min(deadline);
-        }
-        if scope.ipv4.is_none() && scope.ipv6.is_none() {
-            return Ok(None);
-        }
-        Ok(Some((state.network(), scope, expires)))
+}
+#[cfg(any(target_os = "linux", windows))]
+fn member_proof_facts(
+    view: &crate::ManagementView,
+    floors: &bee_core::peering::authorization::PeeringAuthorizationFloor,
+    relation: PeeringRelationId,
+    node: bee_core::NodeId,
+    wall: u64,
+) -> Result<Option<(bee_core::NetworkId, MemberScope, u64)>> {
+    use std::net::IpAddr;
+    let state = &view.state;
+    let entry = state
+        .peering_relation(&relation.bytes())
+        .filter(|entry| {
+            entry.relation.active_at(wall) && entry.relation.id(state.network(), state.root()).ok() == Some(relation)
+        })
+        .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
+    let Some(member) = state.member(&node, wall).filter(|member| member.data) else {
+        return Ok(None);
+    };
+    let generation = entry.relation.generation;
+    let purposes = if member.relay {
+        &[RevocationPurpose::Access, RevocationPurpose::Relay][..]
+    } else {
+        &[RevocationPurpose::Access][..]
+    };
+    let version = floors
+        .minimum_version(relation, state.network(), generation, purposes)
+        .ok_or(Error::Rpc(RpcFailure::PeeringRevoked))?;
+    let mut scope = MemberScope {
+        generation,
+        version,
+        group: member.group.map(|g| g.get()),
+        relay: member.relay,
+        ipv4: None,
+        ipv6: None,
+    };
+    let mut expires = entry.relation.expires.min(member.expires);
+    // 治理预留优先于运行期租约，每个地址族至多选一个已验证的成员地址。
+    let mut addresses = [None; 2];
+    for claim in state
+        .iter_claims()
+        .filter(|c| c.node == node && c.valid_until > wall && c.kind != bee_core::management::AddressClaimKind::Guest)
+    {
+        addresses[usize::from(claim.address.is_ipv6())].get_or_insert((claim.address, claim.valid_until));
     }
-
+    if addresses.contains(&None)
+        && view.ready.load(std::sync::atomic::Ordering::Acquire)
+        && let Some(entries) = view.addresses.validated_member_entries_at(state, view.wall_at(None))
+    {
+        for entry in entries.into_iter().filter(|e| e.node == node && e.valid_until > wall) {
+            addresses[usize::from(entry.address.is_ipv6())].get_or_insert((entry.address, entry.valid_until));
+        }
+    }
+    for (address, deadline) in addresses.into_iter().flatten() {
+        match address {
+            IpAddr::V4(ip) => scope.ipv4 = Some(ip),
+            IpAddr::V6(ip) => scope.ipv6 = Some(ip),
+        }
+        expires = expires.min(deadline);
+    }
+    if scope.ipv4.is_none() && scope.ipv6.is_none() {
+        return Ok(None);
+    }
+    Ok(Some((state.network(), scope, expires)))
+}
+#[cfg(any(target_os = "linux", windows))]
+impl Node {
     /// 只在成员凭据需要更新时检查地址事实。租期延长不等于原根签名可以被本机延长。
     pub(super) fn refresh_member_proof(&mut self, relation: PeeringRelationId, wall: u64, now: u64) -> Result<()> {
         let current = self.peering_issuer_delegation(relation).filter(|d| d.expires > wall);
@@ -107,7 +235,17 @@ impl Node {
             // 由普通成员凭据申请路径处理初次申请。
             return Ok(());
         }
-        let Some((network, scope, expires)) = self.member_proof_facts(relation, self.id(), wall)? else {
+        let Some((network, scope, expires)) = member_proof_facts(
+            self.access_gate
+                .management_view
+                .as_ref()
+                .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?,
+            &self.peering.enforcement.floors,
+            relation,
+            self.id(),
+            wall,
+        )?
+        else {
             return Ok(());
         };
         if let Some(proof) = current

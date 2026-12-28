@@ -161,9 +161,7 @@ def provision_lab(bee, work):
             [
                 bee,
                 "network",
-                "member",
-                "add",
-                "--network",
+                "invite",
                 mesh,
                 "--public",
                 public[role],
@@ -182,7 +180,6 @@ def provision_lab(bee, work):
                 "network",
                 "member",
                 "refresh",
-                "--network",
                 mesh,
                 "--public",
                 public[role],
@@ -195,16 +192,13 @@ def provision_lab(bee, work):
         checked(
             [
                 bee,
-                "member",
                 "join",
-                "--package",
                 packages[role],
                 "--bind",
                 f'{ROLES[role]["outer"]}:{ROLES[role]["port"]}',
                 "--bootstrap",
                 packages[peer] / "member.tckt",
                 f'{ROLES[peer]["outer"]}:{ROLES[peer]["port"]}',
-                "--local-socket",
                 lab_src / role,
             ]
         )

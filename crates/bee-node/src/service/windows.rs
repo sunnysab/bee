@@ -2,6 +2,7 @@
 pub mod dns;
 #[path = "event.rs"]
 mod event;
+pub(crate) mod first_packet;
 pub use event::{NodeEvent, StoppedDetails};
 #[path = "bridge/flow.rs"]
 mod flow;

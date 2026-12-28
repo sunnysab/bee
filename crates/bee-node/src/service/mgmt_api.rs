@@ -1538,6 +1538,12 @@ impl Dispatcher {
         }
     }
 
+    pub(super) fn update_bind_interfaces(&mut self, names: &[Option<String>]) {
+        if let Some(reload) = &mut self.reload {
+            reload.update_bind_interfaces(names);
+        }
+    }
+
     pub async fn shutdown_reload(&mut self) -> Result<()> {
         match &mut self.reload {
             Some(reload) => reload.shutdown().await,

@@ -1,115 +1,121 @@
-use super::{Args, bad, client::Client};
-use crate::cli::error::CliError;
-use bee_node::management_rpc::hex;
-use serde_json::json;
-use std::path::Path;
+//! 跨网本地操作、离线签发和治理提案共用同一棵命令树。
+use super::{
+    bad,
+    client::Client,
+    peering_policy::{Policy, dht, hex, relation},
+};
+use crate::cli::endpoint::Connection;
+use anyhow::Context;
+use bee_core::peering::authorization::{MemberScope, PeeringIssuerDelegation, PeeringRelationId};
+use clap::{ArgMatches, Args, Command, FromArgMatches, Subcommand, ValueEnum};
+use std::{
+    fs::OpenOptions,
+    io::Write,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    path::PathBuf,
+};
 
-pub(super) fn install(
-    command: &str,
-    connection: crate::cli::endpoint::Connection,
-    args: &mut Args<'_>,
-) -> anyhow::Result<()> {
-    let path = Path::new(args.words.first().copied().ok_or_else(bad)?);
-    let bytes = super::read_bounded(
-        path,
-        if command == "install-issuer-delegation" {
-            bee_core::peering::authorization::ISSUER_DELEGATION_BYTES
-        } else {
-            bee_core::peering::authorization::PEERING_ACCESS_CREDENTIAL_MAX_BYTES
-        },
-    )?;
-    let key = args.take("--key");
-    args.finish()?;
-    let mut client = Client::connect(connection)?;
-    let result = match command {
-        "install-access-credential" => client.rpc.peering().install_access_credential(&bytes, key)?,
-        "install-revocation" => client.rpc.peering().install_revocation(&bytes, key)?,
-        "install-issuer-delegation" => client.rpc.peering().install_issuer_delegation(&bytes, key)?,
-        _ => return Err(bad().into()),
-    };
-    client.json = true;
-    client.output_mutation(&Client::value(&result)?)
+#[derive(Subcommand)]
+enum Operation {
+    /// 离线签发成员本人使用的 PID1 委托。
+    ///
+    /// 参数须来自已核验的治理状态或受信任导出；不验证成员、地址归属、关系或期限是否仍有效。安装前须核对。
+    SignMemberDelegation(Delegation),
+    #[command(flatten)]
+    Policy(Policy),
+    /// 安装原始 PAC1 访问凭据。
+    InstallAccessCredential(Install),
+    /// 安装原始 PRV1 撤销证明。
+    InstallRevocation(Install),
+    /// 安装原始 PID1 签发委托。
+    InstallIssuerDelegation(Install),
+    /// 登记跨网关系发现入口。
+    SetBootstrapEndpoint(Endpoint),
+    /// 移除跨网关系固定发现入口。
+    RemoveBootstrapEndpoint(Endpoint),
+    /// 登记隐私中继会合服务与本网会合密钥。
+    SetRendezvousEndpoint {
+        #[command(flatten)]
+        endpoint: Endpoint,
+        /// 32 字节原始会合密钥文件。
+        #[arg(long, value_name = "FILE")]
+        key_file: PathBuf,
+    },
+    /// 替换关系 DHT 的完整绑定；至少指定一族，两族索引不能相同，off 也适用。
+    SetDht(Dht),
+    /// 查看跨网关系、用途、材料、路径与缺失原因。
+    Status {
+        #[command(flatten)]
+        connection: Connection,
+        /// 只显示指定关系 ID。
+        #[arg(long,value_parser=relation,value_name="HEX")]
+        relation: Option<PeeringRelationId>,
+        /// 按目标地址投影首选路径。
+        #[arg(long, value_name = "IP")]
+        target: Option<IpAddr>,
+    },
 }
-
-pub(super) fn set_bootstrap_endpoint(
-    connection: crate::cli::endpoint::Connection,
-    args: &mut Args<'_>,
-) -> anyhow::Result<()> {
-    let relation =
-        crate::cli::decode(args.get("--relation")?).map_err(|error| CliError::invalid_input(super::BAD, error))?;
-    let socket = super::number::<u64>(args.get("--bind-socket")?)?;
-    let endpoint = args.get("--endpoint")?.parse().map_err(|_| bad())?;
-    let key = args.take("--key");
-    args.finish()?;
-    let mut client = Client::connect(connection)?;
-    let result = client
-        .rpc
-        .peering()
-        .set_bootstrap_endpoint(relation, socket, endpoint, key)?;
-    client.json = true;
-    client.output_mutation(&Client::value(&result)?)
+#[derive(Args)]
+struct Mutation {
+    #[command(flatten)]
+    connection: Connection,
+    /// 请求幂等键。
+    #[arg(long, allow_hyphen_values = true)]
+    key: Option<String>,
 }
-
-pub(super) fn remove_bootstrap_endpoint(
-    connection: crate::cli::endpoint::Connection,
-    args: &mut Args<'_>,
-) -> anyhow::Result<()> {
-    let relation =
-        crate::cli::decode(args.get("--relation")?).map_err(|error| CliError::invalid_input(super::BAD, error))?;
-    let socket = super::number::<u64>(args.get("--bind-socket")?)?;
-    let endpoint = args.get("--endpoint")?.parse().map_err(|_| bad())?;
-    let key = args.take("--key");
-    args.finish()?;
-    let mut client = Client::connect(connection)?;
-    let result = client
-        .rpc
-        .peering()
-        .remove_bootstrap_endpoint(relation, socket, endpoint, key)?;
-    client.json = true;
-    client.output_mutation(&Client::value(&result)?)
+#[derive(Args)]
+struct Install {
+    #[command(flatten)]
+    write: Mutation,
+    file: PathBuf,
 }
-
-pub(super) fn set_dht(connection: crate::cli::endpoint::Connection, args: &mut Args<'_>) -> anyhow::Result<()> {
-    let relation =
-        crate::cli::decode(args.get("--relation")?).map_err(|error| CliError::invalid_input(super::BAD, error))?;
-    let ipv4_socket = args.take("--ipv4-socket").map(super::number::<u64>).transpose()?;
-    let ipv6_socket = args.take("--ipv6-socket").map(super::number::<u64>).transpose()?;
-    if ipv4_socket == ipv6_socket {
-        return Err(bad().into());
-    }
-    let mode = match args.get("--mode")? {
-        "off" => bee::DhtMode::Off,
-        "lookup" => bee::DhtMode::Lookup,
-        "announce" => bee::DhtMode::Announce,
-        _ => return Err(bad().into()),
-    };
-    let key_file = args.take("--key-file").map(Path::new);
-    let key_generation = args.take("--key-generation").map(super::number::<u64>).transpose()?;
-    if key_generation == Some(0) && mode != bee::DhtMode::Off {
-        return Err(bad().into());
-    }
-    let bootstrap = args.values("--bootstrap");
-    if bootstrap.len() > 8 || bootstrap.iter().any(|entry| !dht_bootstrap(entry)) {
-        return Err(bad().into());
-    }
-    let bootstrap: Vec<String> = bootstrap.into_iter().map(str::to_owned).collect();
-    let key = args.take("--key");
-    args.finish()?;
-    let mut client = Client::connect(connection)?;
-    let result = client.rpc.peering().set_dht(
-        relation,
-        ipv4_socket,
-        ipv6_socket,
-        mode,
-        key_file,
-        key_generation,
-        &bootstrap,
-        key,
-    )?;
-    client.json = true;
-    client.output_mutation(&Client::value(&result)?)
+fn socket_addr(s: &str) -> super::Result<SocketAddr> {
+    s.parse::<SocketAddr>()
+        .ok()
+        .filter(|addr| addr.port() != 0)
+        .ok_or_else(bad)
 }
-
+#[derive(Args)]
+#[group(id = "PeeringEndpoint")]
+struct Endpoint {
+    #[command(flatten)]
+    write: Mutation,
+    #[arg(long,value_parser=relation,value_name="HEX")]
+    relation: PeeringRelationId,
+    /// 本机 UDP 绑定索引。
+    #[arg(long, value_name = "N")]
+    bind_socket: u64,
+    /// IP:port，IPv6 使用 [地址]:port。
+    #[arg(long,value_parser=socket_addr,value_name="ADDR")]
+    endpoint: SocketAddr,
+}
+#[derive(Args)]
+struct Dht {
+    #[command(flatten)]
+    write: Mutation,
+    #[arg(long,value_parser=relation,value_name="HEX")]
+    relation: PeeringRelationId,
+    /// 本机 IPv4 UDP 绑定索引。
+    #[arg(long, required_unless_present = "ipv6_socket")]
+    ipv4_socket: Option<u64>,
+    /// 本机 IPv6 UDP 绑定索引。
+    #[arg(long)]
+    ipv6_socket: Option<u64>,
+    #[arg(long,value_parser=dht,value_name="off|lookup|announce")]
+    mode: bee::DhtMode,
+    /// 32 字节原始关系发现密钥文件。
+    #[arg(long, value_name = "FILE")]
+    key_file: Option<PathBuf>,
+    /// 关系发现密钥代次。
+    #[arg(long)]
+    key_generation: Option<u64>,
+    /// DHT 引导路由器 host:port，最多八个。
+    #[arg(long,value_name="ADDR",value_parser=bootstrap)]
+    bootstrap: Vec<String>,
+}
+fn bootstrap(s: &str) -> super::Result<String> {
+    dht_bootstrap(s).then(|| s.to_owned()).ok_or_else(bad)
+}
 fn dht_bootstrap(entry: &str) -> bool {
     if let Ok(addr) = entry.parse::<std::net::SocketAddrV6>() {
         return addr.port() != 0 && addr.scope_id() == 0 && addr.ip().to_ipv4_mapped().is_none();
@@ -127,130 +133,244 @@ fn dht_bootstrap(entry: &str) -> bool {
         && port.parse::<u16>().is_ok_and(|port| port != 0)
 }
 
-pub(super) fn set_rendezvous_endpoint(
-    connection: crate::cli::endpoint::Connection,
-    args: &mut Args<'_>,
-) -> anyhow::Result<()> {
-    let relation =
-        crate::cli::decode(args.get("--relation")?).map_err(|error| CliError::invalid_input(super::BAD, error))?;
-    let socket = super::number::<u64>(args.get("--bind-socket")?)?;
-    let endpoint = args.get("--endpoint")?.parse().map_err(|_| bad())?;
-    let key = super::read_bounded(Path::new(args.get("--key-file")?), 32)?;
-    let key: [u8; 32] = key.try_into().map_err(|_| bad())?;
-    let idempotency = args.take("--key");
-    args.finish()?;
-    let mut client = Client::connect(connection)?;
-    let result = client
-        .rpc
-        .peering()
-        .set_rendezvous_endpoint(relation, socket, endpoint, key, idempotency)?;
-    client.json = true;
-    client.output_mutation(&Client::value(&result)?)
+#[derive(Clone, Copy, ValueEnum)]
+enum Role {
+    Data,
+    DataRelay,
 }
-
-/// 读取节点状态中的统一跨网事实，按关系过滤并显示缺失原因。
-pub(super) fn status(connection: crate::cli::endpoint::Connection, args: &mut Args<'_>) -> anyhow::Result<()> {
-    let relation = args
-        .take("--relation")
-        .map(|value| {
-            let bytes: [u8; 32] = crate::cli::decode(value).map_err(|_| bad())?;
-            Ok::<_, CliError>(hex(&bytes))
-        })
-        .transpose()?;
-    let target = args
-        .take("--target")
-        .map(|value| value.parse::<std::net::IpAddr>().map_err(|_| bad()))
-        .transpose()?;
-    let json = connection.json;
-    let client = connection.connect()?;
-    args.finish()?;
-    let status = client.status_at(target)?;
-    let peering = status.peering.as_ref();
-    let mut relations = peering
-        .map(|value| serde_json::to_value(&value.relations).map_err(|_| CliError::bad_response()))
-        .transpose()?
-        .and_then(|value| value.as_array().cloned())
-        .unwrap_or_default();
-    if let Some(relation) = relation {
-        relations.retain(|entry| entry.get("relation").and_then(serde_json::Value::as_str) == Some(relation.as_str()));
+#[derive(Clone)]
+struct Nullable<T>(Option<T>);
+fn nullable<T: std::str::FromStr>(s: &str) -> super::Result<Nullable<T>> {
+    if s == "none" {
+        Ok(Nullable(None))
+    } else {
+        s.parse().map(|value| Nullable(Some(value))).map_err(|_| bad())
     }
-    let configured = peering.is_some_and(|value| value.configured);
-    let value = json!({"configured": configured, "relations": relations});
+}
+#[derive(Args)]
+struct Delegation {
+    /// 本网络当前治理根身份文件。
+    #[arg(long, value_name = "FILE")]
+    root: PathBuf,
+    #[arg(long,value_parser=hex::<6>,value_name="HEX")]
+    network: bee_core::NetworkId,
+    #[arg(long,value_parser=relation,value_name="HEX")]
+    relation: PeeringRelationId,
+    #[arg(long,value_parser=hex::<32>,value_name="HEX")]
+    member_public: [u8; 32],
+    /// 跨网关系代次。
+    #[arg(long,value_parser=clap::value_parser!(u64).range(1..))]
+    generation: u64,
+    /// 根认证的证明版本，须高于相应已撤销水位。
+    #[arg(long,value_parser=clap::value_parser!(u64).range(1..))]
+    version: u64,
+    #[arg(long,value_parser=nullable::<u32>,required=true,value_name="N|none")]
+    group: Nullable<u32>,
+    #[arg(long, value_enum)]
+    role: Role,
+    #[arg(long,value_parser=nullable::<Ipv4Addr>,required=true,value_name="IP|none")]
+    ipv4: Nullable<Ipv4Addr>,
+    #[arg(long,value_parser=nullable::<Ipv6Addr>,required=true,value_name="IP|none")]
+    ipv6: Nullable<Ipv6Addr>,
+    #[arg(long, value_name = "UNIX_SECONDS")]
+    not_before: u64,
+    #[arg(long, value_name = "UNIX_SECONDS")]
+    expires: u64,
+    /// 新建 PID1 公有证明文件，不覆盖已有文件。
+    #[arg(long, value_name = "FILE")]
+    output: PathBuf,
+}
+impl Delegation {
+    fn sign(self) -> anyhow::Result<()> {
+        let Self {
+            network,
+            relation,
+            member_public: issuer,
+            generation,
+            version,
+            not_before,
+            expires,
+            ..
+        } = self;
+        let scope = MemberScope {
+            generation,
+            version,
+            group: self.group.0,
+            relay: matches!(self.role, Role::DataRelay),
+            ipv4: self.ipv4.0,
+            ipv6: self.ipv6.0,
+        };
+        if scope.ipv4.is_none() && scope.ipv6.is_none() || not_before >= expires {
+            return Err(bad().into());
+        }
+        let root = bee_local_config::identity::load(&self.root).context("无法加载治理根身份")?;
+        let delegation =
+            PeeringIssuerDelegation::sign_member(&root, network, relation, issuer, scope, not_before, expires)
+                .context("无法签发成员委托")?;
+        let path = self.output;
+        let mut output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .context("无法新建证明文件，现有文件不会被覆盖")?;
+        output
+            .write_all(&delegation.encode())
+            .context("证明文件写入失败，输出文件可能不完整")?;
+        output.sync_all().context("证明文件同步失败，输出文件状态不确定")?;
+        Ok(())
+    }
+}
+pub(in crate::cli) fn command() -> Command {
+    Operation::augment_subcommands(
+        Command::new("peering")
+            .about("管理跨网关系、策略与互联材料")
+            .subcommand_required(true),
+    )
+}
+pub(in crate::cli) fn run(matches: &ArgMatches) -> anyhow::Result<()> {
+    use Operation::*;
+    match Operation::from_arg_matches(matches)? {
+        SignMemberDelegation(v) => v.sign(),
+        Policy(v) => v.run(),
+        InstallAccessCredential(v) => v.install(Material::Credential),
+        InstallRevocation(v) => v.install(Material::Revocation),
+        InstallIssuerDelegation(v) => v.install(Material::Delegation),
+        SetBootstrapEndpoint(v) => v.bootstrap(false),
+        RemoveBootstrapEndpoint(v) => v.bootstrap(true),
+        SetRendezvousEndpoint { endpoint: v, key_file } => {
+            let key = super::read_bounded(&key_file, 32)?.try_into().map_err(|_| bad())?;
+            let (client, id) = v.write.connect()?;
+            let result = client.rpc.peering().set_rendezvous_endpoint(
+                v.relation.bytes(),
+                v.bind_socket,
+                v.endpoint,
+                key,
+                id.as_deref(),
+            )?;
+            client.output_mutation(&Client::value(&result)?)
+        }
+        SetDht(v) => {
+            if v.ipv4_socket == v.ipv6_socket
+                || (v.key_generation == Some(0) && v.mode != bee::DhtMode::Off)
+                || v.bootstrap.len() > 8
+            {
+                return Err(bad().into());
+            }
+            let (client, key) = v.write.connect()?;
+            let result = client.rpc.peering().set_dht(
+                v.relation.bytes(),
+                v.ipv4_socket,
+                v.ipv6_socket,
+                v.mode,
+                v.key_file.as_deref(),
+                v.key_generation,
+                &v.bootstrap,
+                key.as_deref(),
+            )?;
+            client.output_settings(&result, result.durable == Some(true))
+        }
+        Status {
+            connection,
+            relation,
+            target,
+        } => status(connection, relation, target),
+    }
+}
+impl Mutation {
+    fn connect(self) -> super::Result<(Client, Option<String>)> {
+        let mut client = Client::connect(self.connection)?;
+        client.json = true;
+        Ok((client, self.key))
+    }
+}
+enum Material {
+    Credential,
+    Revocation,
+    Delegation,
+}
+impl Install {
+    fn install(self, kind: Material) -> anyhow::Result<()> {
+        use bee_core::peering::authorization::{ISSUER_DELEGATION_BYTES, PEERING_ACCESS_CREDENTIAL_MAX_BYTES};
+        let limit = match kind {
+            Material::Delegation => ISSUER_DELEGATION_BYTES,
+            _ => PEERING_ACCESS_CREDENTIAL_MAX_BYTES,
+        };
+        let bytes = super::read_bounded(&self.file, limit)?;
+        let (client, key) = self.write.connect()?;
+        let rpc = client.rpc.peering();
+        let result = match kind {
+            Material::Delegation => rpc.install_issuer_delegation(&bytes, key.as_deref())?,
+            Material::Credential => rpc.install_access_credential(&bytes, key.as_deref())?,
+            Material::Revocation => rpc.install_revocation(&bytes, key.as_deref())?,
+        };
+        client.output_mutation(&Client::value(&result)?)
+    }
+}
+impl Endpoint {
+    fn bootstrap(self, remove: bool) -> anyhow::Result<()> {
+        let (client, key) = self.write.connect()?;
+        let rpc = client.rpc.peering();
+        let result = if remove {
+            rpc.remove_bootstrap_endpoint(self.relation.bytes(), self.bind_socket, self.endpoint, key.as_deref())?
+        } else {
+            rpc.set_bootstrap_endpoint(self.relation.bytes(), self.bind_socket, self.endpoint, key.as_deref())?
+        };
+        client.output_settings(&result, result.durable == Some(true))
+    }
+}
+fn status(connection: Connection, relation: Option<PeeringRelationId>, target: Option<IpAddr>) -> anyhow::Result<()> {
+    let json = connection.json;
+    let status = connection.connect()?.status_at(target)?;
+    let configured = status.peering.as_ref().is_some_and(|p| p.configured);
+    let mut relations = status.peering.map(|p| p.relations).unwrap_or_default();
+    if let Some(id) = relation {
+        let hex = bee_core::encoding::hex(&id.bytes());
+        relations.retain(|entry| entry.relation == hex);
+    }
     if json {
-        crate::cli::output::write(&value, true)?;
+        crate::cli::output::write(
+            &serde_json::json!({"configured":configured,"relations":relations}),
+            true,
+        )?;
         return Ok(());
     }
     let mut out = std::io::stdout().lock();
-    use std::io::Write;
     if relations.is_empty() {
         writeln!(out, "跨网关系  无")?;
-        return Ok(());
     }
-    for relation in &relations {
-        let get = |key: &str| relation.get(key);
-        let text = |key: &str| get(key).and_then(serde_json::Value::as_str).unwrap_or("-");
-        let purpose = |key: &str| {
-            get(key)
-                .and_then(|value| value.get("state"))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("-")
-        };
-        let number = |key: &str| get(key).and_then(serde_json::Value::as_u64).unwrap_or(0);
-        let flag = |key: &str| get(key).and_then(serde_json::Value::as_bool).unwrap_or(false);
+    for r in relations {
         writeln!(
             out,
             "跨网关系  {} 活跃={} 已选路径={} 已转发={}帧/{} 目标交付={}",
-            text("relation"),
-            if flag("active") { "是" } else { "否" },
-            if flag("selected_path") { "是" } else { "否" },
-            number("forwarded_frames"),
-            number("forwarded_bytes"),
-            get("target_delivered")
-                .and_then(serde_json::Value::as_u64)
-                .map_or_else(|| "未知".to_owned(), |value| value.to_string()),
+            r.relation,
+            if r.active { "是" } else { "否" },
+            if r.selected_path { "是" } else { "否" },
+            r.forwarded_frames,
+            r.forwarded_bytes,
+            r.target_delivered.map_or_else(|| "未知".to_owned(), |v| v.to_string())
         )?;
         writeln!(
             out,
             "  用途  发现={} 访问={} 中继={} 资源={}",
-            purpose("discovery"),
-            purpose("access"),
-            purpose("relay"),
-            purpose("resources"),
+            r.discovery.state, r.access.state, r.relay.state, r.resources.state
         )?;
         writeln!(
             out,
             "  材料  本网成员凭据={} 对端访问凭据={} 目录={} 远端成员={} 候选={}",
-            if flag("local_member_credential") { "有" } else { "无" },
-            number("peer_access_credentials"),
-            if flag("has_directory") { "有" } else { "无" },
-            number("remote_members"),
-            number("peer_candidates"),
+            if r.local_member_credential { "有" } else { "无" },
+            r.peer_access_credentials,
+            if r.has_directory { "有" } else { "无" },
+            r.remote_members,
+            r.peer_candidates
         )?;
-        if let Some(dht) = get("dht") {
-            let dht = serde_json::from_value(dht.clone()).map_err(|_| CliError::bad_response())?;
-            crate::inspect::show_relation_dht(&dht, "  ", &mut out)?;
-        }
+        crate::inspect::show_relation_dht(&r.dht, "  ", &mut out)?;
         writeln!(
             out,
             "  路径  关系会话={} 隐私会话={} 转发路由={} 就绪路径={} 活跃流={}",
-            number("relation_sessions"),
-            number("privacy_member_sessions"),
-            number("forward_routes"),
-            number("ready_paths"),
-            number("active_flows"),
+            r.relation_sessions, r.privacy_member_sessions, r.forward_routes, r.ready_paths, r.active_flows
         )?;
-        let missing = get("missing")
-            .and_then(serde_json::Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(",")
-            })
-            .unwrap_or_default();
-        if !missing.is_empty() {
-            writeln!(out, "  缺失  {missing}")?;
+        if !r.missing.is_empty() {
+            writeln!(out, "  缺失  {}", r.missing.join(","))?;
         }
     }
     Ok(())

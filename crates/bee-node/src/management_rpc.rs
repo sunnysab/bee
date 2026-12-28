@@ -49,11 +49,16 @@ pub use records::{
 };
 
 /// 本机跨网材料安装结果；撤销安装时报告水位是否推进。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeeringMaterialAccepted {
     pub accepted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changed: Option<bool>,
+    /// 仅在本机设置操作上报告是否已确认保存。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub durable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub save_error: Option<String>,
 }
 
 const BAD: Error = Error::Rpc(RpcFailure::InvalidArgument);

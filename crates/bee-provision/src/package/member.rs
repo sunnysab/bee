@@ -20,6 +20,7 @@ fn text(path: &Path) -> Result<&str> {
 
 /// 已安装的成员配置和票据。入网操作不会启动节点。
 pub struct MemberInstallation {
+    pub root: [u8; 32],
     pub node_id: bee_core::NodeId,
     pub network_id: bee_core::NetworkId,
     pub address: Option<std::net::IpAddr>,
@@ -39,6 +40,10 @@ pub struct JoinOptions<'a> {
     pub package: &'a Path,
     pub directory: &'a Path,
     pub config_output: Option<&'a Path>,
+    pub expected_root: Option<[u8; 32]>,
+    pub expected_network: Option<bee_core::NetworkId>,
+    #[cfg(target_os = "linux")]
+    pub host_config: Option<&'a Path>,
     /// 按声明顺序配置本地监听。空列表使用设备平台的默认设置。
     pub binds: &'a [&'a str],
     /// 同一票据路径的多个候选合并为一个引导节点。
@@ -58,6 +63,10 @@ impl<'a> JoinOptions<'a> {
             package,
             directory,
             config_output: None,
+            expected_root: None,
+            expected_network: None,
+            #[cfg(target_os = "linux")]
+            host_config: None,
             binds: &[],
             bootstraps: &[],
             #[cfg(target_os = "linux")]
@@ -65,6 +74,19 @@ impl<'a> JoinOptions<'a> {
         }
     }
 
+    /// 对照设备操作者独立取得的信任依据。
+    pub fn check_trust(&self, verified: &VerifiedPackage) -> Result<()> {
+        if self.expected_root.is_some_and(|root| root != verified.root) {
+            return Err(Error::Rpc(RpcFailure::JoinGovernanceRootMismatch));
+        }
+        if self
+            .expected_network
+            .is_some_and(|network| network != verified.network_id)
+        {
+            return Err(Error::ManagementState(bee_core::ManagementStateError::NetworkMismatch));
+        }
+        Ok(())
+    }
     fn apply(
         &self,
         doc: &mut toml_edit::DocumentMut,
@@ -76,11 +98,18 @@ impl<'a> JoinOptions<'a> {
         for bind in &binds {
             addresses.push(bind.as_str());
         }
-        doc["bind"] = value(addresses);
+        if !addresses.is_empty() {
+            doc["bind"] = value(addresses);
+        }
         // 先合并同一入口的双栈地址，再一次性校验和导入票据。
         let mut groups: Vec<(&Path, toml_edit::Array)> = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
-        for &(ticket, endpoint) in self.bootstraps {
+        let bundled = self.package.join("bootstrap.tckt");
+        let fallback = verified
+            .bootstrap
+            .filter(|_| self.bootstraps.is_empty())
+            .map(|endpoint| (bundled.as_path(), endpoint));
+        for (ticket, endpoint) in self.bootstraps.iter().copied().chain(fallback) {
             if !ticket.is_absolute() || ticket.to_str().is_none() {
                 return Err(Error::Rpc(RpcFailure::BadOnboardingPath));
             }
@@ -132,7 +161,9 @@ impl<'a> JoinOptions<'a> {
             peer.insert("endpoints", endpoints.into());
             peers.push(peer);
         }
-        doc["bootstraps"] = value(peers);
+        if cfg!(windows) || !peers.is_empty() {
+            doc["bootstraps"] = value(peers);
+        }
         Ok(tickets)
     }
 }
@@ -150,18 +181,46 @@ pub fn join(options: JoinOptions<'_>) -> Result<MemberInstallation> {
     let ticket_path = directory.join(platform::TICKET);
     let materials = verify::verify_with_identity(options.package, &device)?;
     let verified = &materials.summary;
+    options.check_trust(verified)?;
     let mut doc = toml_edit::DocumentMut::new();
-    doc["identity_file"] = value(text(&identity_path)?);
+    #[cfg(target_os = "linux")]
+    if let Some(host) = options.host_config {
+        if !host.is_absolute() || !host.is_file() {
+            return Err(Error::Rpc(RpcFailure::BadOnboardingPath));
+        }
+        doc["host_config"] = value(text(host)?);
+    }
+    let socket = platform::control_socket(&options, &directory, verified)?;
+    #[cfg(target_os = "linux")]
+    let defaults = bee_local_config::network_registry::MemberPaths::for_config(&config_path)?;
+    #[cfg(target_os = "linux")]
+    let (local_files, local_socket) = (
+        defaults.identity_file == identity_path
+            && defaults.ticket_file == ticket_path
+            && defaults.state_dir == state_path,
+        defaults.control_socket == Path::new(&socket),
+    );
+    #[cfg(windows)]
+    let (local_files, local_socket) = (false, false);
+    if !local_files {
+        doc["identity_file"] = value(text(&identity_path)?);
+        doc["ticket_file"] = value(text(&ticket_path)?);
+        doc["state_dir"] = value(text(&state_path)?);
+    }
+    if !local_socket {
+        doc["control_socket"] = value(socket);
+    }
     let mut roots = toml_edit::Array::new();
     roots.push(hex(&verified.root));
     doc["roots"] = value(roots);
-    doc["ticket_file"] = value(text(&ticket_path)?);
-    doc["state_dir"] = value(text(&state_path)?);
-    doc["control_socket"] = value(platform::control_socket(&options, &directory, verified)?);
+
     doc["initialize"] = value(platform::INITIALIZE);
     let bootstraps = options.apply(&mut doc, verified, &state_path)?;
     doc["management"] = toml_edit::Item::Table(toml_edit::Table::new());
-    doc["management"]["state_file"] = value(text(&state_path.join("management.state"))?);
+    #[cfg(windows)]
+    {
+        doc["management"]["state_file"] = value(text(&state_path.join("management.state"))?);
+    }
     doc["management"]["root"] = value(hex(&verified.root));
     doc["management"]["epoch"] =
         value(i64::try_from(verified.epoch).map_err(|_| Error::Rpc(RpcFailure::JoinConfigInvalid))?);
@@ -172,6 +231,7 @@ pub fn join(options: JoinOptions<'_>) -> Result<MemberInstallation> {
         return Err(Error::Rpc(RpcFailure::JoinConfigInvalid));
     }
     let installed = MemberInstallation {
+        root: verified.root,
         node_id: device.id(),
         network_id: verified.network_id,
         address: verified.address,

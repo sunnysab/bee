@@ -664,13 +664,12 @@ impl Plane {
     }
     fn receive(
         &mut self,
-        #[cfg_attr(windows, allow(unused_variables))] node: &mut Node,
         peer: NodeId,
         bytes: &[u8],
         peers: &[NodeId],
         wall: u64,
         now: u64,
-    ) -> Result<()> {
+    ) -> Result<Option<Message>> {
         if !self.input.take(1, now) {
             return Err(Error::Rpc(RpcFailure::RateLimited));
         }
@@ -682,35 +681,11 @@ impl Plane {
         if packet.epoch != self.state.epoch() {
             return Err(Error::ManagementState(bee_core::ManagementStateError::EpochMismatch));
         }
-        match packet.message {
-            Message::PeeringServiceRequest { request_id, request } => {
-                let parsed = bee_core::peering::service::PeeringServiceRequest::decode(&request)?;
-                if parsed.requester != peer {
-                    return Err(Error::Rpc(RpcFailure::NotAuthorized));
-                }
-                if self.outgoing.len() >= QUEUE {
-                    return Err(Error::Rpc(RpcFailure::ManagementQueueFull));
-                }
-                let held = self.signer.take();
-                node.management_signer_override = held;
-                let answered = node.answer_peering_service_request(peer, &parsed, wall);
-                self.signer = node.management_signer_override.take();
-                let response = answered?;
-                let packet = self.packet(Message::PeeringServiceResponse {
-                    request_id,
-                    response: response.encode()?,
-                })?;
-                self.queue(peer, packet);
-                return Ok(());
-            }
-            Message::PeeringServiceResponse { request_id, response } => {
-                let held = self.signer.take();
-                node.management_signer_override = held;
-                let received = node.receive_peering_service_response(peer, request_id, &response, wall, now);
-                self.signer = node.management_signer_override.take();
-                return received;
-            }
-            _ => {}
+        if matches!(
+            packet.message,
+            Message::PeeringServiceRequest { .. } | Message::PeeringServiceResponse { .. }
+        ) {
+            return Ok(Some(packet.message));
         }
         if let Message::AddressClaim(bytes) = packet.message {
             let claim = AddressClaim::decode(&bytes)?;
@@ -729,16 +704,17 @@ impl Plane {
                     })?;
                     self.announcements.push(claim);
                 }
-                return Ok(());
+                return Ok(None);
             }
             if self.claims.len() >= 64 || self.claims.iter().filter(|(source, _)| *source == peer).count() >= 8 {
                 return Err(Error::Rpc(RpcFailure::ManagementQueueFull));
             }
             self.claims.push_back((peer, claim));
-            return Ok(());
+            return Ok(None);
         }
         let effects = self.sync.receive(peer, bytes, &self.state, wall, now, !self.busy)?;
-        self.effects(effects, peers, wall)
+        self.effects(effects, peers, wall)?;
+        Ok(None)
     }
     // Claims received while the writer was busy must reach arbitration before an
     // otherwise durable but potentially contested ordinary address view is republished.
@@ -1866,9 +1842,7 @@ impl Node {
 
     /// Last durable facts for diagnostics; use authorized_config for enforcing current access.
     pub(crate) fn management_signer(&self) -> Option<&Identity> {
-        self.management_signer_override
-            .as_ref()
-            .or_else(|| self.management_plane.as_ref().and_then(|plane| plane.signer.as_ref()))
+        self.management_plane.as_ref().and_then(|plane| plane.signer.as_ref())
     }
 
     pub fn management_state(&self) -> Option<&State> {
@@ -2086,16 +2060,100 @@ impl Node {
             self.revalidate_kernel_endpoints(now);
         }
     }
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn answer_service_for_test(
+        &mut self,
+        peer: NodeId,
+        request: &bee_core::peering::service::PeeringServiceRequest,
+        wall: u64,
+    ) -> Result<bee_core::peering::service::PeeringServiceResponse> {
+        let view = self
+            .access_gate
+            .management_view
+            .as_ref()
+            .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
+        let issuer = Node::service_issuer(
+            self.management_plane.as_ref().and_then(|plane| plane.signer.as_ref()),
+            &self.identity,
+            request.relation,
+            view,
+            wall,
+        );
+        let generations = self.peering_endpoint_generations();
+        self.peering
+            .enforcement
+            .answer_peering_service_request(issuer, &generations, peer, request, wall)
+    }
+
     pub(crate) fn receive_management(&mut self, peer: NodeId, bytes: &[u8], wall: u64, now: u64) -> Result<()> {
         let peers = self.management_peers(wall, now);
         let mut plane = self
             .management_plane
             .take()
             .ok_or(Error::Governance(GovernanceError::NotEnabled))?;
-        let result = plane.receive(self, peer, bytes, &peers, wall, now);
+        let result = plane.receive(peer, bytes, &peers, wall, now);
         self.publish_management_view(&plane, wall, now);
+        // 先归还管理面，再传播错误或调度安装和发包。
+        let effect = result.and_then(|message| match message {
+            Some(Message::PeeringServiceRequest { request_id, request }) => {
+                let parsed = bee_core::peering::service::PeeringServiceRequest::decode(&request)?;
+                if parsed.requester != peer {
+                    return Err(Error::Rpc(RpcFailure::NotAuthorized));
+                }
+                if plane.outgoing.len() >= QUEUE {
+                    return Err(Error::Rpc(RpcFailure::ManagementQueueFull));
+                }
+                let view = self
+                    .access_gate
+                    .management_view
+                    .as_ref()
+                    .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
+                let issuer = Self::service_issuer(plane.signer.as_ref(), &self.identity, parsed.relation, view, wall);
+                let generations = match parsed.kind {
+                    bee_core::peering::service::PeeringServiceKind::MemberCredential
+                    | bee_core::peering::service::PeeringServiceKind::DirectoryQuery => {
+                        self.peering_endpoint_generations()
+                    }
+                    _ => Vec::new(),
+                };
+                let response = self.peering.enforcement.answer_peering_service_request(
+                    issuer,
+                    &generations,
+                    peer,
+                    &parsed,
+                    wall,
+                )?;
+                let packet = plane.packet(Message::PeeringServiceResponse {
+                    request_id,
+                    response: response.encode()?,
+                })?;
+                plane.queue(peer, packet);
+                Ok(None)
+            }
+            Some(Message::PeeringServiceResponse { request_id, response }) => {
+                let local = self.id();
+                let enforcement = &mut self.peering.enforcement;
+                enforcement
+                    .service
+                    .receive_peering_service_response(request_id, &response, wall)?
+                    .map(|matched| {
+                        matched.validate(
+                            &plane.state,
+                            local,
+                            &enforcement.floors,
+                            &enforcement.issuer_delegations,
+                            wall,
+                        )
+                    })
+                    .transpose()
+            }
+            _ => Ok(None),
+        });
         self.management_plane = Some(plane);
-        result
+        if let Some(effect) = effect? {
+            effect.apply(self, wall, now)?;
+        }
+        Ok(())
     }
     pub(crate) fn management_tick(&mut self, wall: u64, now: u64) -> Result<()> {
         self.clock_wall = wall;

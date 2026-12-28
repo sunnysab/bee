@@ -76,16 +76,16 @@ def experiment(bee, work, workers):
         key = identity["public"]
         node_ids.append(identity["node"])
         public.append(key)
-        run(bee, "network", "member", "add", "--network", network, "--public", key,
+        run(bee, "network", "invite", network, "--public", key,
             "--address", inner(i), "--out", work / f"issue{i}")
 
     for i in MEMBERS:
         package = work / f"package{i}"
-        run(bee, "network", "member", "refresh", "--network", network,
+        run(bee, "network", "member", "refresh", network,
             "--public", public[i], "--out", package)
         bootstrap = ["--bootstrap", devices[0] / "member.tckt", outer(0) + ":51820"] if i else []
-        run(bee, "member", "join", "--package", package, "--bind", outer(i) + ":51820",
-            *bootstrap, "--local-socket", devices[i])
+        run(bee, "join", package, "--bind", outer(i) + ":51820",
+            *bootstrap, devices[i])
         host = devices[i] / "host.toml"
         run(bee, "member", "host-config", "--tun-name", "bee", "--prefix", PREFIX, host)
         config = devices[i] / "member.toml"

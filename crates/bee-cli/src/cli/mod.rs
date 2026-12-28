@@ -29,6 +29,8 @@ mod peering;
 #[cfg(windows)]
 mod service;
 #[cfg(any(target_os = "linux", windows))]
+mod status;
+#[cfg(any(target_os = "linux", windows))]
 mod ticket;
 #[cfg(target_os = "linux")]
 mod tools;
@@ -56,6 +58,12 @@ struct Cli {
 
 #[derive(clap::Subcommand)]
 enum Command {
+    #[cfg(any(target_os = "linux", windows))]
+    Join(member::Join),
+    #[cfg(any(target_os = "linux", windows))]
+    Up(member::Up),
+    #[cfg(any(target_os = "linux", windows))]
+    Status(status::Status),
     /// 管理成员、运行节点和查看连接
     #[cfg(any(target_os = "linux", windows))]
     #[command(subcommand)]
@@ -127,6 +135,17 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
         Some(Command::Doctor(options)) => doctor::run(options),
         #[cfg(target_os = "linux")]
         Some(Command::Guest(command)) => guest::run(command),
+        #[cfg(any(target_os = "linux", windows))]
+        Some(Command::Join(options)) => output::report_with(
+            "ONBOARDING_FAILED",
+            options.json,
+            options.install(),
+            Some(diagnostic::Context::Join(diagnostic::JoinMode::Package)),
+        ),
+        #[cfg(any(target_os = "linux", windows))]
+        Some(Command::Up(options)) => options.execute(),
+        #[cfg(any(target_os = "linux", windows))]
+        Some(Command::Status(options)) => status::run(options),
         #[cfg(any(target_os = "linux", windows))]
         Some(Command::Member(command)) => member::run(command),
         #[cfg(windows)]

@@ -132,7 +132,8 @@ fn help_lists_only_immediate_commands() {
         (
             &[][..],
             &[
-                "member", "guest", "network", "identity", "ticket", "peering", "admin", "tools", "version", "doctor",
+                "join", "up", "status", "member", "guest", "network", "identity", "ticket", "peering", "admin",
+                "tools", "version", "doctor",
             ][..],
         ),
         (
@@ -154,18 +155,26 @@ fn help_lists_only_immediate_commands() {
         ),
         (&["member", "rejoin"], &["begin", "issue"]),
         (&["guest"], &["run", "key-create"]),
-        (&["network"], &["create", "profile", "member"]),
+        (&["network"], &["create", "invite", "profile", "member"]),
         (&["identity"], &["create", "show"]),
         (&["ticket"], &["issue"]),
         (
             &["peering"],
             &[
+                "sign-member-delegation",
                 "put-relation",
                 "put-discovery",
                 "put-access",
                 "remove-access",
                 "put-relay-policy",
                 "put-resources",
+                "install-access-credential",
+                "install-revocation",
+                "install-issuer-delegation",
+                "set-bootstrap-endpoint",
+                "remove-bootstrap-endpoint",
+                "set-rendezvous-endpoint",
+                "set-dht",
                 "status",
             ],
         ),
@@ -194,7 +203,7 @@ fn help_lists_only_immediate_commands() {
         (&["admin", "node"], &["peers", "paths", "disconnect", "stop"]),
         (&["admin", "member"], &["list", "add", "remove"]),
         (&["admin", "firewall"], &["list", "set", "remove"]),
-        (&["admin", "network"], &["export", "plan", "apply"]),
+        (&["admin", "network"], &["export", "plan", "apply", "migrate"]),
         (&["tools"], &["control"]),
     ] {
         let mut args = path.to_vec();

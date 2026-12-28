@@ -454,7 +454,40 @@ message KernelDataplaneStatus {
   }
 }
 
+message TargetStatus {
+  // @optional
+  optional string ownership = 1;
+  // @optional
+  optional string peer = 2;
+  // @optional
+  optional string relation = 3;
+  // @optional
+  optional string source = 4;
+  // @optional
+  optional bool source_owned = 5;
+  // @optional
+  optional bool lease_valid = 6;
+  // @optional
+  optional bool credential = 7;
+  // @optional
+  optional bool mesh_ready = 8;
+  // @optional
+  optional uint64 relation_paths = 9;
+  // @optional
+  optional uint64 discovery_queue = 10;
+  // @optional
+  optional uint64 relation_queue = 11;
+  // @optional
+  optional uint64 path_wait = 12;
+  // @optional
+  optional uint64 aggregate_queue = 13;
+  // @optional
+  optional bool privacy_ready = 14;
+}
+
 message NodeStatusResult {
+  // @optional
+  optional TargetStatus target = 26;
   // @len 32
   optional bytes node_id = 1;
   // @len 6
@@ -853,6 +886,10 @@ message BridgeStatus {
   optional QueueStatus path_wait = 19;
   optional uint64 path_wait_expired = 20;
   optional QueueStatus aggregate_queue = 21;
+  optional QueueStatus discovery_queue = 22;
+  optional QueueStatus relation_queue = 23;
+  optional uint64 discovery_queue_expired = 24;
+  optional uint64 relation_queue_expired = 25;
 }
 
 message EgressStatus {

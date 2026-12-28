@@ -245,14 +245,35 @@ Rust 客户端的 `Client::status()` 返回完整 `NodeStatusResponse`，平台�
 ```bash
 bee admin firewall set --members --new-rule --source 10.99.0.0/24 \
   --destination 10.99.1.0/24 --protocol tcp --priority 100 --effect allow \
-  --permanent --admin-key "$KEY" --signer "$KEY" --socket "$ADMIN" --wait
+  --permanent --admin-key "$KEY" --socket "$ADMIN" --wait
 ```
 
 启用前升级网络内所有成员，并确认两端具有双向节点授权。第一条成员防火墙规则生效后，未匹配的同网 IP 连接默认拒绝；规则全部过期仍默认拒绝，删除最后一条规则才停用。TCP、UDP 和 ICMP Echo 分别配置。合法回包沿用发起方向的规则；原有逐包 ACL 仍可拒绝回包。普通中继只转发密文，按会话认证的原始端点执行连接跟踪，不把中继节点当作发起方。规则变更可能中断现有连接。启用后无 IP 头的成员测速不可用，内核端点自动模式切回用户态；强制内核模式与此功能不兼容。
 
 `bee admin firewall list` 中，同网规则的上下文为 6 字节网络 ID 后补 26 个零字节；它不授权跨网。管理员以 `bee admin firewall remove --members --rule ID --expected-op OP_ID` 删除指定版本的规则，需同样提供签名及管理参数。治理命令受理后，还须核对 `op-status`、各端同步版本和实际收发。
 
-`bee admin network apply` 逐项提交。从默认允许切换到默认拒绝时，先提交收紧访问的变更；从默认拒绝切换到默认允许时，先配置必要的拒绝规则。应用过程不是原子切换。检查已提交的操作和当前成员声明后再继续。声明文件中的 `ip_reservations` 只比较手工 `static` 记录：省略手工 `static` 记录会计划释放；根节点自动写入的 `pinned` 记录由运行时管理，导出可见，但省略或写入声明文件不会自动删除它，需显式执行 `bee admin ipam release`。把导出的 `pinned` 记录改为 `static` 并应用可将其转为手工静态预留。
+### 网络声明的预览与迁移
+
+以下命令在 Linux 上运行。`ADMIN` 为本机管理入口，`KEY` 为有相应权限的管理身份。认证与治理签名使用同一身份时只传 `--admin-key`。委派签名另传 `--proof`，不能用成员身份代替治理根。导出目录必须不存在。
+
+```bash
+bee admin network export --socket "$ADMIN" --admin-key "$KEY" --split-dir desired
+bee admin network plan desired/network.toml --socket "$ADMIN" --admin-key "$KEY" --json
+```
+
+`network.toml` 通过 `access_file = "access.toml"` 引用同目录策略。引用相对主文件解析，不递归包含。策略文件的 `network`、`epoch` 必须匹配；不要同时内联策略。单文件导出使用 `--output FILE`，与 `--split-dir` 互斥。保留导出的版本元数据，不要把管理员声明当成成员包分发。
+
+未声明的集合不变。显式提供集合时按完整集合规划，例如 `packet_acl = []` 会移除受管的逐包规则。编辑策略后重新运行 `plan`，核对 `summary.preview`、移除项及规则方向。若出现非预期的成员或地址变更，停止并检查管理范围。核对无误后才执行：
+
+```bash
+bee admin network apply desired/network.toml --socket "$ADMIN" --admin-key "$KEY" --wait-materialized --json
+```
+
+中断时核对 `operations`、`interrupted_at` 和 `unexecuted`；已受理不等于已提交。用 `bee admin governance op-status "$OP_ID" --socket "$ADMIN" --admin-key "$KEY" --json` 查询原操作，确认后再规划剩余项。不要换键重发未知结果的写入。
+
+离线迁移使用 `bee admin network migrate old.toml --output-dir desired`。它只写新目录，不改现场配置、治理记录或成员证明。切换前比较身份、地址和有效策略，并用上述 `plan` 检查差异。
+
+`bee admin network apply` 逐项提交。从默认允许切换到默认拒绝时，先提交收紧访问的变更；从默认拒绝切换到默认允许时，先配置必要的拒绝规则。应用过程不是原子切换。检查已提交的操作和当前成员声明后再继续。声明文件中的 `ip_reservations` 只比较手工 `static` 记录：省略整个集合不释放地址。管理该集合时，先在预览中检查缺项导致的释放。运行时维护的地址不能作为静态预留回写。
 
 网络声明还可包含 `[[guest_addresses]]` 节点级访客地址声明，每项字段为 `claim`（32 字节声明 ID）、`realm`、`pool`、`guest_public`（32 字节公钥）、可选 `guest_address`（固定地址，省略为动态）、`generation`（非零，更新同一 claim 时必须递增）和 `valid_until`（Unix 秒或 `permanent`）。省略已有声明会计划 `release_address`；固定地址需位于所选 Guest 池内，Guest 公钥对应的节点身份不能有成员历史。动态声明仍需由持有池分配权限的可信成员通过 `guest.allocate_address` 选址和续期；固定声明由各节点 IPAM 以 static claim 物化并参与统一冲突检查。声明本身不创建业务会话，也不代表地址已经 ACTIVE。
 
@@ -260,7 +281,7 @@ bee admin firewall set --members --new-rule --source 10.99.0.0/24 \
 
 ### 统一 Peering 关系与策略
 
-`management.prepare_op` / `management.submit_op` 新增六种动作，均为网络级 `MANAGE_PEERING`，并沿用签名、能力证明、父依赖与幂等 key。更新或删除使用 `--expected-op` 指向当前操作 ID，且该 ID 必须出现在父操作中；首次创建使用 32 字节全零值。布尔字段不省略时按值写入，`--enabled` 未指定表示禁用或撤销该策略。命令必须带 `--signer` 和管理连接参数并通过 `bee peering <动作>` 提交。
+`management.prepare_op` / `management.submit_op` 新增六种动作，均为网络级 `MANAGE_PEERING`，并沿用签名、能力证明、父依赖与幂等 key。更新或删除使用 `--expected-op` 指向当前操作 ID，且该 ID 必须出现在父操作中；首次创建使用 32 字节全零值。CLI 可以按同一治理视图推导关系、当前操作和版本。多条关系无法唯一确定时须指定 `--relation`。使用 `--enabled` 启用，`--disabled` 禁用；省略时保留当前状态，新建默认禁用。
 
 | 动作 / CLI | 字段 |
 | --- | --- |
@@ -289,12 +310,12 @@ bee admin firewall set --members --new-rule --source 10.99.0.0/24 \
 ADMIN=/secure/root.identity
 PRINCIPAL=member-principal-id-hex
 POOL=pool-id-hex
-bee admin ipam set-pool --admin-key "$ADMIN" --signer "$ADMIN" --pool "$POOL" --cidr 10.88.0.0/24 --kind member --lease-secs 3600 --wait
-bee admin governance grant-capability --admin-key "$ADMIN" --signer "$ADMIN" --subject "$PRINCIPAL" --mask 128 --scope-network --wait
+bee admin ipam set-pool --admin-key "$ADMIN" --pool "$POOL" --cidr 10.88.0.0/24 --kind member --lease-secs 3600 --wait
+bee admin governance grant-capability --admin-key "$ADMIN" --principal "$PRINCIPAL" --mask 128 --scope-network --wait
 bee admin ipam addresses --admin-key "$ADMIN" --json
 ```
 
-上面的 `--mask 128` 只授予成员为自身申请动态地址的权限；需要管理静态预留或访客地址时再授予 `ALLOCATE_ADDRESSES`（4）。地址自动分配还要求目标是具备 data 权限的有效治理成员，以及运行节点具备相应条件；列表只反映本机地址视图。若管理 socket 使用其他路径，所有命令加 `--socket PATH`。需要撤销时，以授权结果的 `op_id` 执行 `bee admin governance revoke-capability --admin-key "$ADMIN" --signer "$ADMIN" --capability "$GRANT_OP_ID" --wait`。
+上面的 `--mask 128` 只授予成员为自身申请动态地址的权限；需要管理静态预留或访客地址时再授予 `ALLOCATE_ADDRESSES`（4）。地址自动分配还要求目标是具备 data 权限的有效治理成员，以及运行节点具备相应条件；列表只反映本机地址视图。若管理 socket 使用其他路径，所有命令加 `--socket PATH`。需要撤销时，以授权结果的 `op_id` 执行 `bee admin governance revoke-capability --admin-key "$ADMIN" --capability "$GRANT_OP_ID" --wait`。
 
 ### 观测
 
@@ -333,7 +354,7 @@ bee peering set-dht --relation HEX [--ipv4-socket N] [--ipv6-socket M] --mode of
   [--key-file FILE] [--key-generation N] [--bootstrap HOST:PORT ...] [--key KEY]
 ```
 
-`set-dht` 每次替换完整的出口集合，至少指定一族，不能重复使用同一索引。原 `socket` 字段已移除，外部管理客户端须同步升级。`--bootstrap` 可重复，最多 8 项。上述命令均支持管理连接选项 `--socket PATH`、`--instance`、`--admin-key`；`--bind-socket` 是数据面的 UDP 绑定索引，不是管理 socket。`set-bootstrap-endpoint` 为同一关系登记固定入口，单关系候选总数上限为 32，每轮目录查询最多发送 8 个入口；在签发服务节点配置的入口和会合材料会随认证 `PSR1` 响应下发给普通成员，普通成员收到后作为 60 秒有效的服务提示使用。委托、固定入口声明、关系 DHT 本地绑定、会合配置和访问凭据保存到由 `management.state_file` 派生的 `peering-control` 文件（权限 `0600`，版本 4）；其中关系 DHT 本地绑定只记录密钥文件路径和密钥代次，不记录密钥内容，文件也不保存 DHT 查询结果、签发服务返回地址或入口确认状态。旧文件须先[离线转换](peering.md#离线转换控制文件)。重启时委托、会合材料和访问凭据只恢复仍通过当前治理关系、有效期、权限和撤销水位验证的条目，固定入口声明和关系 DHT 本地绑定按声明加载；活动会话与临时注册仍在运行内存中重新建立，旧 key 只回读收据。
+`set-dht` 每次替换完整的出口集合，至少指定一族，不能重复使用同一索引。原 `socket` 字段已移除，外部管理客户端须同步升级。`--bootstrap` 可重复，最多 8 项。上述命令均支持管理连接选项 `--socket PATH`、`--instance`、`--admin-key`；`--bind-socket` 是数据面的 UDP 绑定索引，不是管理 socket。`set-bootstrap-endpoint` 为同一关系登记固定入口，单关系候选总数上限为 32，每轮目录查询最多发送 8 个入口；在签发服务节点配置的入口和会合材料会随认证 `PSR1` 响应下发给普通成员，普通成员收到后作为 60 秒有效的服务提示使用。委托、固定入口声明、关系 DHT 本地绑定、会合配置和管理员显式安装的访问凭据保存到由 `management.state_file` 派生的 `peering-control` 文件（权限 `0600`，版本 4）；其中关系 DHT 本地绑定只记录密钥文件路径和密钥代次，不记录密钥内容，文件也不保存 DHT 查询结果、签发服务返回地址或入口确认状态。旧文件须先[离线转换](peering.md#离线转换控制文件)。自动协商的短期 `PAC1` 不写盘，重启后按需重新申请。重启时委托、会合材料和显式安装的访问凭据只恢复仍通过当前治理关系、有效期、权限和撤销水位验证的条目，固定入口声明和关系 DHT 本地绑定按声明加载；活动会话与临时注册仍在运行内存中重新建立，旧 key 只回读收据。
 
 ### 票据
 

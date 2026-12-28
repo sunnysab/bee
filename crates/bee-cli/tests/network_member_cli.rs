@@ -20,7 +20,7 @@ fn create(path: &Path, cidr: &str) {
 }
 fn add(net: &Path, public: &[u8; 32], out: &Path) -> Output {
     bee_command()
-        .args(["network", "member", "add", "--network"])
+        .args(["network", "invite"])
         .arg(net)
         .arg("--public")
         .arg(hex(public))
@@ -31,7 +31,7 @@ fn add(net: &Path, public: &[u8; 32], out: &Path) -> Output {
 }
 fn add_at(net: &Path, public: &[u8; 32], out: &Path, address: &str) -> Output {
     bee_command()
-        .args(["network", "member", "add", "--network"])
+        .args(["network", "invite"])
         .arg(net)
         .arg("--public")
         .arg(hex(public))
@@ -44,7 +44,7 @@ fn add_at(net: &Path, public: &[u8; 32], out: &Path, address: &str) -> Output {
 }
 fn refresh(net: &Path, public: &[u8; 32], out: &Path) -> Output {
     bee_command()
-        .args(["network", "member", "refresh", "--network"])
+        .args(["network", "member", "refresh"])
         .arg(net)
         .arg("--public")
         .arg(hex(public))
@@ -77,7 +77,7 @@ fn packaged_snapshot_static_claims_match_network_reservations() {
     let second_output = add_at(&net, &second.public(), &package, "10.94.0.2");
     assert!(second_output.status.success(), "{second_output:?}");
 
-    let config = parse(&fs::read(package.join("network.toml")).unwrap()).unwrap();
+    let config = parse(&fs::read(net.join("network.toml")).unwrap()).unwrap();
     let root = bee_local_config::identity::load(&net.join("authority.identity")).unwrap();
     let mut state = State::new(config.network, root.public(), config.epoch).unwrap();
     let snapshot = fs::read(package.join("governance.snap")).unwrap();
@@ -171,13 +171,8 @@ fn packages_include_signed_governance_and_preserve_prior_members() {
     let output = add(&net, &first.public(), &first_out);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(mode(&first_out), 0o700);
-    for name in [
-        "invite.tckt",
-        "member.tckt",
-        "governance.snap",
-        "network.toml",
-        "member.toml.template",
-    ] {
+    assert_eq!(fs::read_dir(&first_out).unwrap().count(), 4);
+    for name in ["invite.tckt", "member.tckt", "governance.snap", "membership.toml"] {
         assert_eq!(mode(&first_out.join(name)), 0o600);
     }
     let invite = Ticket::decode(&fs::read(first_out.join("invite.tckt")).unwrap()).unwrap();
@@ -258,7 +253,7 @@ fn concurrent_additions_share_the_latest_head() {
     let command = |identity: &Identity, name: &str| {
         let mut child = bee_command();
         child
-            .args(["network", "member", "add", "--network"])
+            .args(["network", "invite"])
             .arg(&net)
             .arg("--public")
             .arg(hex(&identity.public()))
@@ -330,7 +325,8 @@ fn refresh_exports_latest_snapshot_without_advancing_governance() {
         assert_eq!(certificate.claims.expires, u64::MAX);
         revision = certificate.claims.revision;
         assert_eq!(fs::read(out.join("governance.snap")).unwrap(), snapshot_bytes);
-        assert_eq!(fs::read(out.join("network.toml")).unwrap(), config_bytes);
+        assert!(!out.join("network.toml").exists());
+        assert!(out.join("membership.toml").is_file());
         let state = snapshot(&net);
         assert_eq!(state.head(), head);
         assert_eq!(state.configured_members().len(), 2);

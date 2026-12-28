@@ -6,8 +6,6 @@ use std::{io::Write, path::PathBuf, process::ExitCode};
 
 #[derive(clap::Subcommand)]
 pub(in crate::cli) enum Command {
-    /// 签发成员包
-    Add(Add),
     /// 从当前已落盘治理状态为获批成员签发包
     IssueCommitted(Committed),
     /// 添加其他成员后为原成员刷新离线包
@@ -83,8 +81,10 @@ impl Committed {
 #[derive(clap::Args)]
 pub(in crate::cli) struct Member {
     /// 网络目录
-    #[arg(long, value_name = "DIR")]
     network: PathBuf,
+    /// 包内固定入口：对端成员票据和可达地址
+    #[arg(long,num_args=2,value_names=["TICKET","IP:PORT"])]
+    bootstrap: Vec<String>,
     /// 设备公钥
     #[arg(long, value_name = "HEX")]
     public: String,
@@ -94,6 +94,19 @@ pub(in crate::cli) struct Member {
 }
 
 impl Member {
+    fn bootstrap(&self) -> Result<Option<bee_provision::Bootstrap<'_>>> {
+        match self.bootstrap.as_slice() {
+            [] => Ok(None),
+            [path, address] => Ok(Some(bee_provision::Bootstrap {
+                ticket: std::path::Path::new(path),
+                endpoint: address
+                    .parse()
+                    .map_err(|_| Error::Rpc(RpcFailure::JoinBootstrapAddress))?,
+            })),
+            _ => Err(RpcFailure::BadProvisionArguments.into()),
+        }
+    }
+
     fn subject(&self) -> Result<[u8; 32]> {
         decode(&self.public.to_ascii_lowercase()).map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))
     }
@@ -139,31 +152,41 @@ impl Add {
         let out = self
             .out
             .unwrap_or_else(|| PathBuf::from(format!("member-{}", hex(&node_id(&public)))));
-        bee::network::add_member(&bee::network::MemberAdd {
-            network: &self.member.network,
-            name: self.name.as_deref(),
-            public,
-            address,
-            relay: self.relay,
-            data: !self.no_data,
-            valid_seconds,
-            out: &out,
-        })
+        bee_provision::invite_member(
+            &bee::network::MemberAdd {
+                network: &self.member.network,
+                name: self.name.as_deref(),
+                public,
+                address,
+                relay: self.relay,
+                data: !self.no_data,
+                valid_seconds,
+                out: &out,
+            },
+            self.member.bootstrap()?,
+        )
     }
 }
 
 pub(super) fn run(command: Command) -> ExitCode {
     let (code, json, result) = match command {
-        Command::Add(args) => ("NETWORK_MEMBER_ADD_FAILED", args.member.json, args.issue()),
         Command::IssueCommitted(args) => ("NETWORK_MEMBER_ISSUE_COMMITTED_FAILED", args.json, args.issue()),
         Command::Refresh { member, out } => (
             "NETWORK_MEMBER_REFRESH_FAILED",
             member.json,
-            member
-                .subject()
-                .and_then(|public| bee::network::refresh_member(&member.network, public, &out)),
+            member.subject().and_then(|public| {
+                bee_provision::refresh_invitation(&member.network, public, &out, member.bootstrap()?)
+            }),
         ),
     };
+    deliver(code, json, result)
+}
+
+pub(super) fn invite(args: Add) -> ExitCode {
+    deliver("NETWORK_INVITE_FAILED", args.member.json, args.issue())
+}
+
+fn deliver(code: &str, json: bool, result: Result<MemberPackage>) -> ExitCode {
     let package = match result {
         Ok(package) => package,
         Err(error) => return super::super::diagnostic::fail(code, &error),
@@ -190,7 +213,7 @@ mod tests {
     use clap::Parser;
 
     fn add_arguments(args: &[String]) -> std::result::Result<(), String> {
-        let fixed = ["add", "--network", "/network", "--public", "invalid"];
+        let fixed = ["invite", "/network", "--public", "invalid"];
         let parsed = Add::try_parse_from(fixed.into_iter().chain(args.iter().map(String::as_str)))
             .map_err(|error| error.to_string())?;
         parsed.issue().map(|_| ()).map_err(|error| error.to_string())

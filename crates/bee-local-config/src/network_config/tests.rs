@@ -101,10 +101,10 @@ fn export_parse_and_plan_are_stable_after_compaction() {
     assert!(matches!(
         plan.actions.as_slice(),
         [
+            Action::PutPacketAclRule(_),
+            Action::PutPacketAclRule(_),
             Action::AddMember(_),
             Action::PutAclRule(_),
-            Action::PutPacketAclRule(_),
-            Action::PutPacketAclRule(_),
             Action::SetIpPool(_),
             Action::ReserveAddress(_),
             Action::SetGuestPolicy(_),
@@ -134,11 +134,30 @@ fn export_parse_and_plan_are_stable_after_compaction() {
         exported
     );
     assert!(exported.contains("本机 node.toml") && exported.contains("[[packet_acl]]"));
-    let roundtrip = parse_text(&exported);
+    let (network, access) = split(exported.as_bytes(), "access.toml").unwrap();
+    let roundtrip = merge(
+        document(network.as_bytes()).unwrap(),
+        document(access.as_bytes()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(roundtrip, parse_text(&exported));
     assert_eq!(
         roundtrip,
         NetworkConfig {
             description: None,
+            policies: {
+                let mut policies = bee_core::network_config::PolicySet::default();
+                policies.root = Some(root.public());
+                let view = state.declarations().unwrap();
+                for (r, op) in view.rules() {
+                    policies.versions.insert(format!("acl:{}", r.rule), op);
+                }
+                for (r, op) in view.packet_rules() {
+                    policies.versions.insert(format!("packet_acl:{}", r.rule), op);
+                }
+                policies
+            },
+            clear: ["node_names", "service_names", "guest_addresses"].into_iter().collect(),
             ..desired
         }
     );
@@ -163,7 +182,10 @@ fn dependent_addresses_are_released_before_members_and_new_reservations() {
     let rule = *original.acl.keys().next().unwrap();
     let expected = state.rule(&rule).unwrap().op;
 
-    let mut desired = parse_text(&header());
+    let mut desired = parse_text(&format!(
+        "{}members=[]\nacl=[]\npacket_acl=[]\nip_reservations=[]\nguest_policies=[]\nconnectivity_policies=[]\n",
+        header()
+    ));
     let new_node = [10; 32];
     desired.members.insert(
         new_node,
@@ -415,6 +437,21 @@ fn salvaged_export_of_a_latched_state_is_byte_identical_to_a_live_export() {
         parse_text(&live),
         NetworkConfig {
             description: None,
+            policies: {
+                let mut policies = bee_core::network_config::PolicySet::default();
+                policies.root = Some(root.public());
+                let view = state.declarations().unwrap();
+                for (r, op) in view.rules() {
+                    policies.versions.insert(format!("acl:{}", r.rule), op);
+                }
+                for (r, op) in view.packet_rules() {
+                    policies.versions.insert(format!("packet_acl:{}", r.rule), op);
+                }
+                policies
+            },
+            clear: ["node_names", "service_names", "dns_aliases", "guest_addresses"]
+                .into_iter()
+                .collect(),
             ..desired
         }
     );

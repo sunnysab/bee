@@ -8,6 +8,10 @@ import "bee/control/records.proto";
 message NodeStatusRequest {
   // @optional
   optional string peering_target = 1;
+  // @optional
+  optional uint32 protocol = 2;
+  // @optional
+  optional uint32 destination_port = 3;
 }
 
 message NodeStopRequest {}
@@ -334,6 +338,10 @@ message PeeringMaterialAccepted {
   optional bool accepted = 1;
   // @optional
   optional bool changed = 2;
+  // @optional
+  optional bool durable = 3;
+  // @optional
+  optional string save_error = 4;
 }
 
 message TicketsInspectRequest {

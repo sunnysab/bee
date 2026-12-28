@@ -1697,6 +1697,10 @@ impl Wire<p::BridgeStatus> for member_status::BridgeStatus {
             path_wait: Some(wire(self.path_wait)?),
             path_wait_expired: Some(self.path_wait_expired),
             aggregate_queue: Some(wire(self.aggregate_queue)?),
+            discovery_queue: Some(wire(self.discovery_queue)?),
+            relation_queue: Some(wire(self.relation_queue)?),
+            discovery_queue_expired: Some(self.discovery_queue_expired),
+            relation_queue_expired: Some(self.relation_queue_expired),
         })
     }
 }
@@ -1725,6 +1729,10 @@ impl Wire<member_status::BridgeStatus> for p::BridgeStatus {
             path_wait: wire(self.path_wait.ok_or(BAD)?)?,
             path_wait_expired: self.path_wait_expired.ok_or(BAD)?,
             aggregate_queue: wire(self.aggregate_queue.ok_or(BAD)?)?,
+            discovery_queue: wire(self.discovery_queue.ok_or(BAD)?)?,
+            relation_queue: wire(self.relation_queue.ok_or(BAD)?)?,
+            discovery_queue_expired: self.discovery_queue_expired.ok_or(BAD)?,
+            relation_queue_expired: self.relation_queue_expired.ok_or(BAD)?,
         })
     }
 }
@@ -3438,9 +3446,30 @@ impl Wire<management_rpc::ObservabilityTopologyRecord> for p::ObservabilityTopol
     }
 }
 
+impl From<status::TargetStatus> for p::TargetStatus {
+    fn from(v: status::TargetStatus) -> Self {
+        Self {
+            ownership: v.ownership,
+            peer: v.peer,
+            relation: v.relation,
+            source: v.source,
+            source_owned: v.source_owned,
+            lease_valid: v.lease_valid,
+            credential: v.credential,
+            mesh_ready: v.mesh_ready,
+            relation_paths: v.relation_paths,
+            discovery_queue: v.discovery_queue,
+            relation_queue: v.relation_queue,
+            path_wait: v.path_wait,
+            aggregate_queue: v.aggregate_queue,
+            privacy_ready: v.privacy_ready,
+        }
+    }
+}
 impl Wire<p::NodeStatusResult> for status::NodeStatusResponse {
     fn wire(self) -> Result<p::NodeStatusResult> {
         Ok(p::NodeStatusResult {
+            target: self.target.map(Into::into),
             node_id: Some(wire(self.node.node_id)?),
             network_id: Some(wire(self.node.network_id)?),
             management_ready: Some(self.node.management_ready),
@@ -3506,6 +3535,22 @@ impl Wire<p::NodeStatusResult> for status::NodeStatusResponse {
 impl Wire<status::NodeStatusResponse> for p::NodeStatusResult {
     fn wire(self) -> Result<status::NodeStatusResponse> {
         Ok(status::NodeStatusResponse {
+            target: self.target.map(|v| status::TargetStatus {
+                ownership: v.ownership,
+                peer: v.peer,
+                relation: v.relation,
+                source: v.source,
+                source_owned: v.source_owned,
+                lease_valid: v.lease_valid,
+                credential: v.credential,
+                mesh_ready: v.mesh_ready,
+                relation_paths: v.relation_paths,
+                discovery_queue: v.discovery_queue,
+                relation_queue: v.relation_queue,
+                path_wait: v.path_wait,
+                aggregate_queue: v.aggregate_queue,
+                privacy_ready: v.privacy_ready,
+            }),
             node: status::NodeStatus {
                 node_id: wire(self.node_id.ok_or(BAD)?)?,
                 network_id: wire(self.network_id.ok_or(BAD)?)?,

@@ -9,7 +9,7 @@ network namespace 内运行 `bee member run --mode host`，并管理该 namespac
 两条 provisioning 路径各跑一遍数据面：
   fixture：`bee-lab fixture` 的 Authority 签票，身份与票据都来自 fixture。
   onboarding：`network create` 建网 → `member init` 建两台设备身份 →
-             `network member add/refresh` 签发成员包 → `member join --package` 导入治理状态。
+             `network invite / network member refresh` 签发成员包 → `join` 导入治理状态。
 """
 import argparse
 import importlib.util
@@ -382,18 +382,18 @@ def onboarding_plane():
     # 第一台的成员包需在签发第二台的成员包后刷新，确保两份都包含相同的治理成员与 ACL。
     for index, device in enumerate(devices):
         package = WORK / f'onboard-package-{index}'
-        checked([str(BINARY), 'network', 'member', 'add', '--network', str(network_dir),
+        checked([str(BINARY), 'network', 'invite', str(network_dir),
                  '--public', device['public'], '--address', f'172.29.0.{index + 1}', '--relay',
                  '--valid-seconds', '3599', '--out', str(package)])
         require((package / 'invite.tckt').stat().st_size == 163, 'TICKET_LENGTH')
         device['package'] = package
     devices[0]['package'] = WORK / 'onboard-package-refreshed'
-    checked([str(BINARY), 'network', 'member', 'refresh', '--network', str(network_dir),
+    checked([str(BINARY), 'network', 'member', 'refresh', str(network_dir),
              '--public', devices[0]['public'], '--out', str(devices[0]['package'])])
 
     configs = []
     for index, device in enumerate(devices):
-        joined = json.loads(checked([str(BINARY), 'member', 'join', '--json', '--package',
+        joined = json.loads(checked([str(BINARY), 'join', '--json',
                                      str(device['package']), str(device['dir'])]))
         require(joined['event'] == 'joined' and joined['node'] == device['node']
                 and joined['network'] == network, 'ONBOARD_JOIN_EVENT')
@@ -415,7 +415,7 @@ def onboarding_plane():
         'devices': [{'node': d['node'], 'public': d['public'],
                      'identity_size': 132, 'identity_mode': '0600',
                      'second_init_refused': True} for d in devices],
-        'ticket_issue': 'network member add; each invite is 163 bytes',
+        'ticket_issue': 'network invite; each invite is 163 bytes',
         'join_wrote': 'member.toml (0600) + verified management state',
     }
     ipv6_pool = next(row['pool'] for row in declaration['ip_pools'] if ':' in row['cidr'])

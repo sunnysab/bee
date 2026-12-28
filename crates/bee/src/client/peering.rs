@@ -12,6 +12,29 @@ pub struct Peering<'a> {
 }
 
 impl Peering<'_> {
+    /// 快照加入或压缩后，提交日志不一定包含创建操作。使用完整的当前声明和删除水位。
+    pub fn policies_at(&self, head: &GovernanceHead) -> Result<bee_core::network_config::PolicySet, ClientError> {
+        let export = self.client.network().export()?;
+        let view = export.view;
+        if view.network != head.network
+            || view.epoch != head.epoch
+            || view.head_seq != head.seq
+            || view.head_id != head.commit_id
+            || view.digest != head.digest
+        {
+            return Err(ClientError::ViewChanged);
+        }
+        let current = bee_local_config::network_config::parse(export.toml.as_bytes())
+            .map_err(|_| ClientError::InvalidResponse)?;
+        if current.network != head.network
+            || current.epoch != head.epoch
+            || current.policies.root != Some(head.governance_public)
+        {
+            return Err(ClientError::InvalidResponse);
+        }
+        Ok(current.policies)
+    }
+
     /// 安装对端签发的原始 PAC1 访问凭据。
     pub fn install_access_credential(
         &self,

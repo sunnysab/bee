@@ -138,7 +138,9 @@ fn peering_material_and_bootstrap_commands_send_typed_requests() {
             assert_eq!(value["idempotency_key"], "explicit-request-key");
             assert_eq!(value["params"], params);
             let result = if matches!(method, "peering.remove_bootstrap_endpoint" | "peering.set_dht") {
-                json!({"accepted":true,"changed":true})
+                json!({"accepted":true,"changed":true,"durable":true})
+            } else if method == "peering.set_bootstrap_endpoint" {
+                json!({"accepted":true,"durable":true})
             } else {
                 json!({"accepted":true})
             };
@@ -168,7 +170,7 @@ fn peering_material_and_bootstrap_commands_send_typed_requests() {
                 "--key",
                 "explicit-request-key",
             ],
-            json!({"accepted":true}),
+            json!({"accepted":true,"durable":true}),
         ),
         (
             vec![
@@ -198,7 +200,7 @@ fn peering_material_and_bootstrap_commands_send_typed_requests() {
                 "--key",
                 "explicit-request-key",
             ],
-            json!({"accepted":true,"changed":true}),
+            json!({"accepted":true,"changed":true,"durable":true}),
         ),
         (
             vec![
@@ -222,7 +224,7 @@ fn peering_material_and_bootstrap_commands_send_typed_requests() {
                 "--key",
                 "explicit-request-key",
             ],
-            json!({"accepted":true,"changed":true}),
+            json!({"accepted":true,"changed":true,"durable":true}),
         ),
     ];
     for (args, expected) in commands {
@@ -420,9 +422,30 @@ fn ticket_revoke_waits_for_committed_removal_before_flood() {
                 .chain(commit.then_some("tickets.revoke"))
             {
                 let (mut stream, _) = listener.accept().unwrap();
-                let request = common::control::read_request(&mut stream).unwrap();
-                let value = common::control::request_value(&request);
-                assert_eq!(request.method, method);
+                use bee_control_protocol::{auth, codec, frame};
+                use std::io::{Read, Write};
+                let challenge =
+                    auth::Challenge::new(network, bee_core::identity::Identity::generate().unwrap().public());
+                let payload = codec::encode_challenge(&challenge).unwrap();
+                stream
+                    .write_all(&frame::encode(frame::KIND_CHALLENGE, &payload).unwrap())
+                    .unwrap();
+                let mut header = [0u8; 6];
+                stream.read_exact(&mut header).unwrap();
+                assert_eq!(header[5], frame::KIND_SIGNED_REQUEST);
+                let size = frame::validate_header(
+                    u32::from_be_bytes(header[..4].try_into().unwrap()),
+                    header[4],
+                    header[5],
+                )
+                .unwrap();
+                let mut signed = vec![0; size];
+                stream.read_exact(&mut signed).unwrap();
+                let (signature, request) = auth::parse_signed_payload(&signed).unwrap();
+                auth::verify_request(&root.public(), &challenge, request, signature).unwrap();
+                let request = codec::decode_request(request).unwrap();
+                let value = json!({"params":bee_control_json::params_json(&request.operation)});
+                assert_eq!(request.method.name, method);
                 let response = match method {
                     "management.head" => {
                         json!({"result":head.clone()})

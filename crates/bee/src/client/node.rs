@@ -5,9 +5,20 @@ impl Client {
         self.status_at(None)
     }
 
-    /// 查询节点状态；显式目标只用于 Linux 的跨网目标路由投影。
+    /// 查询节点状态，可按目标 IP 筛选关系。
     pub fn status_at(&self, target: Option<IpAddr>) -> Result<NodeStatusResponse, ClientError> {
+        self.status_for(target, None)
+    }
+
+    /// 只读检查给定 TCP/UDP 服务，不向目标发起连接。
+    pub fn status_for(
+        &self,
+        target: Option<IpAddr>,
+        service: Option<(u8, u16)>,
+    ) -> Result<NodeStatusResponse, ClientError> {
         let params = p::NodeStatusRequest {
+            protocol: service.map(|(protocol, _)| protocol.into()),
+            destination_port: service.map(|(_, port)| port.into()),
             peering_target: target.map(|value| value.to_string()),
         };
         self.typed_call(Operation::NodeStatus(params), |outcome| match outcome {

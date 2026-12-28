@@ -252,7 +252,7 @@ sudo -u bee bee identity create /var/lib/bee/office/identity
 按[入网指南](../docs/node-provisioning.md)向管理员提供公钥，取得成员包并放在服务账户可读的受保护目录。将下例中的包路径替换为真实路径，确认引导节点与网段符合部署要求。
 
 ```bash
-sudo -u bee bee member join --package /absolute/path/to/package --instance office \
+sudo -u bee bee join /absolute/path/to/package --instance office \
   --config-output /etc/bee/member/office/member.toml /var/lib/bee/office
 ```
 

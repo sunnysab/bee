@@ -36,6 +36,39 @@ pub(crate) struct Options {
     trace_startup: bool,
 }
 
+/// 在前台启动成员；默认 userspace，不安装服务、不创建 TUN 或内核路由
+#[derive(clap::Args)]
+pub(in crate::cli) struct Up {
+    /// 已注册实例名，与网络显示名无关
+    #[arg(required_unless_present = "config")]
+    instance: Option<bee::network_registry::Instance>,
+    /// 未注册的独立成员配置文件路径
+    #[arg(long, conflicts_with = "instance")]
+    config: Option<PathBuf>,
+    /// 显式选择 host 才接管宿主网络，需要管理权限
+    #[arg(long, value_enum, default_value = "userspace")]
+    mode: RunMode,
+    /// 每个事件输出一行 JSON
+    #[arg(long)]
+    json: bool,
+}
+
+impl Up {
+    pub(in crate::cli) fn execute(self) -> ExitCode {
+        Options {
+            config: self.config,
+            instance: self.instance,
+            mode: self.mode,
+            json: self.json,
+            #[cfg(target_os = "linux")]
+            policy: None,
+            #[cfg(target_os = "linux")]
+            trace_startup: false,
+        }
+        .execute()
+    }
+}
+
 impl Options {
     pub(super) fn execute(self) -> ExitCode {
         let config = match self.config {

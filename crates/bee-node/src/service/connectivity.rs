@@ -62,41 +62,19 @@ struct Dht {
     source_socket: Option<usize>,
 }
 
-fn bad() -> Error {
-    Error::Invalid("BAD_CONNECTIVITY_CONFIG")
-}
-fn keys(value: &ConfigValue, allowed: &[&str]) -> Result<()> {
-    let object = value.as_object().ok_or_else(bad)?;
-    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
-        return Err(bad());
-    }
-    Ok(())
-}
+use super::member_config::Field;
+
 #[cfg(any(feature = "connectivity-mapping", feature = "connectivity-dht"))]
-fn text<'a>(value: &'a ConfigValue, key: &str) -> Result<&'a str> {
-    value.get(key).and_then(ConfigValue::as_str).ok_or_else(bad)
-}
-#[cfg(any(feature = "connectivity-mapping", feature = "connectivity-dht"))]
-fn source_socket(config: &ConfigValue) -> Result<Option<usize>> {
+fn source_socket(config: &Field<'_>) -> Result<Option<usize>> {
     config
-        .get("source_socket")
-        .map(|value| {
-            value
-                .as_u64()
-                .and_then(|index| usize::try_from(index).ok())
+        .optional("source_socket")
+        .map(|field| {
+            usize::try_from(field.number()?)
+                .ok()
                 .filter(|index| *index < crate::MAX_BIND_ADDRESSES)
-                .ok_or_else(bad)
+                .ok_or_else(|| field.invalid())
         })
         .transpose()
-}
-
-#[cfg(feature = "connectivity-dht")]
-fn flag(value: &ConfigValue, key: &str) -> Result<bool> {
-    match value.get(key) {
-        None => Ok(false),
-        Some(ConfigValue::Bool(value)) => Ok(*value),
-        _ => Err(bad()),
-    }
 }
 
 impl Config {
@@ -117,11 +95,15 @@ impl Config {
         let Some(value) = value else {
             return Ok(Self::default());
         };
-        keys(value, &["stun", "mapping", "dht"])?;
+        let value = Field {
+            value,
+            path: "$.connectivity".into(),
+        };
+        value.keys(&["stun", "mapping", "dht"])?;
         let config = Self::default();
         #[cfg(any(feature = "connectivity-mapping", feature = "connectivity-dht"))]
         let mut config = config;
-        if let Some(mapping) = value.get("mapping") {
+        if let Some(mapping) = value.optional("mapping") {
             #[cfg(not(feature = "connectivity-mapping"))]
             {
                 let _ = mapping;
@@ -129,34 +111,36 @@ impl Config {
             }
             #[cfg(feature = "connectivity-mapping")]
             {
-                let gateway = if mapping.get("gateway").is_some() {
-                    keys(mapping, &["gateway", "interface", "source_socket"])?;
-                    let gateway = match text(mapping, "gateway")? {
+                let gateway = if let Some(field) = mapping.optional("gateway") {
+                    mapping.keys(&["gateway", "interface", "source_socket"])?;
+                    let gateway = match field.text()? {
                         "auto" => crate::connectivity::mapping::Gateway::Auto,
-                        value => crate::connectivity::mapping::Gateway::Explicit(value.parse().map_err(|_| bad())?),
+                        value => {
+                            crate::connectivity::mapping::Gateway::Explicit(value.parse().map_err(|_| field.invalid())?)
+                        }
                     };
                     let interface = mapping
-                        .get("interface")
-                        .map(|value| value.as_str().map(str::to_owned).ok_or_else(bad))
+                        .optional("interface")
+                        .map(|field| field.text().map(str::to_owned))
                         .transpose()?;
                     MappingGateway::Discovered { gateway, interface }
                 } else {
-                    keys(mapping, &["local_addr", "gateway_addr", "interface", "source_socket"])?;
+                    mapping.keys(&["local_addr", "gateway_addr", "interface", "source_socket"])?;
                     let binding = portmapper::GatewayBinding {
-                        local_addr: text(mapping, "local_addr")?.parse().map_err(|_| bad())?,
-                        gateway_addr: text(mapping, "gateway_addr")?.parse().map_err(|_| bad())?,
-                        interface: text(mapping, "interface")?.to_owned(),
+                        local_addr: mapping.child("local_addr").parse()?,
+                        gateway_addr: mapping.child("gateway_addr").parse()?,
+                        interface: mapping.child("interface").text()?.to_owned(),
                     };
-                    binding.validate().map_err(|_| bad())?;
+                    binding.validate().map_err(|_| mapping.invalid())?;
                     MappingGateway::Binding(binding)
                 };
                 config.mapping = Some(Mapping {
                     gateway,
-                    source_socket: source_socket(mapping)?,
+                    source_socket: source_socket(&mapping)?,
                 });
             }
         }
-        if let Some(dht) = value.get("dht") {
+        if let Some(dht) = value.optional("dht") {
             #[cfg(not(feature = "connectivity-dht"))]
             {
                 let _ = dht;
@@ -164,100 +148,67 @@ impl Config {
             }
             #[cfg(feature = "connectivity-dht")]
             {
-                keys(
-                    dht,
-                    &[
-                        "mode",
-                        "secret_file",
-                        "seeds_file",
-                        "seed_ids",
-                        "bootstrap",
-                        "announce",
-                        "source_socket",
-                        "read_only",
-                        "listen_port",
-                        "public_ip",
-                        "public_endpoint",
-                    ],
-                )?;
-                let mode = dht
-                    .get("mode")
-                    .map(|value| value.as_str().ok_or_else(bad))
-                    .transpose()?;
+                dht.keys(&[
+                    "mode",
+                    "secret_file",
+                    "seeds_file",
+                    "seed_ids",
+                    "bootstrap",
+                    "announce",
+                    "source_socket",
+                    "read_only",
+                    "listen_port",
+                    "public_ip",
+                    "public_endpoint",
+                ])?;
+                let mode = dht.optional("mode").map(|field| field.text()).transpose()?;
+                let legacy_announce = dht.optional("announce").map(|field| field.flag()).transpose()?;
                 let announce = match mode {
-                    None => flag(dht, "announce")?,
+                    None => legacy_announce.unwrap_or(false),
                     Some("off" | "lookup") => false,
                     Some("announce") => true,
-                    _ => return Err(bad()),
+                    _ => return Err(dht.child("mode").invalid()),
                 };
-                let source_socket = source_socket(dht)?;
-                let secret_file = std::path::PathBuf::from(text(dht, "secret_file")?);
-                if !secret_file.is_absolute() {
-                    return Err(bad());
-                }
-                // 可选。声明后启动只允许该文件里的票据作种子；未声明时沿用全部受信成员。
-                let mut seeds_file = None;
-                if let Some(value) = dht.get("seeds_file") {
-                    let path = std::path::PathBuf::from(value.as_str().ok_or_else(bad)?);
-                    if !path.is_absolute() {
-                        return Err(bad());
-                    }
-                    seeds_file = Some(path);
-                }
+                let source_socket = source_socket(&dht)?;
+                let (secret_file, seeds_file) = super::member_config::dht_seeds_path(&dht)?;
                 let seed_ids = dht
+                    .value
                     .get("seed_ids")
                     .map(|ids| {
                         let ids: Vec<crate::management_rpc::Hex<32>> =
-                            bee_local_config::toml_config::deserialize_value_text(ids).map_err(|_| bad())?;
+                            bee_local_config::toml_config::deserialize_value_text(ids)
+                                .map_err(|_| dht.child("seed_ids").invalid())?;
                         let ids: Vec<_> = ids.into_iter().map(|id| id.0).collect();
                         if seeds_file.is_none()
                             || !(1..=4).contains(&ids.len())
                             || ids.contains(&[0; 32])
                             || ids.windows(2).any(|pair| pair[0] >= pair[1])
                         {
-                            return Err(bad());
+                            return Err(dht.child("seed_ids").invalid());
                         }
                         Ok(ids)
                     })
                     .transpose()?;
                 use crate::connectivity::discovery::DhtOptions;
-                let read_only = dht.get("read_only").map(|v| v.as_bool().ok_or_else(bad)).transpose()?;
+                let read_only = dht.optional("read_only").map(|field| field.flag()).transpose()?;
                 let listen_port = dht
-                    .get("listen_port")
-                    .map(|v| {
-                        v.as_u64()
-                            .and_then(|v| u16::try_from(v).ok())
-                            .filter(|v| *v != 0)
-                            .ok_or_else(bad)
+                    .optional("listen_port")
+                    .map(|field| {
+                        u16::try_from(field.number()?)
+                            .ok()
+                            .filter(|port| *port != 0)
+                            .ok_or_else(|| field.invalid())
                     })
                     .transpose()?;
-                let public_ip = dht
-                    .get("public_ip")
-                    .map(|v| {
-                        v.as_str()
-                            .ok_or_else(bad)?
-                            .parse::<std::net::IpAddr>()
-                            .map_err(|_| bad())
-                    })
-                    .transpose()?;
+                let public_ip = dht.optional("public_ip").map(|field| field.parse()).transpose()?;
                 if public_ip.is_some_and(|ip| !bee_core::transport::is_unicast_target(std::net::SocketAddr::new(ip, 1)))
                 {
-                    return Err(bad());
+                    return Err(dht.child("public_ip").invalid());
                 }
-                let public_endpoint = dht
-                    .get("public_endpoint")
-                    .map(|value| {
-                        let endpoint = value
-                            .as_str()
-                            .ok_or_else(bad)?
-                            .parse::<std::net::SocketAddr>()
-                            .map_err(|_| bad())?;
-                        if !bee_core::transport::is_unicast_target(endpoint) {
-                            return Err(bad());
-                        }
-                        Ok(endpoint)
-                    })
-                    .transpose()?;
+                let public_endpoint = dht.optional("public_endpoint").map(|field| field.parse()).transpose()?;
+                if public_endpoint.is_some_and(|address| !bee_core::transport::is_unicast_target(address)) {
+                    return Err(dht.child("public_endpoint").invalid());
+                }
                 let options = DhtOptions {
                     read_only,
                     listen_port,
@@ -265,29 +216,26 @@ impl Config {
                     public_endpoint,
                     dynamic_seeds: seeds_file.is_none(),
                 };
-                let bootstrap = dht.get("bootstrap").and_then(ConfigValue::as_array).ok_or_else(bad)?;
-                if (bootstrap.is_empty() && read_only == Some(true))
-                    || bootstrap.len() > crate::connectivity::dht::MAX_BOOTSTRAP
-                {
-                    return Err(bad());
-                }
+                let bootstrap = dht
+                    .child("bootstrap")
+                    .array(usize::from(read_only == Some(true))..=crate::connectivity::dht::MAX_BOOTSTRAP)?;
                 let mut literals = Vec::new();
                 let mut names = Vec::new();
-                for entry in bootstrap {
-                    let entry = entry.as_str().ok_or_else(bad)?;
+                for field in bootstrap {
+                    let entry = field.text()?;
                     if let Ok(address) = entry.parse::<std::net::SocketAddr>() {
                         if !bee_core::transport::is_unicast_target(address) {
-                            return Err(bad());
+                            return Err(field.invalid());
                         }
                         literals.push(address);
                     } else {
-                        let (host, port) = entry.rsplit_once(':').ok_or_else(bad)?;
+                        let (host, port) = entry.rsplit_once(':').ok_or_else(|| field.invalid())?;
                         if host.is_empty()
                             || host.bytes().any(|b| b.is_ascii_whitespace() || b == b':' || b == 0)
                             || !port.parse::<u16>().is_ok_and(|port| port != 0)
                             || host.parse::<std::net::IpAddr>().is_ok()
                         {
-                            return Err(bad());
+                            return Err(field.invalid());
                         }
                         names.push(entry.to_owned());
                     }
@@ -907,7 +855,9 @@ mod tests {
             let mut invalid = value.clone();
             invalid["dht"][key] = bad_value;
             assert!(
-                matches!(parse(&invalid), Err(Error::Invalid("BAD_CONNECTIVITY_CONFIG"))),
+                parse(&invalid)
+                    .err()
+                    .is_some_and(|error| error.to_string().ends_with(&format!("$.connectivity.dht.{key}"))),
                 "{invalid}"
             );
         }

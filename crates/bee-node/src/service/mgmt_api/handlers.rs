@@ -1,5 +1,15 @@
 use super::*;
 
+fn local_settings(node: &Node, changed: Option<bool>) -> proto::PeeringMaterialAccepted {
+    let save_error = node.save_peering_settings();
+    proto::PeeringMaterialAccepted {
+        accepted: Some(true),
+        changed,
+        durable: Some(save_error.is_none()),
+        save_error: save_error.map(str::to_owned),
+    }
+}
+
 fn parse_submit(method: Method, params: Operation) -> Result<(Op, Option<String>)> {
     let (signed_op, prepare_token) = match params {
         Operation::ManagementSubmitOp(p) => (p.op.ok_or(BAD)?, p.prepare_token),
@@ -130,9 +140,15 @@ impl Dispatcher {
         match method {
             Method::NodeStatus => {
                 let Operation::NodeStatus(p) = &params else { return Err(BAD) };
-                let target = p.peering_target.as_deref().map(|value| value.parse().map_err(|_| BAD)).transpose()?;
+                let (target,service) = super::super::first_packet::parse_target(p).ok_or(BAD)?;
+                let snapshot = node.status(wall);
+                let diagnosis = target.map(|ip: std::net::IpAddr| {
+                    let source = if ip.is_ipv4() {snapshot.ipv4.map(Into::into)} else {snapshot.ipv6.map(Into::into)};
+                    context.bridge.target_status(node, ip, service, source, wall, now)
+                });
                 Ok(Reply::NodeStatus(wire(NodeStatusResponse {
-                    node: node.status(wall),
+                    target: diagnosis,
+                    node: snapshot,
                     platform: node.platform_status(now),
                     alias: Some(node.alias.clone()),
                     ready: Some(true),
@@ -195,7 +211,7 @@ impl Dispatcher {
                 let remote_root = relation.relation.remote_root;
                 node.install_peering_access_credential(&bytes, credential.issuing_network, credential.relation, remote_root, wall)?;
                 Ok(Reply::PeeringInstallAccessCredential(proto::PeeringMaterialAccepted {
-                    accepted: Some(true), changed: None,
+                    accepted: Some(true), changed: None, ..Default::default()
                 }))
             }
             Method::PeeringInstallIssuerDelegation => {
@@ -203,7 +219,7 @@ impl Dispatcher {
                 let bytes = p.delegation.ok_or(BAD)?;
                 node.install_peering_issuer_delegation(&bytes, wall)?;
                 Ok(Reply::PeeringInstallIssuerDelegation(proto::PeeringMaterialAccepted {
-                    accepted: Some(true), changed: None,
+                    accepted: Some(true), changed: None, ..Default::default()
                 }))
             }
             Method::PeeringSetBootstrapEndpoint => {
@@ -213,10 +229,8 @@ impl Dispatcher {
                 )?;
                 let socket = usize::try_from(p.socket.ok_or(BAD)?).map_err(|_| BAD)?;
                 let endpoint = p.endpoint.ok_or(BAD)?.parse().map_err(|_| BAD)?;
-                node.peering_set_bootstrap_endpoint(relation, socket, endpoint, wall)?;
-                Ok(Reply::PeeringSetBootstrapEndpoint(proto::PeeringMaterialAccepted {
-                    accepted: Some(true), changed: None,
-                }))
+                node.apply_set_bootstrap_endpoint(relation, socket, endpoint, wall)?;
+                Ok(Reply::PeeringSetBootstrapEndpoint(local_settings(node, None)))
             }
             Method::PeeringSetRendezvousEndpoint => {
                 let Operation::PeeringSetRendezvousEndpoint(p) = params else { return Err(BAD) };
@@ -228,7 +242,7 @@ impl Dispatcher {
                 let key: [u8; 32] = p.key.ok_or(BAD)?.try_into().map_err(|_| BAD)?;
                 node.privacy_relay_set_rendezvous_endpoint(relation, endpoint, socket, key, wall)?;
                 Ok(Reply::PeeringSetRendezvousEndpoint(proto::PeeringMaterialAccepted {
-                    accepted: Some(true), changed: None,
+                    accepted: Some(true), changed: None, ..Default::default()
                 }))
             }
             Method::PeeringRemoveBootstrapEndpoint => {
@@ -238,11 +252,8 @@ impl Dispatcher {
                 )?;
                 let socket = usize::try_from(p.socket.ok_or(BAD)?).map_err(|_| BAD)?;
                 let endpoint = p.endpoint.ok_or(BAD)?.parse().map_err(|_| BAD)?;
-                let changed = node.peering_remove_bootstrap_endpoint(relation, socket, endpoint, wall)?;
-                Ok(Reply::PeeringRemoveBootstrapEndpoint(proto::PeeringMaterialAccepted {
-                    accepted: Some(true),
-                    changed: Some(changed),
-                }))
+                let changed = node.apply_remove_bootstrap_endpoint(relation, socket, endpoint, wall)?;
+                Ok(Reply::PeeringRemoveBootstrapEndpoint(local_settings(node, Some(changed))))
             }
             Method::PeeringSetDht => {
                 let Operation::PeeringSetDht(p) = params else { return Err(BAD) };
@@ -254,7 +265,7 @@ impl Dispatcher {
                 let mode: bee_core::management::DhtMode =
                     wire::<crate::management_rpc::DhtModeName>(p.mode.ok_or(BAD)?)?.into();
                 let key_file = p.key_file.map(std::path::PathBuf::from);
-                let changed = node.peering_set_dht_binding(
+                let changed = node.apply_set_dht_binding(
                     relation,
                     ipv4_socket,
                     ipv6_socket,
@@ -264,10 +275,7 @@ impl Dispatcher {
                     p.bootstrap,
                     wall,
                 )?;
-                Ok(Reply::PeeringSetDht(proto::PeeringMaterialAccepted {
-                    accepted: Some(true),
-                    changed: Some(changed),
-                }))
+                Ok(Reply::PeeringSetDht(local_settings(node, Some(changed))))
             }
             Method::PeeringInstallRevocation => {
                 let Operation::PeeringInstallRevocation(p) = params else { return Err(BAD) };
@@ -286,7 +294,7 @@ impl Dispatcher {
                 };
                 let changed = node.install_peering_revocation(&bytes, root, network, revocation.relation)?;
                 Ok(Reply::PeeringInstallRevocation(proto::PeeringMaterialAccepted {
-                    accepted: Some(true), changed: Some(changed),
+                    accepted: Some(true), changed: Some(changed), ..Default::default()
                 }))
             }
             Method::TicketsInspect => admin_artifacts::inspect(params, node, wall),

@@ -247,6 +247,8 @@ fn create_network_inner(
         );
     }
     let desired = NetworkConfig {
+        policies: Default::default(),
+        clear: Default::default(),
         network,
         epoch: 1,
         realm: Some(realm),

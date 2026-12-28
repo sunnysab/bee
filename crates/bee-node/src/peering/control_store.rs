@@ -1,4 +1,4 @@
-//! 统一 Peering 本地控制材料的持久化：签发委托、发现入口和会合配置。
+//! 保存管理员安装的访问凭据、签发委托、固定入口、关系 DHT 绑定和会合配置。
 //!
 //! 只恢复仍通过当前治理、有效期、权限和撤销水位验证的材料；活动会话和临时凭据
 //! 不写入磁盘，重启后重新建立。
@@ -206,8 +206,25 @@ impl Node {
     }
 
     pub(crate) fn persist_peering_control(&self) -> Result<()> {
+        self.publish_peering_control()?.unwrap_or(Ok(()))
+    }
+
+    pub(crate) fn save_peering_settings(&self) -> Option<&'static str> {
+        match self.publish_peering_control() {
+            Ok(Some(Ok(()))) => None,
+            Ok(Some(Err(_))) => Some("CONFIG_DIRECTORY_SYNC_FAILED"),
+            Ok(None) => Some("CONFIG_RUNTIME_ONLY"),
+            Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                Some("CONFIG_PERMISSION_DENIED")
+            }
+            Err(_) => Some("CONFIG_WRITE_FAILED"),
+        }
+    }
+
+    // 文件替换成功后，目录同步失败不等于文件没有更新。
+    fn publish_peering_control(&self) -> Result<Option<Result<()>>> {
         let Some(path) = &self.peering.enforcement.control_path else {
-            return Ok(());
+            return Ok(None);
         };
         let enforcement = &self.peering.enforcement;
         let mut store = PeeringControlFile {
@@ -248,18 +265,19 @@ impl Node {
                 key: encoding::hex(&key),
             });
         }
-        for credential in enforcement.credentials.values() {
+        for digest in &enforcement.persistent_credentials {
+            let credential = &enforcement.credentials[digest];
             store.credentials.push(STANDARD.encode(credential.encode()?));
         }
         let bytes = serde_json::to_vec(&store).map_err(|_| Error::Invalid("PEERING_CONTROL_ENCODE"))?;
         if bytes.len() > CONTROL_MAX_BYTES {
             return Err(Error::Invalid("PEERING_CONTROL_TOO_LARGE"));
         }
-        write_control(path, &bytes)
+        write_control(path, &bytes).map(Some)
     }
 }
 
-fn write_control(path: &Path, bytes: &[u8]) -> Result<()> {
+fn write_control(path: &Path, bytes: &[u8]) -> Result<Result<()>> {
     let parent = path
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -274,13 +292,13 @@ fn write_control(path: &Path, bytes: &[u8]) -> Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         fs::rename(&temp, path)?;
-        sync_directory(parent)?;
         Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);
     }
-    result
+    result?;
+    Ok(sync_directory(parent))
 }
 
 fn sync_directory(path: &Path) -> Result<()> {
@@ -437,6 +455,19 @@ mod tests {
             .unwrap()
             .sign(&remote_root)
             .unwrap();
+        let before = fs::read(&path).unwrap();
+        node.access_credential_datagram(&credential.encode().unwrap(), WALL)
+            .unwrap();
+        assert!(
+            node.peering
+                .enforcement
+                .credentials
+                .contains_key(&credential.digest().unwrap())
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        node.persist_peering_control().unwrap();
+        let snapshot: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(snapshot["credentials"].as_array().is_none_or(Vec::is_empty));
         node.install_peering_access_credential(
             &credential.encode().unwrap(),
             [2; 6],
@@ -457,6 +488,7 @@ mod tests {
         node.peering.enforcement.relation_dht_bindings.clear();
         node.peering.enforcement.privacy.rendezvous_controls.clear();
         node.peering.enforcement.credentials.clear();
+        node.peering.enforcement.persistent_credentials.clear();
         node.attach_peering_control_file(&path, WALL).unwrap();
         assert_eq!(node.peering_issuer_delegation(relation), Some(&delegation));
         assert!(node.peering.enforcement.credentials.contains_key(&digest));

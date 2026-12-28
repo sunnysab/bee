@@ -255,10 +255,8 @@ fn join_writes_one_protected_member_configuration() {
     let text = std::str::from_utf8(&bytes).unwrap();
     for comment in [
         "# Bee 成员配置",
-        "# 成员私钥文件",
         "# 本成员票据",
         "# 受信任的 Authority",
-        "# 成员持久状态",
         "# 本成员监听",
         "# 首次启动",
         "# 同用户管理",
@@ -280,11 +278,8 @@ fn join_writes_one_protected_member_configuration() {
     assert_eq!(config["roots"], json!([hex(&lab.authority.public())]));
     assert_eq!(config["bind"], json!([BIND]));
     assert_eq!(config["ticket_file"], json!(lab.device_ticket.to_string_lossy()));
-    assert_eq!(
-        config["identity_file"],
-        json!(lab.device.join("identity").to_string_lossy())
-    );
-    assert_eq!(config["state_dir"], json!(lab.device.join("state").to_string_lossy()));
+    assert!(config.get("identity_file").is_none());
+    assert!(config.get("state_dir").is_none());
     assert_eq!(mode(&lab.device.join("state")), 0o700);
     assert_eq!(
         config["bootstraps"],

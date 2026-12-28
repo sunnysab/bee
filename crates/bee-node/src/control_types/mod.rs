@@ -30,6 +30,8 @@ impl Wire<crate::management_rpc::PeeringMaterialAccepted> for p::PeeringMaterial
         Ok(crate::management_rpc::PeeringMaterialAccepted {
             accepted: self.accepted.ok_or(BAD)?,
             changed: self.changed,
+            durable: self.durable,
+            save_error: self.save_error,
         })
     }
 }

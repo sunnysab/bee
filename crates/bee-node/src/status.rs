@@ -115,8 +115,43 @@ pub struct TransportWaitResponse {
     pub reason: String,
 }
 
+/// 本侧当前的目标事实，缺失表示无法判断。
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+pub struct TargetStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ownership: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_owned: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_valid: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_ready: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relation_paths: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery_queue: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relation_queue: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_wait: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aggregate_queue: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privacy_ready: Option<bool>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodeStatusResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<TargetStatus>,
     #[serde(flatten)]
     pub node: NodeStatus,
     #[serde(flatten)]

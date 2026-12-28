@@ -874,7 +874,8 @@ fn a_generated_network_profile_is_accepted_by_join_and_never_replaced() {
     );
     assert_eq!(member["roots"], json!([authority["public"].as_str().unwrap()]));
     // `state/` 是刚刚由 `join` 建立的那一个，路径来自同一个状态目录。
-    assert_eq!(member["state_dir"], json!(seed.join("state").to_string_lossy()));
+    assert!(member.get("state_dir").is_none());
+    assert!(seed.join("state").is_dir());
     assert_eq!(member["initialize"], true);
     assert_eq!(member["alias"], "bee");
 }

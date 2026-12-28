@@ -173,10 +173,6 @@ impl PrivacyWireState {
         self.clear_relation(relation, false);
     }
 
-    pub(crate) fn clear_relation_runtime(&mut self, relation: PeeringRelationId) {
-        self.clear_relation(relation, false);
-    }
-
     pub(super) fn clear_relation(&mut self, relation: PeeringRelationId, retire_controls: bool) {
         let revoked_relays: Vec<RelayId> = self
             .providers

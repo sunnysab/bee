@@ -14,6 +14,9 @@ pub(super) fn network_plan(out: &mut impl Write, summary: &NetworkPlanSummary) -
         summary.unchanged.len(),
         summary.packet_acl_specs.len()
     )?;
+    for (i, change) in summary.preview.iter().enumerate() {
+        writeln!(out, "  {}. {change}", i + 1)?;
+    }
     for (label, entries) in [
         ("新增", &summary.to_add),
         ("更新", &summary.to_update),

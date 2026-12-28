@@ -856,16 +856,9 @@ impl Node {
         if self.peering_access_credential_current(&request, wall, 5) {
             return Ok(());
         }
-        if self
-            .peering
-            .enforcement
-            .access_requested
-            .get(&request)
-            .is_some_and(|at| wall.saturating_sub(*at) < 2)
-        {
+        if !self.peering.enforcement.access_requested.begin(request, now)? {
             return Ok(());
         }
-        self.peering.enforcement.access_requested.insert(request, wall);
         self.peering_ensure_member_credential(relation, wall, now)?;
         if self.peering_can_issue_purpose(relation, DELEGATION_PURPOSE_ACCESS, wall) {
             let query = self.peering_signed_access_query_bytes(relation, request, wall)?;

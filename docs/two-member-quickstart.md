@@ -49,7 +49,7 @@ exit
 
 #### 2. 管理员创建网络并签发
 
-在管理员主机的普通用户 shell 中，先将下列两个值替换为上一步取得的公钥，然后执行。运行目录须可写，`mktemp` 创建独立的私有目录；请记录输出的路径。
+在管理员主机的普通用户 shell 中，填入上一步的设备公钥和双方确认的可达外层地址，然后执行。运行目录须可写，`mktemp` 创建独立的私有目录；请记录输出的路径。
 
 ```bash
 set -euo pipefail
@@ -57,29 +57,29 @@ umask 077
 BEE=/usr/local/bin/bee
 A_PUBLIC='替换为 A 的 public'
 B_PUBLIC='替换为 B 的 public'
+A_ENDPOINT='替换为从 B 可达的 A 外层 IPv4:端口'
+B_ENDPOINT='替换为从 A 可达的 B 外层 IPv4:端口'
 LAB=$(mktemp -d "$PWD/bee-admin.XXXXXX")
 echo "管理员材料：$LAB"
 "$BEE" network create --json --name two --cidr 172.29.0.0/24 "$LAB/net"
-"$BEE" network member add --network "$LAB/net" --public "$A_PUBLIC" \
+"$BEE" network invite "$LAB/net" --public "$A_PUBLIC" \
   --address 172.29.0.1 --out "$LAB/pkg-a"
-"$BEE" network member add --network "$LAB/net" --public "$B_PUBLIC" \
-  --address 172.29.0.2 --out "$LAB/pkg-b"
-"$BEE" network member refresh --network "$LAB/net" --public "$A_PUBLIC" --out "$LAB/pkg-a-current"
+"$BEE" network invite "$LAB/net" --public "$B_PUBLIC" \
+  --address 172.29.0.2 --bootstrap "$LAB/pkg-a/member.tckt" "$A_ENDPOINT" --out "$LAB/pkg-b"
+"$BEE" network member refresh "$LAB/net" --public "$A_PUBLIC" --bootstrap "$LAB/pkg-b/member.tckt" "$B_ENDPOINT" --out "$LAB/pkg-a-current"
 ```
 
 A 的包在 B 加入后刷新，使两份包都包含双方的治理状态。命令输出目录必须不存在。管理员须保管 `$LAB/net/authority.identity`，并通过独立可信渠道向两端提供 `network create --json` 输出的 `network` 和 `authority_public`，供入网时核对。成员包包含限时邀请票和永久成员证书；邀请过期不会使永久证书失效，旧包也必须保护或销毁。有关凭据、撤销和有效期的限制见[身份与入网材料](node-provisioning.md)。
 
-#### 3. 交付成员包和对端票据
+#### 3. 交付成员包
 
-以下命令在管理员同一 shell 中执行。先确认 SSH 主机身份及接收账户，且远端 `~/bee-incoming` 不存在；如果中途失败，不要盲目覆盖残留目录。每端只接收自己的成员包和对端的公开成员票据，不发送另一端的身份私钥或管理员私钥。
+以下命令在管理员同一 shell 中执行。先确认 SSH 主机身份及接收账户，且远端 `~/bee-incoming` 不存在；如果中途失败，不要盲目覆盖残留目录。每端只接收自己的成员包，内含对端的公开成员票据，不发送另一端的身份私钥或管理员私钥。
 
 ```bash
 ssh bee-a 'umask 077; mkdir -m 700 ~/bee-incoming'
 ssh bee-b 'umask 077; mkdir -m 700 ~/bee-incoming'
 scp -r "$LAB/pkg-a-current" bee-a:bee-incoming/package
-scp "$LAB/pkg-b/member.tckt" bee-a:bee-incoming/peer.tckt
 scp -r "$LAB/pkg-b" bee-b:bee-incoming/package
-scp "$LAB/pkg-a-current/member.tckt" bee-b:bee-incoming/peer.tckt
 ```
 
 在 A、B 各自以接收账户运行以下命令，再进入 root shell。`INCOMING` 展开为该账户的绝对路径；不要用其他用户可写的目录作为交付入口。
@@ -91,38 +91,25 @@ sudo -s
 # 将下面路径替换为接收账户打印的 $INCOMING，例如 /home/alice/bee-incoming。
 INCOMING=/home/接收账户/bee-incoming
 install -d -m 700 /var/lib/bee-demo/package
-for f in invite.tckt member.tckt governance.snap network.toml member.toml.template; do
+for f in invite.tckt member.tckt governance.snap membership.toml bootstrap.tckt; do
   install -m 600 "$INCOMING/package/$f" "/var/lib/bee-demo/package/$f"
 done
-install -m 600 "$INCOMING/peer.tckt" /var/lib/bee-demo/peer.tckt
+ROOT='替换为独立取得的 authority_public'
+NETWORK='替换为独立取得的 network'
 ```
 
-后续各端命令都在这个 root shell 中执行。各端查看 `/var/lib/bee-demo/package/member.toml.template` 中的 `root`，与独立渠道取得的 Authority 公钥比较；入网后还要核对输出的网络 ID 和节点。不要只依赖与包一起传来的声明。包导入后可在确认备份和接收目录归属后删除传输副本；管理员也应按凭据策略处理旧包。
+后续各端命令都在这个 root shell 中执行。可先用 `bee join /var/lib/bee-demo/package /var/lib/bee-demo --check` 核对根公钥与网络 ID，安装时用参数强制比对；入网后还要核对输出的网络 ID 和节点。不要只依赖与包一起传来的声明。包导入后可在确认备份和接收目录归属后删除传输副本；管理员也应按凭据策略处理旧包。
 
 #### 4. 各端入网并配置 TUN
 
-在 A 的 root shell 填入实际地址后执行：
+分别在 A、B 填入各自实际本机地址。先生成宿主策略，再交给 `join`：
 
 ```bash
-A_OUTER='替换为 A 本机外层 IPv4:51820'
-B_ENDPOINT='替换为从 A 可达的 B 外层 IPv4:端口'
-/usr/local/bin/bee member join --json --package /var/lib/bee-demo/package \
-  --bind "$A_OUTER" --bootstrap /var/lib/bee-demo/peer.tckt "$B_ENDPOINT" \
-  --local-socket /var/lib/bee-demo
+OUTER='替换为本机外层 IPv4:51820'
 /usr/local/bin/bee member host-config --tun-name bee --prefix 172.29.0.0/24 /var/lib/bee-demo/host.toml
-sed -i '1i host_config = "/var/lib/bee-demo/host.toml"' /var/lib/bee-demo/member.toml
-```
-
-在 B 的 root shell 对调本机与对端：
-
-```bash
-B_OUTER='替换为 B 本机外层 IPv4:51820'
-A_ENDPOINT='替换为从 B 可达的 A 外层 IPv4:端口'
-/usr/local/bin/bee member join --json --package /var/lib/bee-demo/package \
-  --bind "$B_OUTER" --bootstrap /var/lib/bee-demo/peer.tckt "$A_ENDPOINT" \
-  --local-socket /var/lib/bee-demo
-/usr/local/bin/bee member host-config --tun-name bee --prefix 172.29.0.0/24 /var/lib/bee-demo/host.toml
-sed -i '1i host_config = "/var/lib/bee-demo/host.toml"' /var/lib/bee-demo/member.toml
+/usr/local/bin/bee join /var/lib/bee-demo/package /var/lib/bee-demo --json \
+  --bind "$OUTER" --host-config /var/lib/bee-demo/host.toml \
+  --expect-root "$ROOT" --expect-network "$NETWORK"
 ```
 
 `join` 只生成配置和状态，不启动进程；它会把对端票据导入本机状态目录。核对 `joined` 输出中的网络和节点与事先确认的信息一致，再继续。自定义 host 配置避免依赖机器已有的 `/etc/bee/host.toml`。`bee` TUN 名也必须未被其他接口占用；需要不同名称时，两端可分别修改 `--tun-name`。
@@ -132,7 +119,7 @@ sed -i '1i host_config = "/var/lib/bee-demo/host.toml"' /var/lib/bee-demo/member
 在 A、B 各自的 root shell 前台运行：
 
 ```bash
-/usr/local/bin/bee member run --mode host /var/lib/bee-demo/member.toml
+/usr/local/bin/bee up --mode host --config /var/lib/bee-demo/member.toml
 ```
 
 保持两个进程运行，另开各自的终端检查（控制目录为 root 私有目录，因此这里用 `sudo`）：

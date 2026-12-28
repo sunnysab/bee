@@ -20,7 +20,7 @@ bee doctor --config C:\path\to\member.toml --only dataplane
 
 `--only` 接受 `version`、`config`、`ports`、`governance`、`connectivity`、`dataplane` 或 `firewall`。检查出现错误时退出码为 1，参数错误为 2，仅有警告时为 0。JSON 输出的 `schema` 为 `bee.doctor.v1`，`checks` 中每项包含 `name`、`status`（`ok`、`warning` 或 `error`）和 `detail`，顶层还包含 `errors` 和 `warnings` 数量。
 
-指定 `--target` 后按目标地址和端口检查本机状态，需同时指定 `--tcp PORT` 或 `--udp PORT`，如需指定 `--only`，只接受 `--only connectivity`。命令不会连接对端。跨网关系逐条报告 `active`、`selected_path` 和 `missing[]`，但不证明目标应用已经收到业务。详见[按目标地址和端口诊断](operations.md#按目标地址和端口诊断)。
+指定 `--target` 后按目标地址和端口检查本机状态，需同时指定 `--tcp PORT` 或 `--udp PORT`，如需指定 `--only`，只接受 `--only connectivity`。命令不会连接对端。只读检查按目标过滤归属、凭据、路径和队列。本机看不到的事实显示为未知，认证路径就绪不代表目标应用已收到业务。详见[按目标地址和端口诊断](operations.md#按目标地址和端口诊断)。
 
 ## 检查范围
 

@@ -265,33 +265,85 @@ pub fn name_for_member_config(path: &Path) -> Option<String> {
         .map(|network| network.name)
 }
 
+/// 管理认证使用同一次注册表选择得到的网络和身份，显式入口不附带信任信息。
+pub struct ControlTarget {
+    pub socket: PathBuf,
+    pub network: Option<bee_core::NetworkId>,
+    pub signer_file: Option<PathBuf>,
+}
+
+pub fn control_target(
+    socket: Option<PathBuf>,
+    instance: Option<&Instance>,
+    admin: bool,
+) -> Result<ControlTarget, SelectionError> {
+    if let Some(socket) = socket {
+        if instance.is_some() {
+            return Err(SelectionError::ConflictingTargets);
+        }
+        return Ok(ControlTarget {
+            socket,
+            network: None,
+            signer_file: None,
+        });
+    }
+    if admin {
+        let entry = resolve(instance)?;
+        let network = bee_core::encoding::decode(&entry.network)
+            .ok_or_else(|| SelectionError::InvalidEntry(entry.member_config, "网络 ID 无效".into()))?;
+        Ok(ControlTarget {
+            socket: entry.admin_socket.ok_or(SelectionError::NoAdmin(entry.instance))?,
+            network: Some(network),
+            signer_file: entry.signer_file,
+        })
+    } else {
+        let directory = directory();
+        let registry = load_public(&directory).map_err(|error| SelectionError::Registry(directory, error))?;
+        let entry = registry.select(instance)?;
+        Ok(ControlTarget {
+            socket: entry
+                .member_socket
+                .clone()
+                .ok_or_else(|| SelectionError::NoMemberSocket(entry.instance.clone()))?,
+            network: None,
+            signer_file: None,
+        })
+    }
+}
+
 pub fn control_socket(
     socket: Option<PathBuf>,
     instance: Option<&Instance>,
     admin: bool,
 ) -> Result<PathBuf, SelectionError> {
-    if let Some(path) = socket {
-        if instance.is_some() {
-            return Err(SelectionError::ConflictingTargets);
-        }
-        return Ok(path);
-    }
-    if admin {
-        let network = resolve(instance)?;
-        network.admin_socket.ok_or(SelectionError::NoAdmin(network.instance))
-    } else {
-        let directory = directory();
-        let registry = load_public(&directory).map_err(|error| SelectionError::Registry(directory, error))?;
-        let network = registry.select(instance)?;
-        network
-            .member_socket
-            .clone()
-            .ok_or_else(|| SelectionError::NoMemberSocket(network.instance.clone()))
-    }
+    Ok(control_target(socket, instance, admin)?.socket)
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+/// Linux 独立成员的缺省路径。只按配置文件所在目录推导，不访问注册表或改写配置。
+#[cfg(target_os = "linux")]
+pub struct MemberPaths {
+    pub identity_file: PathBuf,
+    pub ticket_file: PathBuf,
+    pub state_dir: PathBuf,
+    pub control_socket: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl MemberPaths {
+    pub fn for_config(config: &Path) -> io::Result<Self> {
+        let path = std::path::absolute(config)?;
+        let directory = path.parent().ok_or_else(|| invalid("invalid member_config"))?;
+        Ok(Self {
+            identity_file: directory.join("identity"),
+            ticket_file: directory.join("member.tckt"),
+            state_dir: directory.join("state"),
+            control_socket: directory.join("member.sock"),
+        })
+    }
 }
 
 /// 成员配置中注册表需要核对的路径和公钥视图；其余成员字段不在此处解释。
@@ -389,16 +441,25 @@ fn parse_entry(path: &Path, bytes: &[u8]) -> io::Result<Network> {
     let expected = hex::<6>(&raw.network, "network identifier")?;
     let member = protected(&raw.member_config, MAX_CONFIG).map_err(|e| invalid(format!("member_config: {e}")))?;
     let member = member_view(&member)?;
-    let ticket_path = member
-        .ticket_file
-        .as_deref()
-        .ok_or_else(|| invalid("missing ticket_file"))?;
-    let ticket = protected(Path::new(ticket_path), TICKET_LEN).map_err(|e| invalid(format!("ticket_file: {e}")))?;
+    #[cfg(target_os = "linux")]
+    let defaults = MemberPaths::for_config(&raw.member_config)?;
+    let ticket_path = match member.ticket_file.as_deref() {
+        Some(path) => Path::new(path),
+        #[cfg(target_os = "linux")]
+        None => &defaults.ticket_file,
+        #[cfg(windows)]
+        None => return Err(invalid("missing ticket_file")),
+    };
+    let ticket = protected(ticket_path, TICKET_LEN).map_err(|e| invalid(format!("ticket_file: {e}")))?;
     let ticket = Ticket::decode(&ticket).map_err(|e| invalid(format!("invalid ticket: {e}")))?;
     if ticket.claims.network != expected {
         return Err(invalid("network does not match member ticket"));
     }
-    let member_socket = absolute_text(member.control_socket.as_deref(), "control_socket")?;
+    let member_socket = match member.control_socket.as_deref() {
+        #[cfg(target_os = "linux")]
+        None => defaults.control_socket,
+        socket => absolute_text(socket, "control_socket")?,
+    };
     if raw
         .member_socket
         .as_ref()
@@ -649,7 +710,7 @@ mod tests {
             u64::from_be_bytes(bee_core::random().unwrap())
         ));
         fs::create_dir(&directory).unwrap();
-        let ticket_path = directory.join("ticket");
+        let ticket_path = directory.join("member.tckt");
         let member_path = directory.join("member.toml");
         let issuer = Identity::generate().unwrap();
         let ticket = Ticket::sign(
@@ -683,7 +744,19 @@ mod tests {
             "01".repeat(6),
             member_path.display()
         );
-        assert!(parse_entry(Path::new("home.toml"), entry.as_bytes()).is_ok());
+        assert_eq!(
+            parse_entry(Path::new("home.toml"), entry.as_bytes())
+                .unwrap()
+                .member_socket,
+            Path::new("/tmp/member.sock")
+        );
+        fs::write(&member_path, b"# use adjacent member files\n").unwrap();
+        assert_eq!(
+            parse_entry(Path::new("home.toml"), entry.as_bytes())
+                .unwrap()
+                .member_socket,
+            directory.join("member.sock")
+        );
         assert!(parse_entry(Path::new("other.toml"), entry.as_bytes()).is_err());
         assert!(
             parse_entry(

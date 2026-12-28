@@ -4,6 +4,7 @@ mod admin_artifacts;
 mod audit;
 pub mod bridge;
 mod connectivity;
+pub(crate) mod first_packet;
 use crate::local_control as control;
 pub mod dns;
 mod event;

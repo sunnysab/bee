@@ -23,6 +23,34 @@ use toml_edit::{DocumentMut, Item, Table};
 const BAD: Error = Error::Rpc(RpcFailure::InvalidArgument);
 const HISTORY: usize = 64;
 
+#[derive(Debug, thiserror::Error)]
+#[error("{stage}")]
+struct WriteFailure {
+    stage: &'static str,
+    #[source]
+    source: std::io::Error,
+}
+
+fn write_failure(stage: &'static str) -> impl FnOnce(std::io::Error) -> Error {
+    move |source| std::io::Error::new(source.kind(), WriteFailure { stage, source }).into()
+}
+
+fn rejection(error: &Error) -> &'static str {
+    match error {
+        Error::Rpc(failure) => failure.reason(),
+        Error::Io(source) if source.kind() == std::io::ErrorKind::PermissionDenied => "CONFIG_PERMISSION_DENIED",
+        Error::Io(source)
+            if source
+                .get_ref()
+                .is_some_and(|cause| cause.is::<member_config::MemberDiagnostic>()) =>
+        {
+            "CONFIG_INVALID"
+        }
+        Error::Io(_) => "CONFIG_IO_FAILED",
+        _ => "CONFIG_REJECTED",
+    }
+}
+
 fn log_rejected(field: Option<&str>, reason: &str) {
     super::output::emit_level("warn", || super::NodeEvent::ConfigRejected {
         field: field.unwrap_or("unknown").to_owned(),
@@ -130,6 +158,10 @@ impl Reload {
             failed_dataplane: false,
             failed_connectivity: connectivity::ReloadFields::default(),
         })
+    }
+
+    pub(super) fn update_bind_interfaces(&mut self, names: &[Option<String>]) {
+        names.clone_into(&mut self.bind_interfaces);
     }
 
     pub fn get(&self) -> ConfigSnapshot {
@@ -420,7 +452,7 @@ impl Reload {
         self.apply_inner(generation, patch, durable, context)
             .inspect_err(|error| {
                 let field = patch_field(patch);
-                log_rejected(field.as_deref(), &error.to_string());
+                log_rejected(field.as_deref(), rejection(error));
             })
     }
 
@@ -460,18 +492,19 @@ impl Reload {
             if candidate.path_policy.is_some() {
                 // Keep readiness validation, disk CAS and policy publication in one owner turn.
                 // The ordinary asynchronous writer remains unchanged for other reloads.
-                let synced = replace_config(&path, &expected, &output)?;
-                self.disk_synced = synced;
-                self.source_changed = false;
-                self.disk = bytes;
-                return Ok(Apply::Complete(self.activate(
-                    candidate,
-                    generation,
-                    reload_id,
-                    true,
-                    (!synced).then_some("CONFIG_DIRECTORY_SYNC_FAILED"),
-                    context,
-                )));
+                let result = replace_config(&path, &expected, &output);
+                return self
+                    .finish_write(
+                        PreparedReload {
+                            candidate,
+                            generation,
+                            reload_id,
+                            bytes,
+                        },
+                        result,
+                        context,
+                    )
+                    .map(Apply::Complete);
             }
             let worker = tokio::task::spawn_blocking(move || replace_config(&path, &expected, &output));
             self.writing = true;
@@ -500,7 +533,25 @@ impl Reload {
         let synced = match result {
             Ok(synced) => synced,
             Err(error) => {
-                log_rejected(changed_field(&prepared.candidate.changes), &error.to_string());
+                if let Error::Io(source) = &error
+                    && let Some(write) = source.get_ref().and_then(|cause| cause.downcast_ref::<WriteFailure>())
+                {
+                    let reason = if source.kind() == std::io::ErrorKind::PermissionDenied {
+                        "CONFIG_PERMISSION_DENIED"
+                    } else {
+                        write.stage
+                    };
+                    self.disk_synced = false;
+                    return Ok(self.activate(
+                        prepared.candidate,
+                        prepared.generation,
+                        prepared.reload_id,
+                        false,
+                        Some(reason),
+                        context,
+                    ));
+                }
+                log_rejected(changed_field(&prepared.candidate.changes), rejection(&error));
                 if matches!(error, Error::Rpc(RpcFailure::StaleVersion)) {
                     self.source_changed = true;
                 }
@@ -572,7 +623,7 @@ impl Reload {
         if let Some((policy, authority)) = candidate.path_policy.take()
             && let Err(error) = node.set_path_policy(policy, authority, context.wall, context.now)
         {
-            let message = error.to_string();
+            let message = rejection(&error).to_owned();
             log_rejected(changed_field(&candidate.changes), &message);
             let status = ConfigReloadStatus {
                 reload_id,
@@ -593,7 +644,7 @@ impl Reload {
                     .map(|entry| (entry.relation, entry.guest, entry.valid_until)),
             )
         {
-            let message = error.to_string();
+            let message = rejection(&error).to_owned();
             log_rejected(changed_field(&candidate.changes), &message);
             let status = ConfigReloadStatus {
                 reload_id,
@@ -866,7 +917,7 @@ pub(super) fn replace_file(path: &Path, expected: &[u8], bytes: &[u8]) -> Result
     let parent = path.parent().ok_or(BAD)?;
     let name = path.file_name().ok_or(BAD)?;
     if parent.canonicalize()? != parent {
-        return Err(Error::Invalid("UNSAFE_CONFIG_DIRECTORY"));
+        return Err(Error::Rpc(RpcFailure::PermissionDenied));
     }
     let dir = OpenOptions::new()
         .read(true)
@@ -874,7 +925,7 @@ pub(super) fn replace_file(path: &Path, expected: &[u8], bytes: &[u8]) -> Result
         .open(parent)?;
     let metadata = dir.metadata()?;
     if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o022 != 0 {
-        return Err(Error::Invalid("UNSAFE_CONFIG_DIRECTORY"));
+        return Err(Error::Rpc(RpcFailure::PermissionDenied));
     }
     let anchored = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
     let target = anchored.join(name);
@@ -925,14 +976,15 @@ pub(super) fn replace_file(path: &Path, expected: &[u8], bytes: &[u8]) -> Result
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&temporary)?;
+        .open(&temporary)
+        .map_err(write_failure("CONFIG_CREATE_FAILED"))?;
     let write = (|| -> Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
+        file.write_all(bytes).map_err(write_failure("CONFIG_WRITE_FAILED"))?;
+        file.sync_all().map_err(write_failure("CONFIG_FILE_SYNC_FAILED"))?;
         if !unchanged()? {
             return Err(Error::Rpc(RpcFailure::StaleVersion));
         }
-        fs::rename(&temporary, &target)?;
+        fs::rename(&temporary, &target).map_err(write_failure("CONFIG_REPLACE_FAILED"))?;
         Ok(())
     })();
     if write.is_err() {

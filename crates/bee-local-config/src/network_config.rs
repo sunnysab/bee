@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, net::IpAddr, str::FromStr};
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
 
+mod policies;
 const BAD: Error = Error::Decode(DecodeError::InvalidValue {
     field: "network configuration",
     reason: "invalid field or value",
@@ -148,6 +149,26 @@ struct RawDnsAlias {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawNetwork {
+    governance_root: Option<Hex<32>>,
+    #[serde(default)]
+    policy_versions: BTreeMap<String, Hex<32>>,
+    #[serde(default)]
+    removed_access: Vec<policies::RemovedAccess>,
+    #[serde(default)]
+    path_policies: Vec<policies::RawPutPathPolicy>,
+    #[serde(default)]
+    firewall: Vec<policies::RawFirewallRule>,
+    #[serde(default)]
+    peering_relations: Vec<policies::RawPeeringRelation>,
+    #[serde(default)]
+    peering_discovery: Vec<policies::RawPeeringDiscoveryPolicy>,
+    #[serde(default)]
+    peering_access: Vec<policies::RawPeeringAccessRule>,
+    #[serde(default)]
+    peering_relay: Vec<policies::RawPeeringRelayPolicy>,
+    #[serde(default)]
+    peering_resources: Vec<policies::RawPeeringResourcesPolicy>,
+
     network: Hex<6>,
     epoch: Unsigned,
     realm: Option<Identifier<RealmId>>,
@@ -193,12 +214,35 @@ struct RawMember {
 struct RawAcl {
     rule: Option<Identifier<RuleId>>,
     id: Option<String>,
-    subject: Hex<32>,
-    target_node: Option<Hex<32>>,
+    subject: IdentityRef,
+    target_node: Option<IdentityRef>,
     resource: Option<Identifier<ResourceId>>,
     #[serde(with = "EffectName")]
     effect: Effect,
     valid_until: Term,
+}
+
+/// 名称只用于编辑提示，授权永远绑定随名称给出的固定身份。
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum IdentityRef {
+    Id(Hex<32>),
+    Named { name: String, node: Hex<32> },
+}
+impl IdentityRef {
+    fn resolve(self) -> Result<[u8; 32]> {
+        match self {
+            Self::Id(id) => Ok(id.0),
+            Self::Named { name, node } => {
+                Action::SetNodeName {
+                    node: node.0,
+                    name: Some(name),
+                }
+                .encode()?;
+                Ok(node.0)
+            }
+        }
+    }
 }
 
 impl RawAcl {
@@ -227,7 +271,7 @@ impl RawAcl {
             }
         };
         let resource = match (self.target_node, self.resource) {
-            (Some(node), None) => node_resource(&node.0),
+            (Some(node), None) => node_resource(&node.resolve()?),
             (None, Some(resource)) => resource.0,
             _ => {
                 return Err(DecodeError::InvalidValue {
@@ -239,7 +283,7 @@ impl RawAcl {
         };
         Ok(PutAclRule {
             rule,
-            subject: self.subject.0,
+            subject: self.subject.resolve()?,
             resource,
             effect: self.effect,
             valid_until: self.valid_until.0,
@@ -320,13 +364,123 @@ pub fn unknown_field(message: &str) -> bool {
     message.starts_with("unknown field ")
 }
 
-pub fn parse(bytes: &[u8]) -> Result<NetworkConfig> {
+const ACCESS: &[&str] = &[
+    "path_policies",
+    "firewall",
+    "peering_discovery",
+    "peering_access",
+    "peering_relay",
+    "peering_resources",
+    "node_default",
+    "acl",
+    "packet_acl",
+    "guest_policies",
+    "connectivity_policies",
+];
+
+/// 只拆分已验证的单文件。调用者负责在新位置以不覆盖的方式发布两个文件。
+pub fn split(bytes: &[u8], access_file: &str) -> Result<(String, String)> {
+    let mut network = document(bytes)?;
+    let original = decode(network.clone())?;
+    if access_file.trim().is_empty() {
+        return Err(BAD);
+    }
+    let mut access = DocumentMut::new();
+    for key in ["network", "epoch"] {
+        access[key] = network[key].clone();
+    }
+    for &key in ACCESS {
+        if let Some(item) = network.remove(key) {
+            access[key] = item;
+        }
+    }
+    network["access_file"] = value(access_file);
+    let network = network.to_string();
+    let access = access.to_string();
+    if merge(document(network.as_bytes())?, document(access.as_bytes())?)? != original {
+        return Err(BAD);
+    }
+    Ok((network, access))
+}
+
+fn merge(mut network: DocumentMut, mut access: DocumentMut) -> Result<NetworkConfig> {
+    network.remove("access_file");
+    if ACCESS.iter().any(|key| network.contains_key(key)) {
+        return Err(Error::Invalid("NETWORK_CONFIG_ACCESS_CONFLICT"));
+    }
+    for (key, _) in access.iter() {
+        if !matches!(key, "network" | "epoch") && !ACCESS.contains(&key) {
+            return Err(Error::Invalid("NETWORK_CONFIG_ACCESS_FIELD"));
+        }
+    }
+    if !ACCESS.iter().any(|key| access.contains_key(key)) {
+        return Err(Error::Invalid("NETWORK_CONFIG_ACCESS_EMPTY"));
+    }
+    let mut binding = DocumentMut::new();
+    for key in ["network", "epoch"] {
+        binding[key] = access.remove(key).ok_or(BAD)?;
+    }
+    let binding = decode(binding)?;
+    for &key in ACCESS {
+        if let Some(item) = access.remove(key) {
+            network[key] = item;
+        }
+    }
+    let config = decode(network)?;
+    if (binding.network, binding.epoch) != (config.network, config.epoch) {
+        return Err(Error::Invalid("NETWORK_CONFIG_CONTEXT_MISMATCH"));
+    }
+    Ok(config)
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn read_declaration(path: &std::path::Path) -> Result<Vec<u8>> {
+    crate::protected(path, NetworkConfig::MAX_BYTES).map_err(|e| match e {
+        crate::ConfigError::Io(e) => Error::Io(e),
+        _ => Error::Invalid("NETWORK_CONFIG_PROTECTED_FILE"),
+    })
+}
+
+/// 迁移历史单文件，仅返回待审阅的内容，绝不覆盖来源、写治理或重签。
+#[cfg(any(target_os = "linux", windows))]
+pub fn migrate(path: &std::path::Path, access_file: &str) -> Result<(String, String)> {
+    let mut doc = document(&read_declaration(path)?)?;
+    let original = decode(doc.clone())?;
+    if original
+        .ip_reservations
+        .values()
+        .any(|r| r.kind != AddressClaimKind::Static)
+    {
+        let rows = doc
+            .get_mut("ip_reservations")
+            .and_then(Item::as_array_of_tables_mut)
+            .ok_or(BAD)?;
+        rows.retain(|row| row.get("kind").and_then(Item::as_str) == Some("static"));
+        if rows.is_empty() {
+            doc.remove("ip_reservations");
+        }
+    }
+    split(doc.to_string().as_bytes(), access_file)
+}
+/// 受保护的管理员入口。策略引用只解析一层，且相对于主文件解析。
+#[cfg(any(target_os = "linux", windows))]
+pub fn load(path: &std::path::Path) -> Result<NetworkConfig> {
+    let network = document(&read_declaration(path)?)?;
+    let Some(reference) = network.get("access_file") else {
+        return decode(network);
+    };
+    let reference = reference.as_str().filter(|s| !s.trim().is_empty()).ok_or(BAD)?;
+    let source = path.parent().ok_or(BAD)?.join(reference);
+    let access = document(&read_declaration(&source)?)?;
+    merge(network, access)
+}
+
+fn document(bytes: &[u8]) -> Result<DocumentMut> {
     if bytes.len() > NetworkConfig::MAX_BYTES {
         return Err(Error::Capacity(bee_core::CapacityError::NetworkConfig));
     }
     let text = std::str::from_utf8(bytes).map_err(|_| Error::Rpc(bee_core::RpcFailure::BadNetworkConfigToml))?;
-    // Keep the immutable document for deserialization so TOML is only parsed once.
-    let doc = text.parse::<toml_edit::Document<_>>().map_err(|error| {
+    let doc = text.parse::<DocumentMut>().map_err(|error| {
         let message = error.message();
         if message.contains("duplicate key") || message.starts_with("cannot extend value of type ") {
             DecodeError::InvalidValue {
@@ -338,7 +492,38 @@ pub fn parse(bytes: &[u8]) -> Result<NetworkConfig> {
             Error::Rpc(bee_core::RpcFailure::BadNetworkConfigToml)
         }
     })?;
-    let raw: RawNetwork = toml_edit::de::from_document(doc).map_err(|error| {
+    Ok(doc)
+}
+
+pub fn parse(bytes: &[u8]) -> Result<NetworkConfig> {
+    decode(document(bytes)?)
+}
+
+fn decode(doc: DocumentMut) -> Result<NetworkConfig> {
+    let clear = [
+        "path_policies",
+        "firewall",
+        "peering_relations",
+        "peering_discovery",
+        "peering_access",
+        "peering_relay",
+        "peering_resources",
+        "node_names",
+        "service_names",
+        "dns_aliases",
+        "members",
+        "acl",
+        "packet_acl",
+        "ip_pools",
+        "ip_reservations",
+        "guest_addresses",
+        "guest_policies",
+        "connectivity_policies",
+    ]
+    .into_iter()
+    .filter(|key| doc.get(key).and_then(Item::as_array).is_some_and(|a| a.is_empty()))
+    .collect();
+    let mut raw: RawNetwork = toml_edit::de::from_document(doc).map_err(|error| {
         if unknown_field(error.message()) {
             DecodeError::InvalidValue {
                 field: "network configuration",
@@ -350,6 +535,8 @@ pub fn parse(bytes: &[u8]) -> Result<NetworkConfig> {
         }
     })?;
     let mut config = NetworkConfig {
+        policies: policies::decode(&mut raw)?,
+        clear,
         network: raw.network.0,
         epoch: raw.epoch.0,
         realm: raw.realm.map(|id| id.0),
@@ -615,7 +802,7 @@ pub fn export_declarations(
     section(
         &mut doc,
         "ip_reservations",
-        "网络地址保留记录；省略手工静态记录会计划释放，自动固定记录由运行时保留。",
+        "网络地址保留记录；仅显式管理本集合时移除缺少的静态记录，自动地址由运行时保留。",
         c.ip_reservations.values().map(|c| {
             row([
                 ("claim", value(c.claim.to_string())),
@@ -659,7 +846,7 @@ pub fn export_declarations(
     section(
         &mut doc,
         "guest_policies",
-        "按资源配置访客租约；省略既有策略会恢复为禁用。",
+        "按资源配置访客租约；仅显式管理本集合时禁用缺少的策略。",
         c.guest_policies.values().map(|p| {
             row([
                 ("resource", value(p.resource.to_string())),
@@ -687,6 +874,7 @@ pub fn export_declarations(
             ])
         }),
     )?;
+    policies::export(&mut doc, &c.policies)?;
     let text = doc.to_string();
     if text.len() > NetworkConfig::MAX_BYTES {
         return Err(Error::Capacity(bee_core::CapacityError::NetworkConfig));

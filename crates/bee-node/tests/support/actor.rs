@@ -133,7 +133,7 @@ fn management(dir: &std::path::Path, name: &str, root: [u8; 32]) -> bee_local_co
     }
 }
 
-pub(super) fn prepare_management(dir: &Path, root: &Identity, identities: [Identity; 2], wall: u64) {
+pub(super) fn prepare_management(dir: &Path, root: &Identity, identities: Vec<(&str, Identity)>, wall: u64) {
     use bee_core::management::{self as gov, Action, Op, OperationClaims, PERMANENT, State};
 
     // Minimal durable counterpart of autonomy::tests::Lab::management_state:
@@ -167,15 +167,20 @@ pub(super) fn prepare_management(dir: &Path, root: &Identity, identities: [Ident
             lease_secs: 3600,
         }));
     }
-    for (i, identity) in identities.iter().enumerate() {
+    for (i, (role, identity)) in identities.iter().enumerate() {
+        let data = ticket(dir, role).claims.data;
         apply(Action::AddMember(gov::AddMember {
             group: None,
             node: identity.id(),
             expires: PERMANENT,
             relay: true,
-            data: true,
+            data,
         }));
-        let peer = &identities[1 - i];
+        // 纯中继只获得中继授权，不分配业务地址或业务 ACL。
+        if !data {
+            continue;
+        }
+        let peer = &identities[1 - i].1;
         apply(Action::PutAclRule(gov::PutAclRule {
             rule: [i as u8 + 1; 16].try_into().unwrap(),
             subject: identity.id(),
@@ -201,7 +206,7 @@ pub(super) fn prepare_management(dir: &Path, root: &Identity, identities: [Ident
             }));
         }
     }
-    for ((role, identity), state) in ["a", "b"].into_iter().zip(identities).zip([state.clone(), state]) {
+    for (role, identity) in identities {
         let owner = identity.id();
         // Production SDK first startup also accepts empty governance with a valid ticket.
         // Successful binding does not authorize communication: governance still fails closed
@@ -233,7 +238,7 @@ pub(super) fn prepare_management(dir: &Path, root: &Identity, identities: [Ident
             false,
         )
         .unwrap()
-        .commit(state)
+        .commit(state.clone())
         .unwrap();
     }
 }

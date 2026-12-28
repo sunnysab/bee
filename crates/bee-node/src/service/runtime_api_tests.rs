@@ -521,7 +521,12 @@ fn peering_delegation_and_bootstrap_are_authorized_journaled_writes() {
             let response = root(&mut lab, &mut rpc, method, good.clone(), None).await;
             check_error(&response, "INVALID_ARGUMENT");
             let first = root(&mut lab, &mut rpc, method, good.clone(), Some(KEY)).await;
-            assert_eq!(first["result"], json!({"accepted": true}), "{first}");
+            let expected = if method == "peering.set_bootstrap_endpoint" {
+                json!({"accepted":true,"durable":false,"save_error":"CONFIG_RUNTIME_ONLY"})
+            } else {
+                json!({"accepted":true})
+            };
+            assert_eq!(first["result"], expected, "{first}");
             match method {
                 "peering.install_issuer_delegation" => {
                     lab.nodes[0].peering.enforcement.issuer_delegations.remove(&relation);
@@ -586,7 +591,7 @@ fn peering_delegation_and_bootstrap_are_authorized_journaled_writes() {
         .await;
         assert_eq!(
             removed["result"],
-            json!({"accepted": true, "changed": true}),
+            json!({"accepted":true,"changed":true,"durable":false,"save_error":"CONFIG_RUNTIME_ONLY"}),
             "{removed}"
         );
         assert!(lab.nodes[0].peering.enforcement.endpoints.fixed(relation).is_empty());
@@ -621,7 +626,10 @@ fn peering_delegation_and_bootstrap_are_authorized_journaled_writes() {
             Some("remove-endpoint-next-key"),
         )
         .await;
-        assert_eq!(repeated["result"], json!({"accepted": true, "changed": false}));
+        assert_eq!(
+            repeated["result"],
+            json!({"accepted":true,"changed":false,"durable":false,"save_error":"CONFIG_RUNTIME_ONLY"})
+        );
         let restored = root(
             &mut lab,
             &mut rpc,
@@ -630,7 +638,10 @@ fn peering_delegation_and_bootstrap_are_authorized_journaled_writes() {
             Some("restore-endpoint-key"),
         )
         .await;
-        assert_eq!(restored["result"], json!({"accepted": true}));
+        assert_eq!(
+            restored["result"],
+            json!({"accepted":true,"durable":false,"save_error":"CONFIG_RUNTIME_ONLY"})
+        );
 
         let dht_lookup = json!({
             "relation": Hex(relation.bytes()),
@@ -650,7 +661,7 @@ fn peering_delegation_and_bootstrap_are_authorized_journaled_writes() {
         .await;
         assert_eq!(
             configured["result"],
-            json!({"accepted": true, "changed": true}),
+            json!({"accepted":true,"changed":true,"durable":false,"save_error":"CONFIG_RUNTIME_ONLY"}),
             "{configured}"
         );
         let binding = lab.nodes[0]
@@ -729,7 +740,10 @@ fn peering_delegation_and_bootstrap_are_authorized_journaled_writes() {
             Some("set-dht-off-first-key"),
         )
         .await;
-        assert_eq!(disabled["result"], json!({"accepted": true, "changed": true}));
+        assert_eq!(
+            disabled["result"],
+            json!({"accepted":true,"changed":true,"durable":false,"save_error":"CONFIG_RUNTIME_ONLY"})
+        );
         let binding = lab.nodes[0]
             .peering
             .enforcement
@@ -751,7 +765,10 @@ fn peering_delegation_and_bootstrap_are_authorized_journaled_writes() {
             Some("set-dht-off-second-key"),
         )
         .await;
-        assert_eq!(repeated["result"], json!({"accepted": true, "changed": false}));
+        assert_eq!(
+            repeated["result"],
+            json!({"accepted":true,"changed":false,"durable":false,"save_error":"CONFIG_RUNTIME_ONLY"})
+        );
         let wrong_issuer = PeeringIssuerDelegation::sign(
             &lab.root,
             NET,

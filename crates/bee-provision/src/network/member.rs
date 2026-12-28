@@ -128,24 +128,45 @@ pub struct MemberPackage {
 
 /// Adds a member and publishes its package.
 pub fn add_member(spec: &MemberAdd<'_>) -> Result<MemberPackage> {
+    invite_member(spec, None)
+}
+
+/// 邀请时可附带一个已知固定入口，票据在发布前校验并拷入包内。
+pub fn invite_member(spec: &MemberAdd<'_>, bootstrap: Option<Bootstrap<'_>>) -> Result<MemberPackage> {
     if spec.public == [0; 32] {
         return Err(Error::Rpc(RpcFailure::BadPublicKey));
     }
     if !(1..=3600).contains(&spec.valid_seconds) {
         return Err(Error::Rpc(RpcFailure::BadProvisionArguments));
     }
-    issue(spec.network, spec.public, spec.out, Some(spec))
+    issue(spec.network, spec.public, spec.out, Some(spec), bootstrap)
 }
 
 /// 刷新票据和快照，不改变成员授权。
 pub fn refresh_member(network: &Path, public: [u8; 32], out: &Path) -> Result<MemberPackage> {
+    refresh_invitation(network, public, out, None)
+}
+
+/// 使用当前治理快照和新的引导信息重新签发。
+pub fn refresh_invitation(
+    network: &Path,
+    public: [u8; 32],
+    out: &Path,
+    bootstrap: Option<Bootstrap<'_>>,
+) -> Result<MemberPackage> {
     if public == [0; 32] {
         return Err(Error::Rpc(RpcFailure::BadPublicKey));
     }
-    issue(network, public, out, None)
+    issue(network, public, out, None, bootstrap)
 }
 
-fn issue(directory: &Path, subject: [u8; 32], out: &Path, addition: Option<&MemberAdd<'_>>) -> Result<MemberPackage> {
+fn issue(
+    directory: &Path,
+    subject: [u8; 32],
+    out: &Path,
+    addition: Option<&MemberAdd<'_>>,
+    bootstrap: Option<Bootstrap<'_>>,
+) -> Result<MemberPackage> {
     let refresh = addition.is_none();
     let valid = addition.map_or(3600, |spec| spec.valid_seconds);
     let directory = fs::canonicalize(directory)?;
@@ -310,8 +331,12 @@ fn issue(directory: &Path, subject: [u8; 32], out: &Path, addition: Option<&Memb
         let snapshot = state.compact(&authority)?;
         (snapshot, super::export_config(&state, &config)?)
     };
-    // 包只声明需要核对的治理根，监听和本地路径由设备生成。
-    let template = format!("[management]\nroot = \"{}\"\n", hex(&authority.public()));
+    let context = PackageContext {
+        root: authority.public(),
+        epoch: config.epoch,
+        realm,
+        bootstrap,
+    };
     let parent = out
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -323,7 +348,7 @@ fn issue(directory: &Path, subject: [u8; 32], out: &Path, addition: Option<&Memb
     } else {
         parent
     };
-    let stage = stage_package(stage_parent, &invite, &certificate, &snapshot, &config_bytes, &template)?;
+    let stage = stage_package(stage_parent, &invite, &certificate, &snapshot, context)?;
     let output_name = out
         .file_name()
         .ok_or(Error::Rpc(RpcFailure::NetworkMemberPackagePath))?;
@@ -369,24 +394,56 @@ fn issue(directory: &Path, subject: [u8; 32], out: &Path, addition: Option<&Memb
     })
 }
 
+#[derive(Clone, Copy)]
+pub struct Bootstrap<'a> {
+    pub ticket: &'a Path,
+    pub endpoint: std::net::SocketAddr,
+}
+
+struct PackageContext<'a> {
+    root: [u8; 32],
+    epoch: u64,
+    realm: bee_core::management::RealmId,
+    bootstrap: Option<Bootstrap<'a>>,
+}
+
 fn stage_package(
     parent: &Path,
     invite: &[u8],
     certificate: &[u8],
     snapshot: &[u8],
-    config: &[u8],
-    template: &str,
+    context: PackageContext<'_>,
 ) -> Result<super::Temporary> {
     let stage = parent.join(format!(".bee-member-{}", hex(&bee_core::random::<16>()?)));
     DirBuilder::new().mode(0o700).create(&stage)?;
     let stage = super::Temporary(stage);
     fs::set_permissions(&stage.0, fs::Permissions::from_mode(0o700))?;
+    let mut manifest = format!(
+        "root = \"{}\"\nepoch = \"{}\"\nrealm = \"{}\"\n",
+        hex(&context.root),
+        context.epoch,
+        context.realm
+    );
+    if let Some(peer) = context.bootstrap {
+        if !bee_core::transport::is_unicast_target(peer.endpoint) {
+            return Err(RpcFailure::JoinBootstrapAddress.into());
+        }
+        let ticket = crate::device::ticket_file(peer.ticket)?;
+        ticket.verify(network_id(&context.root), &[context.root], crate::device::wall()?)?;
+        if ticket.claims.revoked {
+            return Err(RpcFailure::BootstrapTicketRevoked.into());
+        }
+        if ticket.claims.subject == Ticket::decode(invite)?.claims.subject {
+            return Err(RpcFailure::SelfBootstrapTicket.into());
+        }
+        manifest.push_str(&format!("bootstrap = \"{}\"\n", peer.endpoint));
+        write_file(&stage.0.join("bootstrap.tckt"), &ticket.encode()?)?;
+    }
     for (name, bytes) in [
         ("invite.tckt", invite),
         ("member.tckt", certificate),
         ("governance.snap", snapshot),
-        ("network.toml", config),
-        ("member.toml.template", template.as_bytes()),
+        ("membership.toml", manifest.as_bytes()),
     ] {
         write_file(&stage.0.join(name), bytes)?;
     }
@@ -465,9 +522,7 @@ pub fn issue_committed_member(spec: &CommittedMember<'_>) -> Result<MemberPackag
         .into_iter()
         .find(|claim| claim.node == node && claim.realm == spec.realm && claim.kind.is_static())
         .map(|claim| claim.address);
-    let config =
-        bee_local_config::network_config::export_network_toml(&state, spec.network, spec.epoch, Some(spec.realm))?
-            .into_bytes();
+
     let snapshot = state.compact(&authority)?;
     let (invite, certificate) = issue_tickets(
         &authority,
@@ -484,8 +539,13 @@ pub fn issue_committed_member(spec: &CommittedMember<'_>) -> Result<MemberPackag
             revoked: false,
         },
     )?;
-    let template = format!("[management]\nroot = \"{}\"\n", hex(&authority.public()));
-    let stage = stage_package(&parent, &invite, &certificate, &snapshot, &config, &template)?;
+    let context = PackageContext {
+        root: authority.public(),
+        epoch: spec.epoch,
+        realm: spec.realm,
+        bootstrap: None,
+    };
+    let stage = stage_package(&parent, &invite, &certificate, &snapshot, context)?;
     publish_directory(&stage.0, spec.out)?;
     if let Err(error) = File::open(&parent).and_then(|dir| dir.sync_all()) {
         return Err(UncertainOperation::ProvisionPublish.caused_by_path(&parent, error));

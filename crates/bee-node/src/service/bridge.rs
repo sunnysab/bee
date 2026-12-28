@@ -7,10 +7,7 @@ use self::forwarding::ForwardTo;
 use self::host::HostIo;
 use crate::Node;
 use crate::egress::TransmitOutcome;
-use bee_core::{
-    EpochId, Error, NodeId, Result,
-    peering::authorization::{AccessDirection, AccessRequest, PeeringRelationId},
-};
+use bee_core::{EpochId, Error, NodeId, Result, peering::authorization::PeeringRelationId};
 use bee_path::manager::{AggregatePacing, FlowKey};
 use bee_platform::tun::Tun;
 #[cfg(not(feature = "fuzzing"))]
@@ -24,96 +21,14 @@ use std::{
     net::IpAddr,
 };
 
-const PATH_WAIT_MS: u64 = 5_000;
-const MAX_WAITING_PACKETS: usize = 32;
-const MAX_WAITING_BYTES: usize = 32 * 1024;
-const MAX_RELATION_WAITING_PACKETS: usize = 64;
-const MAX_RELATION_WAITING_BYTES: usize = 64 * 1024;
-const MAX_DISCOVERY_WAITING_PACKETS: usize = 32;
-const MAX_DISCOVERY_WAITING_BYTES: usize = 32 * 1024;
-const RELATION_WAIT_MS: u64 = 5_000;
-
+use super::first_packet::{PATH_WAIT_MS, PeeringQueue, relation_request};
+pub use super::first_packet::{QueueStats, Stats};
 /// A controlled aggregate flow may retain at most this many plaintext IP packets.
 const MAX_QUEUED_PACKETS: usize = 64;
 /// Bound on the sum of the retained packets' actual `Vec::capacity`, not their lengths.
 const MAX_QUEUED_BYTES: usize = 128 * 1024;
 /// Reserved room for one next TUN read, so a full queue stops reading instead of dropping.
 const MAX_TUN_PACKET: usize = 65_535;
-
-#[derive(Default, Debug, Clone, serde::Serialize)]
-pub struct QueueStats {
-    pub pending: usize,
-    pub sent: u64,
-    pub total_wait_ms: u64,
-    pub max_wait_ms: u64,
-    pub full: u64,
-    pub invalidated: u64,
-    pub send_failed: u64,
-}
-
-impl QueueStats {
-    fn sent(&mut self, queued_at: u64, now: u64) {
-        let wait = now.saturating_sub(queued_at);
-        self.sent += 1;
-        self.total_wait_ms = self.total_wait_ms.saturating_add(wait);
-        self.max_wait_ms = self.max_wait_ms.max(wait);
-    }
-}
-
-#[derive(Default, Debug, Clone, serde::Serialize)]
-pub struct Stats {
-    pub reads: u64,
-    pub writes: u64,
-    pub no_tun: u64,
-    pub dropped: u64,
-    pub membership_controls: u64,
-    pub membership_accepted: u64,
-    pub membership_rejected: u64,
-    pub membership_transitions: u64,
-    pub membership_authorized: u64,
-    pub membership_denied: u64,
-    pub membership_last_rejection: Option<&'static str>,
-    pub membership_last_denial: Option<&'static str>,
-    pub sent: u64,
-    pub queued: u64,
-    pub queued_packets: usize,
-    pub queued_retained_bytes: usize,
-    pub queue_peak_bytes: usize,
-    pub paced: u64,
-    pub path_wait: QueueStats,
-    pub path_wait_expired: u64,
-    pub aggregate_queue: QueueStats,
-    pub relation_queue: QueueStats,
-    pub discovery_queue: QueueStats,
-}
-
-struct DestinationWait {
-    queued_at: u64,
-    flow: FlowKey,
-    packet: Vec<u8>,
-}
-
-struct RelationWait {
-    queued_at: u64,
-    relation: PeeringRelationId,
-    peer: NodeId,
-    flow: FlowKey,
-    packet: Vec<u8>,
-}
-
-fn relation_request(relation: PeeringRelationId, local: NodeId, peer: NodeId, flow: &FlowKey) -> AccessRequest {
-    AccessRequest {
-        relation,
-        direction: AccessDirection::LocalToRemote,
-        initiator: local,
-        target: peer,
-        initiator_address: flow.source,
-        target_address: flow.destination,
-        protocol: flow.protocol,
-        source_port: flow.source_port,
-        destination_port: flow.destination_port,
-    }
-}
 
 /// 仅保留尚未加密的本机 IP 包。
 struct Queued {
@@ -287,10 +202,7 @@ pub struct Bridge {
     queue: SendQueue,
     waiting: VecDeque<Waiting>,
     waiting_bytes: usize,
-    relation_waiting: VecDeque<RelationWait>,
-    relation_waiting_bytes: usize,
-    discovery_waiting: VecDeque<DestinationWait>,
-    discovery_waiting_bytes: usize,
+    peering_queue: PeeringQueue,
     membership: bee_core::multicast::membership::MembershipTable,
     effective_membership:
         BTreeMap<bee_core::multicast::membership::MembershipKey, bee_core::multicast::membership::FilterState>,
@@ -304,6 +216,28 @@ pub struct Bridge {
     pub stats: Stats,
 }
 impl Bridge {
+    /// 与 TUN 首包使用同一地址视图和目录。只观察，不发起发现、建流或选路。
+    pub(crate) fn target_status(
+        &self,
+        node: &Node,
+        destination: IpAddr,
+        service: Option<(u8, u16)>,
+        source: Option<IpAddr>,
+        wall: u64,
+        now: u64,
+    ) -> crate::status::TargetStatus {
+        let mut result = super::first_packet::target_status(node, destination, service, source, wall, now, routed_peer);
+        let matches = |flow: &FlowKey| {
+            flow.destination == destination && service.is_none_or(|s| s == (flow.protocol, flow.destination_port))
+        };
+        let (discovery, relation) = self.peering_queue.target_counts(matches);
+        result.discovery_queue = Some(discovery);
+        result.relation_queue = Some(relation);
+        result.path_wait = Some(self.waiting.iter().filter(|q| matches(&q.flow)).count() as u64);
+        result.aggregate_queue = Some(self.queue.packets.iter().filter(|q| matches(&q.flow)).count() as u64);
+        result
+    }
+
     pub(crate) fn host(tun: Tun, routes: bee_platform::routes::Routes) -> Self {
         Self {
             host: Some(HostIo::new(routes, tun)),
@@ -505,258 +439,55 @@ impl Bridge {
     }
 
     pub(crate) fn maintenance_delay(&self) -> std::time::Duration {
-        let idle = self.queue.len() == 0
-            && self.waiting.is_empty()
-            && self.relation_waiting.is_empty()
-            && self.discovery_waiting.is_empty();
+        let idle = self.queue.len() == 0 && self.waiting.is_empty() && self.peering_queue.usage().0 == 0;
         std::time::Duration::from_millis(if idle { 20 } else { 1 })
     }
 
     fn sync_queue_stats(&mut self) {
         self.stats.path_wait.pending = self.waiting.len();
         self.stats.aggregate_queue.pending = self.queue.len();
-        self.stats.relation_queue.pending = self.relation_waiting.len();
-        self.stats.discovery_queue.pending = self.discovery_waiting.len();
-        self.stats.queued_packets =
-            self.queue.len() + self.waiting.len() + self.relation_waiting.len() + self.discovery_waiting.len();
-        self.stats.queued_retained_bytes =
-            self.queue.retained + self.waiting_bytes + self.relation_waiting_bytes + self.discovery_waiting_bytes;
+        let (count, bytes) = self.peering_queue.usage();
+        self.stats.queued_packets = self.queue.len() + self.waiting.len() + count;
+        self.stats.queued_retained_bytes = self.queue.retained + self.waiting_bytes + bytes;
         self.stats.queue_peak_bytes = self.stats.queue_peak_bytes.max(self.stats.queued_retained_bytes);
     }
-
-    fn enqueue_discovery_waiting(&mut self, flow: FlowKey, mut packet: Vec<u8>, now: u64) -> bool {
-        packet.shrink_to_fit();
-        let bytes = self.discovery_waiting_bytes + packet.capacity();
-        if self.discovery_waiting.len() >= MAX_DISCOVERY_WAITING_PACKETS || bytes > MAX_DISCOVERY_WAITING_BYTES {
-            self.stats.discovery_queue.full += 1;
-            self.stats.dropped += 1;
-            return false;
-        }
-        self.discovery_waiting_bytes = bytes;
-        self.discovery_waiting.push_back(DestinationWait {
-            queued_at: now,
+    fn enqueue_discovery_waiting(&mut self, flow: FlowKey, packet: Vec<u8>, now: u64) -> bool {
+        let ok = self.peering_queue.push(
+            &mut self.stats,
+            (self.waiting.len(), self.waiting_bytes),
+            None,
             flow,
             packet,
-        });
+            now,
+        );
         self.sync_queue_stats();
-        true
+        ok
     }
-
-    fn flush_discovery_waiting(&mut self, node: &mut Node, (wall, now): (u64, u64)) {
-        if self.discovery_waiting.is_empty() {
-            return;
-        }
-        let mut remaining = VecDeque::new();
-        while let Some(queued) = self.discovery_waiting.pop_front() {
-            let capacity = queued.packet.capacity();
-            self.discovery_waiting_bytes = self.discovery_waiting_bytes.saturating_sub(capacity);
-            if now.saturating_sub(queued.queued_at) >= RELATION_WAIT_MS {
-                self.stats.discovery_queue.invalidated += 1;
-                self.stats.dropped += 1;
-                continue;
-            }
-            let destination = queued.flow.destination;
-            let Some((relation, peer)) = node.peering_relation_destination(destination, wall) else {
-                if node.peering_has_active_relation(wall) {
-                    self.discovery_waiting_bytes += capacity;
-                    remaining.push_back(queued);
-                } else {
-                    self.stats.discovery_queue.invalidated += 1;
-                    self.stats.dropped += 1;
-                }
-                continue;
-            };
-            if !node.peering_relation_owns_address(queued.flow.source, wall) {
-                self.stats.discovery_queue.invalidated += 1;
-                self.stats.dropped += 1;
-                continue;
-            }
-            let request = relation_request(relation, node.id(), peer, &queued.flow);
-            let route = node.peering_relation_route(destination, wall);
-            if route == Some((relation, peer)) {
-                match node.peering_relation_prepare_flow(request, wall, now) {
-                    Ok(true) => match self.local_relation(node, relation, peer, queued.packet, (wall, now)) {
-                        Ok(()) => self.stats.discovery_queue.sent(queued.queued_at, now),
-                        Err(error) => {
-                            self.stats.discovery_queue.send_failed += 1;
-                            self.stats.dropped += 1;
-                            node.record_drop(error);
-                        }
-                    },
-                    Ok(false) => {
-                        if !self.enqueue_relation_waiting(relation, peer, queued.flow, queued.packet, now) {
-                            self.stats.discovery_queue.invalidated += 1;
-                        }
-                    }
-                    Err(error) => {
-                        self.stats.discovery_queue.invalidated += 1;
-                        self.stats.dropped += 1;
-                        node.record_drop(error);
-                    }
-                }
-            } else {
-                match node.peering_relation_demand(request, wall, now) {
-                    Ok(()) => {
-                        if !self.enqueue_relation_waiting(relation, peer, queued.flow, queued.packet, now) {
-                            self.stats.discovery_queue.invalidated += 1;
-                        }
-                    }
-                    Err(error) => {
-                        self.stats.discovery_queue.invalidated += 1;
-                        self.stats.dropped += 1;
-                        node.record_drop(error);
-                    }
-                }
-            }
-        }
-        self.discovery_waiting = remaining;
-        self.sync_queue_stats();
-    }
-
     fn enqueue_relation_waiting(
         &mut self,
         relation: PeeringRelationId,
         peer: NodeId,
         flow: FlowKey,
-        mut packet: Vec<u8>,
+        packet: Vec<u8>,
         now: u64,
-    ) -> bool {
-        packet.shrink_to_fit();
-        let bytes = self.relation_waiting_bytes + packet.capacity();
-        if self.relation_waiting.len() >= MAX_RELATION_WAITING_PACKETS || bytes > MAX_RELATION_WAITING_BYTES {
-            self.stats.relation_queue.full += 1;
-            self.stats.dropped += 1;
-            return false;
-        }
-        self.relation_waiting_bytes = bytes;
-        self.relation_waiting.push_back(RelationWait {
-            queued_at: now,
-            relation,
-            peer,
+    ) {
+        self.peering_queue.push(
+            &mut self.stats,
+            (self.waiting.len(), self.waiting_bytes),
+            Some((relation, peer)),
             flow,
             packet,
-        });
+            now,
+        );
         self.sync_queue_stats();
-        true
     }
-
-    fn flush_relation_waiting(&mut self, node: &mut Node, (wall, now): (u64, u64)) {
-        if self.relation_waiting.is_empty() {
-            return;
+    fn flush_peering(&mut self, node: &mut Node, addresses: &BTreeMap<IpAddr, NodeId>, clock: (u64, u64)) {
+        let sent = self.stats.sent;
+        self.peering_queue.flush(node, &mut self.stats, addresses, clock);
+        if self.stats.sent > sent && !self.first_peering_tx && self.host.is_some() {
+            super::runtime::startup_stage("first_peering_tx");
+            self.first_peering_tx = true;
         }
-        let mut remaining = VecDeque::new();
-        let mut blocked: Vec<(PeeringRelationId, NodeId, FlowKey)> = Vec::new();
-        while let Some(queued) = self.relation_waiting.pop_front() {
-            let capacity = queued.packet.capacity();
-            self.relation_waiting_bytes = self.relation_waiting_bytes.saturating_sub(capacity);
-            let key = (queued.relation, queued.peer, queued.flow);
-            if blocked.contains(&key) {
-                self.relation_waiting_bytes += capacity;
-                remaining.push_back(queued);
-                continue;
-            }
-            if now.saturating_sub(queued.queued_at) >= RELATION_WAIT_MS {
-                self.stats.relation_queue.invalidated += 1;
-                self.stats.dropped += 1;
-                continue;
-            }
-            let destination = queued.flow.destination;
-            let selected = match node.peering_path_select(destination, queued.flow, queued.packet.len(), wall, now) {
-                Ok(selected) => selected,
-                Err(error) => {
-                    self.stats.relation_queue.invalidated += 1;
-                    self.stats.dropped += 1;
-                    node.record_drop(error);
-                    continue;
-                }
-            };
-            let mut keep = None;
-            match selected {
-                Some((_selected, meta)) if meta.kind == crate::peering::path::PathKind::Direct => {
-                    let request = relation_request(meta.relation, node.id(), meta.peer, &queued.flow);
-                    match node.peering_relation_prepare_flow(request, wall, now) {
-                        Ok(true) => {
-                            match self.local_relation(node, meta.relation, meta.peer, queued.packet, (wall, now)) {
-                                Ok(()) => self.stats.relation_queue.sent(queued.queued_at, now),
-                                Err(error) => {
-                                    self.stats.relation_queue.send_failed += 1;
-                                    self.stats.dropped += 1;
-                                    node.record_drop(error);
-                                }
-                            }
-                        }
-                        Ok(false) => keep = Some(queued),
-                        Err(error) => {
-                            self.stats.relation_queue.invalidated += 1;
-                            self.stats.dropped += 1;
-                            node.record_drop(error);
-                        }
-                    }
-                }
-                Some((_selected, meta)) if meta.kind == crate::peering::path::PathKind::Forwarded => {
-                    match self.local_forwarded(node, meta, queued.flow, &queued.packet, (wall, now)) {
-                        Ok(()) => self.stats.relation_queue.sent(queued.queued_at, now),
-                        Err(Error::Rpc(
-                            RpcFailure::PeeringNotReady | RpcFailure::Conflict | RpcFailure::PeeringMemberInactive,
-                        )) => keep = Some(queued),
-                        Err(error) => {
-                            self.stats.relation_queue.invalidated += 1;
-                            self.stats.dropped += 1;
-                            node.record_drop(error);
-                        }
-                    }
-                }
-                Some((_selected, meta)) if meta.kind == crate::peering::path::PathKind::Relayed => {
-                    let request = relation_request(meta.relation, node.id(), meta.peer, &queued.flow);
-                    match node.peering_relation_prepare_flow(request, wall, now) {
-                        Ok(true) => match self.local_relayed_relation(node, meta, &queued.packet, (wall, now)) {
-                            Ok(()) => self.stats.relation_queue.sent(queued.queued_at, now),
-                            Err(Error::Rpc(
-                                RpcFailure::PeeringNotReady | RpcFailure::Conflict | RpcFailure::PeeringMemberInactive,
-                            )) => keep = Some(queued),
-                            Err(error) => {
-                                self.stats.relation_queue.invalidated += 1;
-                                self.stats.dropped += 1;
-                                node.record_drop(error);
-                            }
-                        },
-                        Ok(false) => keep = Some(queued),
-                        Err(error) => {
-                            self.stats.relation_queue.invalidated += 1;
-                            self.stats.dropped += 1;
-                            node.record_drop(error);
-                        }
-                    }
-                }
-                Some(_) => {
-                    self.stats.relation_queue.invalidated += 1;
-                    self.stats.dropped += 1;
-                }
-                None => {
-                    if let Some((relation, peer)) = node.peering_relation_destination(destination, wall) {
-                        let request = relation_request(relation, node.id(), peer, &queued.flow);
-                        match node.peering_relation_demand(request, wall, now) {
-                            Err(error @ Error::Path(bee_core::PathError::PolicyNoRelayPath)) => {
-                                self.stats.relation_queue.invalidated += 1;
-                                self.stats.dropped += 1;
-                                node.record_drop(error);
-                            }
-                            _ => keep = Some(queued),
-                        }
-                    } else {
-                        self.stats.relation_queue.invalidated += 1;
-                        self.stats.dropped += 1;
-                    }
-                }
-            }
-            if let Some(pending) = keep {
-                blocked.push(key);
-                let capacity = pending.packet.capacity();
-                self.relation_waiting_bytes += capacity;
-                remaining.push_back(pending);
-            }
-        }
-        self.relation_waiting = remaining;
         self.sync_queue_stats();
     }
     fn is_pacing(error: &Error) -> bool {
@@ -834,10 +565,12 @@ impl Bridge {
                     if outcome.queued > 0 {
                         self.stats.queued += 1;
                     }
-                    self.stats.aggregate_queue.sent(queued.queued_at, now);
-                    // A retained packet may leave long after it was queued; the return window
-                    // starts at the actual send, not at the earlier enqueue.
-                    node.routing_note_egress(queued.peer, queued.flow.source, queued.flow.destination, now);
+                    if outcome.sent > 0 {
+                        self.stats.aggregate_queue.sent(queued.queued_at, now);
+                        // A retained packet may leave long after it was queued; the return window
+                        // starts at the actual send, not at the earlier enqueue.
+                        node.routing_note_egress(queued.peer, queued.flow.source, queued.flow.destination, now);
+                    }
                 }
                 Err(error) if Self::is_pacing(&error) => {
                     self.stats.paced += 1;
@@ -912,14 +645,7 @@ impl Bridge {
         self.stats.dropped += (self.queue.len() + self.waiting.len()) as u64;
         self.waiting.clear();
         self.waiting_bytes = 0;
-        self.stats.relation_queue.invalidated += self.relation_waiting.len() as u64;
-        self.stats.dropped += self.relation_waiting.len() as u64;
-        self.relation_waiting.clear();
-        self.relation_waiting_bytes = 0;
-        self.stats.discovery_queue.invalidated += self.discovery_waiting.len() as u64;
-        self.stats.dropped += self.discovery_waiting.len() as u64;
-        self.discovery_waiting.clear();
-        self.discovery_waiting_bytes = 0;
+        self.peering_queue.clear(&mut self.stats);
         self.queue = SendQueue::default();
         self.sync_queue_stats();
     }
@@ -950,8 +676,7 @@ impl Bridge {
                 self.deliver_relation(node, wall, now);
                 self.deliver_privacy_relay(node, wall, now);
                 self.deliver_multicast(node, &addresses, now);
-                self.flush_discovery_waiting(node, (wall, now));
-                self.flush_relation_waiting(node, (wall, now));
+                self.flush_peering(node, &addresses, (wall, now));
                 self.read_tun(node, &local, &addresses, (wall, now))?;
                 if node.multicast_enabled() {
                     node.multicast_membership(&self.effective_membership, now);
@@ -987,7 +712,10 @@ impl Bridge {
         node.check_packet_acl(peer, true, &packet, Some(now))?;
         packet.shrink_to_fit();
         let bytes = self.waiting_bytes + packet.capacity();
-        if self.waiting.len() >= MAX_WAITING_PACKETS || bytes > MAX_WAITING_BYTES {
+        if !self
+            .peering_queue
+            .fits((self.waiting.len(), self.waiting_bytes), packet.capacity())
+        {
             self.stats.path_wait.full += 1;
             return Err(Error::Transport(bee_core::TransportError::PathLimited));
         }
@@ -1032,6 +760,9 @@ impl Bridge {
                 || queued.routing != node.routing_version()
                 || queued.epoch.is_some() && queued.epoch != epoch
                 || !target_matches
+                || node.peering_relation_destination(flow.destination, wall).is_some()
+                || node.peering_relation_address_conflict(flow.destination, wall)
+                || node.check_packet_acl(peer, true, &queued.packet, Some(now)).is_err()
                 || (!node.mesh_target_registered(peer) && !node.privacy_relay_member_ready(peer, wall))
                 || node.is_aggregate_flow(flow)
                 || node.check_management_access(peer, true, Some(now)).is_err()
@@ -1067,11 +798,13 @@ impl Bridge {
                 let result = node
                     .send_mesh_outcome(peer, flow, &queued.packet, 8, now)
                     .map(|(_, outcome)| outcome);
-                if result.as_ref().is_ok_and(|outcome| outcome.sent > 0) {
-                    node.routing_note_egress(peer, flow.source, flow.destination, now);
+
+                let sent = result.as_ref().is_ok_and(|outcome| outcome.sent > 0);
+                let deferred = result.as_ref().is_ok_and(|o| o.sent == 0 && o.queued > 0);
+                Self::note_member_outcome(&mut self.stats, node, result, peer, flow, now);
+                if deferred {
+                    continue;
                 }
-                let sent = result.is_ok();
-                Self::note_member_outcome(&mut self.stats, node, result);
                 sent
             };
             if sent {
@@ -1161,9 +894,26 @@ impl Bridge {
                 continue;
             }
             let relation_destination = node.peering_relation_destination(flow.destination, clock.0);
-            if relation_destination.is_none() && node.peering_relation_address_conflict(flow.destination, clock.0) {
+            if (relation_destination.is_some() && addresses.contains_key(&flow.destination))
+                || (relation_destination.is_none() && node.peering_relation_address_conflict(flow.destination, clock.0))
+            {
                 self.stats.dropped += 1;
                 node.record_drop(Error::Rpc(RpcFailure::PeeringEndpointCollision));
+                continue;
+            }
+            if self.peering_queue.has_flow(flow) {
+                if let Some((relation, peer)) = relation_destination {
+                    self.enqueue_relation_waiting(relation, peer, flow, packet, now);
+                } else {
+                    self.enqueue_discovery_waiting(flow, packet, now);
+                }
+                continue;
+            }
+            if let Some(head) = self.waiting.iter().find(|q| q.flow == flow) {
+                if let Err(error) = self.wait_for_path(node, head.peer, flow, packet, now) {
+                    self.stats.dropped += 1;
+                    node.record_drop(error);
+                }
                 continue;
             }
             let privacy_target = node.privacy_relay_member_destination(flow.destination, clock.0);
@@ -1192,6 +942,11 @@ impl Bridge {
                     }
                 };
                 if let Some((selected, meta)) = selected {
+                    if relation_destination.is_some_and(|target| target != (meta.relation, meta.peer)) {
+                        self.stats.dropped += 1;
+                        node.record_drop(Error::Rpc(RpcFailure::PeeringEndpointCollision));
+                        continue;
+                    }
                     match meta.kind {
                         crate::peering::path::PathKind::Direct => {
                             let request = relation_request(meta.relation, node.id(), meta.peer, &flow);
@@ -1329,10 +1084,8 @@ impl Bridge {
                 {
                     let _ = node.peering_material_tick(clock.0, now);
                     let _ = node.peering_directory_query_destination(flow.destination, clock.0);
-                    let enqueued = self.enqueue_discovery_waiting(flow, packet, now);
-                    if enqueued {
-                        continue;
-                    }
+                    self.enqueue_discovery_waiting(flow, packet, now);
+                    continue;
                 }
                 self.stats.dropped += 1;
                 continue;
@@ -1368,8 +1121,7 @@ impl Bridge {
                 }
                 continue;
             }
-            node.routing_note_egress(peer, flow.source, flow.destination, now);
-            node.connect_mesh(peer)?;
+
             if node.is_aggregate_flow(flow) {
                 self.flush_member_batch(node, &mut batch, now)?;
                 // Never let a later packet of a queued flow overtake its retained head.
@@ -1387,6 +1139,7 @@ impl Bridge {
                 {
                     Ok(outcome) => {
                         if outcome.sent > 0 {
+                            node.routing_note_egress(peer, flow.source, flow.destination, now);
                             self.stats.sent += 1;
                         }
                         if outcome.queued > 0 {
@@ -1412,7 +1165,7 @@ impl Bridge {
                 let result = node
                     .send_mesh_outcome(peer, flow, &packet, 8, now)
                     .map(|(_, outcome)| outcome);
-                Self::note_member_outcome(&mut self.stats, node, result);
+                Self::note_member_outcome(&mut self.stats, node, result, peer, flow, now);
             } else {
                 batch.push((peer, flow, packet));
                 if batch.len() == crate::native::UDP_BATCH {
@@ -1437,7 +1190,7 @@ impl Bridge {
                 let result = node
                     .send_mesh_outcome(peer, flow, &packet, 8, now)
                     .map(|(_, outcome)| outcome);
-                Self::note_member_outcome(&mut self.stats, node, result);
+                Self::note_member_outcome(&mut self.stats, node, result, peer, flow, now);
             }
             return Ok(());
         }
@@ -1445,13 +1198,20 @@ impl Bridge {
             && batch.iter().map(|(_, _, p)| p.len()).sum::<usize>() >= crate::crypto::MIN_BATCH_BYTES
         {
             let host = self.host.as_mut().expect("host mode");
+            let targets: Vec<_> = batch.iter().map(|(peer, flow, _)| (*peer, *flow)).collect();
             let results = host.send_cpu.submit(|| node.send_mesh_batch(batch, now))?;
-            for result in results {
+            for (result, (peer, flow)) in results.into_iter().zip(targets) {
+                if result.is_ok() {
+                    node.routing_note_egress(peer, flow.source, flow.destination, now);
+                }
                 Self::note_member_send(&mut self.stats, node, result);
             }
         } else {
             for (peer, flow, packet) in batch.drain(..) {
                 let result = node.send_mesh(peer, flow, &packet, 8, now);
+                if result.is_ok() {
+                    node.routing_note_egress(peer, flow.source, flow.destination, now);
+                }
                 Self::note_member_send(&mut self.stats, node, result);
             }
         }
@@ -1470,10 +1230,18 @@ impl Bridge {
         }
     }
 
-    fn note_member_outcome(stats: &mut Stats, node: &mut Node, result: Result<TransmitOutcome>) {
+    fn note_member_outcome(
+        stats: &mut Stats,
+        node: &mut Node,
+        result: Result<TransmitOutcome>,
+        peer: NodeId,
+        flow: FlowKey,
+        now: u64,
+    ) {
         match result {
             Ok(outcome) => {
                 if outcome.sent > 0 {
+                    node.routing_note_egress(peer, flow.source, flow.destination, now);
                     stats.sent += 1;
                 }
                 if outcome.queued > 0 {

@@ -2525,8 +2525,7 @@ impl PeeringFlowTable {
 
     /// 判断一个方向的数据包是否可能是已有允许流的反向回复。
     /// 真实授权仍由发送前的流表检查与当前规则复核完成；这里只用于区分回复与新建。
-    pub fn has_active_reply(&mut self, key: PeeringFlowKey, now: u64) -> bool {
-        self.prune(now);
+    pub fn has_active_reply(&self, key: PeeringFlowKey, now: u64) -> bool {
         let reverse = key.reverse();
         if self
             .entries
@@ -2597,8 +2596,18 @@ impl PeeringFlowTable {
     }
 
     pub fn prune(&mut self, now: u64) {
-        self.entries
-            .retain(|_, entry| entry.expires > now && entry.association_expires > now);
+        self.visit_active(now, |_, _, _| {});
+    }
+
+    /// 同一遍维护中回收过期关联，并提供尚有效流的授权期限与关闭状态。
+    pub fn visit_active(&mut self, now: u64, mut visit: impl FnMut(&PeeringFlowKey, u64, bool)) {
+        self.entries.retain(|key, entry| {
+            if entry.expires <= now || entry.association_expires <= now {
+                return false;
+            }
+            visit(key, entry.expires, entry.closing);
+            true
+        });
     }
 }
 

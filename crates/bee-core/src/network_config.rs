@@ -10,9 +10,16 @@ use std::{
     str::FromStr,
 };
 
+mod policies;
+mod preview;
+pub use policies::PolicySet;
+
 /// A network-wide declaration, normalized and indexed by governance identifier.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetworkConfig {
+    pub policies: PolicySet,
+    /// 只有显式空表才表示清空集合；非空集合由其内容表明管理意图。
+    pub clear: BTreeSet<&'static str>,
     pub network: NetworkId,
     pub epoch: u64,
     pub realm: Option<RealmId>,
@@ -71,7 +78,11 @@ impl NetworkConfig {
                 crate::identity::node_id(&guest.guest_public) == node
                     || crate::identity::guest_id(self.network, &guest.guest_public) == node
             });
-            if !self.members.contains_key(&node) && !guest {
+            if !self.members.contains_key(&node)
+                && !guest
+                && (self.clear.contains("members") || !self.members.is_empty())
+                && (self.clear.contains("guest_addresses") || !self.guest_addresses.is_empty())
+            {
                 return Err(GovernanceError::UnknownMember.into());
             }
             Action::SetNodeName {
@@ -393,6 +404,47 @@ impl PacketPorts {
     }
 }
 
+impl FromStr for PacketPorts {
+    type Err = Error;
+    fn from_str(text: &str) -> Result<Self> {
+        let (first, last) = text.split_once('-').unwrap_or((text, text));
+        let invalid = || {
+            Error::Decode(crate::DecodeError::InvalidValue {
+                field: "packet ACL ports",
+                reason: "expected decimal port or inclusive range",
+            })
+        };
+        Self::new(decimal(first).ok_or_else(invalid)?, decimal(last).ok_or_else(invalid)?)
+    }
+}
+
+impl PacketProtocolName {
+    pub fn parse_name(text: &str) -> Option<Self> {
+        Some(match text {
+            "tcp" => Self::Tcp,
+            "udp" => Self::Udp,
+            "icmp" => Self::Icmp,
+            "icmpv6" => Self::Icmpv6,
+            "any" => Self::Any,
+            _ => return None,
+        })
+    }
+    pub fn number(self) -> u8 {
+        match self {
+            Self::Tcp => 6,
+            Self::Udp => 17,
+            Self::Icmp => 1,
+            Self::Icmpv6 => 58,
+            Self::Any => 0,
+        }
+    }
+    pub fn from_number(n: u8) -> Option<Self> {
+        [Self::Tcp, Self::Udp, Self::Icmp, Self::Icmpv6, Self::Any]
+            .into_iter()
+            .find(|name| name.number() == n)
+    }
+}
+
 impl<'de> Deserialize<'de> for PacketPorts {
     fn deserialize<D: de::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
         let bad = || de::Error::custom("invalid port interval");
@@ -401,10 +453,8 @@ impl<'de> Deserialize<'de> for PacketPorts {
                 let port = u16::try_from(n).map_err(|_| bad())?;
                 (port, port)
             }
-            NumberText::Text(text) => {
-                let (first, last) = text.split_once('-').ok_or_else(bad)?;
-                (decimal(first).ok_or_else(bad)?, decimal(last).ok_or_else(bad)?)
-            }
+            NumberText::Text(text) if text.contains('-') => return text.parse().map_err(de::Error::custom),
+            NumberText::Text(_) => return Err(bad()),
         };
         Self::new(first, last).map_err(de::Error::custom)
     }
@@ -582,6 +632,8 @@ pub fn read_declarations(view: &Declarations<'_>, network: NetworkId, epoch: u64
     let mut packet_acl: Vec<_> = view.packet_rules().map(|(r, _)| PacketAclSpec::from(r)).collect();
     sort_packets(&mut packet_acl);
     Ok(NetworkConfig {
+        policies: PolicySet::read(view)?,
+        clear: BTreeSet::new(),
         network,
         epoch,
         realm: None,
@@ -604,7 +656,11 @@ pub fn read_declarations(view: &Declarations<'_>, network: NetworkId, epoch: u64
         acl: view.rules().map(|(r, _)| (r.rule, r.clone())).collect(),
         packet_acl,
         ip_pools: view.pools().map(|p| (p.pool, p.clone())).collect(),
-        ip_reservations: view.claims().map(|c| (c.claim, c.clone())).collect(),
+        ip_reservations: view
+            .claims()
+            .filter(|c| c.kind == AddressClaimKind::Static)
+            .map(|c| (c.claim, c.clone()))
+            .collect(),
         guest_addresses: view.guest_addresses().map(|g| (g.claim, g.clone())).collect(),
         guest_policies: view.guest_policies().map(|p| (p.resource, p.clone())).collect(),
         connectivity_policies: view.connectivity_policies().map(|p| (p.node, p.clone())).collect(),
@@ -625,6 +681,8 @@ pub struct NetworkPlanSummary {
     pub to_update: Vec<PlanEntry>,
     pub to_remove: Vec<PlanEntry>,
     pub unchanged: Vec<PlanEntry>,
+    /// 与 actions 按索引一一对应，移除项保留原方向和影响。
+    pub preview: Vec<String>,
     pub packet_acl_specs: Vec<PacketAclSpec>,
 }
 
@@ -717,10 +775,7 @@ fn diff<K: Ord + AsRef<[u8]>, T: PartialEq + Clone>(
     delta
 }
 
-/// Compare committed declarations, not time-filtered authorization views. Omission removes
-/// members, node ACLs and manual static reservations; it resets guest/connectivity policies
-/// to deny defaults. Omitted pools and root-generated pinned reservations are retained
-/// because declarative files do not own their lifecycle.
+/// 只比较提交后的治理声明，省略的集合和运行时地址不参与变更。
 pub fn plan_network_changes(desired: &NetworkConfig, current: &State) -> Result<NetworkPlan> {
     let view = current.declarations()?;
     let current = read_declarations(&view, desired.network, desired.epoch)?;
@@ -748,25 +803,72 @@ pub fn plan_network_declarations(
             member.group = None;
         }
     }
-    if desired.node_default.is_none() && current.node_default.is_some() {
-        return Err(GovernanceError::NodeDefaultCannotRevert.into());
-    }
     if desired.network != current.network
         || desired.epoch != current.epoch
+        || desired.policies.root.is_some_and(|r| current.policies.root != Some(r))
         || matches!((desired.realm, current.realm), (Some(a), Some(b)) if a != b)
     {
         return Err(Error::Invalid("NETWORK_CONFIG_CONTEXT_MISMATCH"));
     }
-    if current.acl.keys().any(|rule| !rule_versions.contains_key(rule))
-        || current
-            .packet_acl
-            .iter()
-            .any(|rule| !packet_versions.contains_key(&rule.rule))
+    if current.policies.root.is_none()
+        && (desired.policies.actions().next().is_some()
+            || desired
+                .clear
+                .iter()
+                .any(|s| s.starts_with("peering_") || matches!(*s, "firewall" | "path_policies")))
+    {
+        return Err(Error::Invalid("NETWORK_CONFIG_INCOMPLETE_EXPORT"));
+    }
+    let mut effective = desired.clone();
+    let mut managed = BTreeSet::new();
+    macro_rules! inherit {
+        ($($field:ident),*) => {$(
+            if desired.$field.is_empty() && !desired.clear.contains(stringify!($field)) {
+                effective.$field.clone_from(&current.$field);
+            } else {
+                managed.insert(stringify!($field));
+            }
+        )*};
+    }
+    inherit!(
+        node_names,
+        service_names,
+        dns_aliases,
+        members,
+        acl,
+        packet_acl,
+        ip_pools,
+        ip_reservations,
+        guest_addresses,
+        guest_policies,
+        connectivity_policies
+    );
+    if effective.node_names.keys().any(|node| {
+        !effective.members.contains_key(node)
+            && !effective.guest_addresses.values().any(|guest| {
+                crate::identity::node_id(&guest.guest_public) == *node
+                    || crate::identity::guest_id(effective.network, &guest.guest_public) == *node
+            })
+    }) {
+        return Err(GovernanceError::UnknownMember.into());
+    }
+    effective.validate()?;
+    let desired = &effective;
+    if managed.contains("acl") && current.acl.keys().any(|rule| !rule_versions.contains_key(rule))
+        || managed.contains("packet_acl")
+            && current
+                .packet_acl
+                .iter()
+                .any(|rule| !packet_versions.contains_key(&rule.rule))
     {
         return Err(Error::Invalid("NETWORK_CONFIG_RULE_VERSION_MISSING"));
     }
     let mut summary = NetworkPlanSummary {
-        packet_acl_specs: desired.packet_acl.clone(),
+        packet_acl_specs: if managed.contains("packet_acl") {
+            desired.packet_acl.clone()
+        } else {
+            Vec::new()
+        },
         ..Default::default()
     };
     sort_packets(&mut summary.packet_acl_specs);
@@ -1029,7 +1131,17 @@ pub fn plan_network_declarations(
     let (acl_restrict_removals, acl_grant_removals): (Vec<_>, Vec<_>) = acl.removals.into_iter().partition(
         |action| matches!(action, Action::RemoveAclRule(remove) if current.acl[&remove.rule].effect == Effect::Allow),
     );
-    let actions = [
+    summary
+        .unchanged
+        .retain(|e| managed.contains(e.section) || matches!(e.section, "node_default" | "dns_domain"));
+    let policies = policies::plan(desired, &current, &mut summary)?;
+    let (packet_denies, packet_allows): (Vec<_>, Vec<_>) = packets
+        .upserts
+        .into_iter()
+        .partition(|a| matches!(a,Action::PutPacketAclRule(r) if r.effect==Effect::Deny));
+    let (revoke,relax):(Vec<_>,Vec<_>)=packets.removals.into_iter().partition(|a|matches!(a,Action::RemovePacketAclRule(r) if current.packet_acl.iter().any(|p| p.rule==r.rule && p.effect==Effect::Allow)));
+    let actions: Vec<_> = [
+        policies.restrict,
         default_restrict,
         aliases.removals,
         nodes.removals,
@@ -1041,11 +1153,15 @@ pub fn plan_network_declarations(
         members.removals,
         acl_denies,
         acl_restrict_removals,
-        packets.removals,
+        revoke,
+        packet_denies,
+        relax,
         members.upserts,
         acl_grant_removals,
         acl_allows,
-        packets.upserts,
+        packet_allows,
+        policies.relations,
+        policies.grant,
         default_grant,
         pools.upserts,
         reservations.upserts,
@@ -1060,5 +1176,6 @@ pub fn plan_network_declarations(
     .into_iter()
     .flatten()
     .collect();
+    summary.preview = preview::describe(&actions, desired, &current);
     Ok(NetworkPlan { actions, summary })
 }

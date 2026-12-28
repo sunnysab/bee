@@ -1,4 +1,6 @@
 mod join;
+pub(super) use join::Join;
+pub(super) use run::Up;
 #[cfg(target_os = "linux")]
 mod rejoin;
 mod run;
@@ -97,7 +99,9 @@ pub(super) enum Command {
         #[arg(long)]
         json: bool,
     },
-    Join(join::Join),
+    /// 从可信 profile 和单独签发的票据安装成员配置
+    #[cfg(target_os = "linux")]
+    Join(join::TicketJoin),
     /// 写入由 root 持有的宿主 TUN 策略
     #[cfg(target_os = "linux")]
     HostConfig {
@@ -197,11 +201,12 @@ pub(super) fn run(command: Command) -> ExitCode {
                     })
                 }),
         ),
+        #[cfg(target_os = "linux")]
         Command::Join(options) => super::output::report_with(
             "ONBOARDING_FAILED",
             options.json,
             options.install(),
-            Some(super::diagnostic::Context::Join(options.mode())),
+            Some(super::diagnostic::Context::Join(super::diagnostic::JoinMode::Ticket)),
         ),
         #[cfg(target_os = "linux")]
         Command::HostConfig {

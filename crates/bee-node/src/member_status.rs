@@ -294,6 +294,10 @@ pub struct BridgeStatus {
     pub path_wait: QueueStatus,
     pub path_wait_expired: u64,
     pub aggregate_queue: QueueStatus,
+    pub discovery_queue: QueueStatus,
+    pub relation_queue: QueueStatus,
+    pub discovery_queue_expired: u64,
+    pub relation_queue_expired: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,9 +311,8 @@ pub struct QueueStatus {
     pub send_failed: u64,
 }
 
-#[cfg(target_os = "linux")]
-impl From<&crate::service::bridge::QueueStats> for QueueStatus {
-    fn from(value: &crate::service::bridge::QueueStats) -> Self {
+impl From<&crate::service::first_packet::QueueStats> for QueueStatus {
+    fn from(value: &crate::service::first_packet::QueueStats) -> Self {
         Self {
             pending: value.pending,
             sent: value.sent,
@@ -322,9 +325,8 @@ impl From<&crate::service::bridge::QueueStats> for QueueStatus {
     }
 }
 
-#[cfg(target_os = "linux")]
-impl From<&crate::service::bridge::Stats> for BridgeStatus {
-    fn from(value: &crate::service::bridge::Stats) -> Self {
+impl From<&crate::service::first_packet::Stats> for BridgeStatus {
+    fn from(value: &crate::service::first_packet::Stats) -> Self {
         Self {
             reads: value.reads,
             writes: value.writes,
@@ -347,6 +349,10 @@ impl From<&crate::service::bridge::Stats> for BridgeStatus {
             path_wait: QueueStatus::from(&value.path_wait),
             path_wait_expired: value.path_wait_expired,
             aggregate_queue: QueueStatus::from(&value.aggregate_queue),
+            discovery_queue: QueueStatus::from(&value.discovery_queue),
+            relation_queue: QueueStatus::from(&value.relation_queue),
+            discovery_queue_expired: value.discovery_queue_expired,
+            relation_queue_expired: value.relation_queue_expired,
         }
     }
 }

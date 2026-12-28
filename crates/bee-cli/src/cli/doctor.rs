@@ -218,6 +218,23 @@ fn load_config(path: &Path) -> Result<(Value, Owner)> {
     if !value.is_object() {
         bail!("配置顶层不是表");
     }
+    #[cfg(target_os = "linux")]
+    let value = {
+        let defaults = bee_local_config::network_registry::MemberPaths::for_config(path)?;
+        let mut value = value;
+        let table = value.as_object_mut().context("配置顶层不是表")?;
+        for (key, path) in [
+            ("identity_file", defaults.identity_file),
+            ("ticket_file", defaults.ticket_file),
+            ("state_dir", defaults.state_dir),
+            ("control_socket", defaults.control_socket),
+        ] {
+            if !table.contains_key(key) {
+                table.insert(key.to_owned(), serde_json::to_value(path)?);
+            }
+        }
+        value
+    };
     Ok((value, owner))
 }
 fn path_field<'a>(value: &'a Value, key: &str) -> Result<&'a Path> {
@@ -460,15 +477,18 @@ struct Status {
 }
 
 fn node_status(socket: &Path, target: Option<&target::Target>) -> Result<Status> {
-    #[cfg(target_os = "linux")]
-    let target = target.map(|t| t.ip);
-    #[cfg(windows)]
-    let target = {
-        let _ = target;
-        None
-    };
+    let service = target.map(|t| {
+        (
+            if t.protocol == bee_core::management::PacketProto::Tcp {
+                6
+            } else {
+                17
+            },
+            t.port.get(),
+        )
+    });
     let response = bee::Client::new(socket)
-        .status_at(target)
+        .status_for(target.map(|t| t.ip), service)
         .with_context(|| format!("无法读取 {} 的运行状态", socket.display()))?;
     Ok(Status { response })
 }
@@ -607,11 +627,328 @@ fn member_paths(report: &mut Report, view: &bee::member_status::MemberStatus) {
     }
 }
 
+fn inspect_target(
+    target: &target::Target,
+    report: &mut Report,
+    config: Option<&Value>,
+    mut status: Result<Status>,
+    socket: Option<&Path>,
+) {
+    use std::net::IpAddr;
+    let protocol = match target.protocol {
+        bee_core::management::PacketProto::Tcp => 6,
+        bee_core::management::PacketProto::Udp => 17,
+        _ => unreachable!(),
+    };
+    let facts = status
+        .as_mut()
+        .ok()
+        .and_then(|s| s.response.target.take())
+        .unwrap_or_default();
+    let kind = facts.ownership.as_deref().unwrap_or("unknown");
+    let peer = facts.peer.as_deref().unwrap_or("未知");
+    let relation = status
+        .as_mut()
+        .ok()
+        .and_then(|s| s.response.peering.take())
+        .and_then(|p| {
+            p.relations
+                .into_iter()
+                .find(|r| Some(&r.relation) == facts.relation.as_ref())
+        });
+    let mut local = false;
+    let mut source = None;
+    let mut network = None;
+    if let Ok(status) = &mut status {
+        let node = &status.response.node;
+        source = match target.ip {
+            IpAddr::V4(_) => node.ipv4.map(IpAddr::V4),
+            IpAddr::V6(_) => node.ipv6.map(IpAddr::V6),
+        };
+        local = source == Some(target.ip);
+        network = Some(hex_bytes(&node.network_id));
+        status.response.peering = None;
+    }
+    // 复用配置候选规则和本机地址检查，不让通用检查枚举所有路径、历史丢包。
+    let mut checks = Report::new();
+    target.inspect(&mut checks, config, status, None);
+    let (intro, rest): (Vec<_>, _) = checks
+        .checks
+        .into_iter()
+        .partition(|check| matches!(check.name, "target" | "node_status" | "address"));
+    for check in intro {
+        report.add(check.name, check.status, check.detail);
+    }
+    local |= kind == "local";
+    match kind {
+        "member" | "unrouted_member" => report.add("ownership", Level::Ok, format!("本网络成员 {peer}")),
+        "relation" => report.add("ownership", Level::Ok, format!("本侧目录中的跨网成员 {peer}")),
+        "route" => report.add("ownership", Level::Warning, format!("路由下一跳 {peer}，最终归属未知")),
+        "conflict" => report.add("ownership", Level::Error, "地址归属冲突，节点拒绝转发"),
+        "reserved" => report.add("ownership", Level::Error, "保留目的地址，节点拒绝转发"),
+        _ if local => report.add("ownership", Level::Ok, "本机业务地址"),
+        _ => report.add("ownership", Level::Warning, "本侧无法确认目标归属"),
+    }
+    let view = socket.and_then(|socket| match local_status(socket) {
+        Ok(view) => Some(view),
+        Err(error) => {
+            report.add("runtime", Level::Error, format!("无法读取成员状态：{error:#}"));
+            None
+        }
+    });
+    let flows: Vec<_> = view
+        .iter()
+        .flat_map(|v| &v.scheduler.flows)
+        .filter(|flow| {
+            flow.destination == target.ip && flow.destination_port == target.port.get() && flow.protocol == protocol
+        })
+        .collect();
+    if flows.is_empty() {
+        match source {
+            Some(ip) => report.add(
+                "source",
+                Level::Ok,
+                format!("本机候选业务地址 {ip}，实际源地址和端口未知"),
+            ),
+            None => report.add("source", Level::Warning, "未见同地址族业务地址，实际源地址未知"),
+        }
+    } else {
+        for flow in &flows {
+            report.add(
+                "source",
+                Level::Ok,
+                format!("匹配流的源地址 {}，源端口 {}", flow.source, flow.source_port),
+            );
+        }
+    }
+    let network = network.as_deref().unwrap_or("未知");
+    if let Some(r) = &relation {
+        report.add(
+            "network",
+            if r.active { Level::Ok } else { Level::Warning },
+            format!(
+                "本机网络 {network}，关系 {}，对端网络 {}，活跃={}",
+                r.relation, r.remote_network, r.active
+            ),
+        );
+        report.add(
+            "access",
+            if r.access.approved { Level::Ok } else { Level::Warning },
+            format!("本侧关系访问用途 {}，不能推定该端口已放行", r.access.state),
+        );
+    } else if local || matches!(kind, "member" | "route" | "unrouted_member") {
+        report.add("network", Level::Ok, format!("本机网络 {network}，未使用跨网地址映射"));
+    } else {
+        report.add(
+            "network",
+            Level::Warning,
+            format!(
+                "本机网络 {network}，匹配关系 {}",
+                facts.relation.as_deref().unwrap_or("未知")
+            ),
+        );
+    }
+    if facts.source_owned == Some(false) {
+        report.add("source_policy", Level::Error, "候选源地址不属于本机跨网成员");
+    }
+    if facts.lease_valid == Some(false) {
+        report.add("lease", Level::Warning, "本侧成员租约检查未通过");
+    }
+    let (limits, _): (Vec<_>, _) = rest
+        .into_iter()
+        .partition(|check| matches!(check.name, "packet_acl" | "config_checks"));
+    for check in limits {
+        report.add(check.name, check.status, check.detail);
+    }
+    if local {
+        report.add("credential", Level::Ok, "本机业务地址无需跨网凭据");
+        report.add("route", Level::Ok, "本机目标无需成员路径");
+        report.add("queue", Level::Ok, "本机目标无需等待成员路径");
+        report.add(
+            "next",
+            Level::Ok,
+            format!("核对本机监听地址、端口 {} 和宿主防火墙", target.port),
+        );
+        return;
+    }
+    if let Some(r) = &relation {
+        report.add(
+            "member_credential",
+            if r.local_member_credential {
+                Level::Ok
+            } else {
+                Level::Warning
+            },
+            format!("本侧关系成员凭据可用={}", r.local_member_credential),
+        );
+    }
+    match facts.credential {
+        Some(true) => report.add(
+            "credential",
+            Level::Ok,
+            "候选源地址到目标服务至少一个源端口有有效访问凭据；实际源端口仍需核对",
+        ),
+        Some(false) => report.add("credential", Level::Warning, "未见满足新流有效期要求的目标服务访问凭据"),
+        None if matches!(kind, "member" | "route" | "unrouted_member") => {
+            report.add("credential", Level::Ok, "普通成员路径无需跨网访问凭据")
+        }
+        None => report.add("credential", Level::Warning, "目标访问凭据未知"),
+    }
+    if let Some(count) = facts.relation_paths {
+        report.add(
+            "route",
+            if count > 0 { Level::Ok } else { Level::Warning },
+            format!("该关系到目标成员的就绪候选路径 {count} 条，实际选路未知"),
+        );
+    }
+    if let Some(ready) = facts.mesh_ready {
+        report.add(
+            "route",
+            if ready || facts.privacy_ready == Some(true) {
+                Level::Ok
+            } else {
+                Level::Warning
+            },
+            format!(
+                "成员路径就绪={ready}，隐私中继就绪={}",
+                facts.privacy_ready.unwrap_or(false)
+            ),
+        );
+    } else if kind == "unrouted_member" {
+        report.add("route", Level::Warning, "本侧有地址归属，但没有成员下一跳");
+    }
+    if flows.is_empty() {
+        report.add("flow_view", Level::Warning, "未见匹配的流绑定，实际路径未知");
+    }
+    if let Some(view) = &view {
+        let scheduler = &view.scheduler;
+        if matches!(kind, "route" | "unknown" | "unrouted_member")
+            && let Some(bee::member_status::TopologyStatus::Enabled(topology)) = &view.topology
+            && let Some(routing) = &topology.routing
+        {
+            target_routes(report, routing, target.ip);
+        }
+        for flow in &flows {
+            let id = hex_bytes(&flow.path);
+            if let Some(path) = scheduler.paths.iter().find(|path| path.path == flow.path) {
+                report.add(
+                    "flow",
+                    Level::Ok,
+                    format!(
+                        "源 {} 端口 {}，绑定路径 {id}，经 {} 至 {}；不证明业务送达",
+                        flow.source,
+                        flow.source_port,
+                        hex_bytes(&path.next_hop),
+                        hex_bytes(&path.peer)
+                    ),
+                );
+                if scheduler.blocked_peers.iter().any(|peer| peer.0 == path.peer) {
+                    report.add("policy", Level::Warning, "该绑定路径的对端位于本侧调度阻止列表");
+                }
+            } else {
+                report.add(
+                    "flow",
+                    Level::Warning,
+                    format!("绑定路径 {id} 未见安装记录，下一跳未知"),
+                );
+            }
+        }
+        if scheduler.paths_total > scheduler.paths.len() || scheduler.flows_total > scheduler.flows.len() {
+            report.add("flow_view", Level::Warning, "路径或流列表已截断");
+        }
+    }
+    match (
+        facts.discovery_queue,
+        facts.relation_queue,
+        facts.path_wait,
+        facts.aggregate_queue,
+    ) {
+        (Some(d), Some(r), Some(p), Some(a)) => report.add(
+            "queue",
+            Level::Ok,
+            format!(
+                "该目标服务当前排队 {} 包（发现 {d}、关系 {r}、路径 {p}、聚合 {a}）",
+                d + r + p + a
+            ),
+        ),
+        _ => report.add("queue", Level::Warning, "目标队列未知"),
+    }
+    report.add(
+        "unknown",
+        Level::Warning,
+        "远端转发、规则、监听和回包未知；分次读取的状态可能变化",
+    );
+    let next = match kind {
+        "conflict" | "unknown" => "核对成员地址与跨网目录",
+        "reserved" => "核对目的地址",
+        _ if facts.credential == Some(false) => "核对本侧访问用途、授权范围和凭据有效期",
+        _ if facts.mesh_ready == Some(false) || facts.relation_paths == Some(0) => "核对该成员会话与可用路径",
+        _ => "对照双端规则、监听及应用收发",
+    };
+    report.add("next", Level::Ok, next);
+}
+
+fn target_routes(report: &mut Report, routing: &bee::RoutingObservation, ip: std::net::IpAddr) {
+    use bee_core::{
+        network_config::Cidr,
+        prefix::Prefix,
+        routing::{is_lan, reserved_destination},
+    };
+    let matching = |text: &str| {
+        let cidr = text.parse::<Cidr>().ok()?;
+        Prefix::new(cidr.address(), cidr.prefix_len())?
+            .contains(ip)
+            .then_some(cidr)
+    };
+    if reserved_destination(ip) {
+        report.add("route", Level::Warning, "Bee 路由拒绝该保留目的地址");
+    } else if let Some(prefix) = routing.blocked_prefixes.iter().find(|p| matching(p).is_some()) {
+        report.add("route", Level::Warning, format!("本侧接收策略阻止前缀 {prefix}"));
+    } else if let Some(conflict) = routing.conflicts.iter().find(|c| matching(&c.prefix).is_some()) {
+        report.add(
+            "route",
+            Level::Warning,
+            format!("公告前缀 {} 存在冲突", conflict.prefix),
+        );
+    } else if let Some((prefix, route)) = routing
+        .routes
+        .iter()
+        .filter(|r| r.status == bee::RoutingRouteStatus::Active)
+        .filter_map(|r| Some((matching(&r.advertisement.prefix)?, r)))
+        .max_by_key(|(p, _)| p.prefix_len())
+    {
+        if prefix.prefix_len() == 0 && is_lan(ip) {
+            let action = if routing.exit_allow_lan {
+                "绕过出口"
+            } else {
+                "拒绝"
+            };
+            report.add(
+                "route",
+                Level::Warning,
+                format!("仅匹配默认公告，局域网目标按出口策略{action}"),
+            );
+        } else {
+            report.add(
+                "route",
+                Level::Ok,
+                format!(
+                    "最长匹配的活动公告 {prefix}，公告节点 {}；不证明实际选路",
+                    hex_bytes(&route.advertisement.advertiser)
+                ),
+            );
+        }
+    }
+    if routing.materialized != routing.version {
+        report.add("route", Level::Warning, "路由版本尚未物化，无法确认公告已生效");
+    }
+}
+
 fn runtime_only(options: &Options, report: &mut Report, socket: &Path) {
     let target = diagnostic_target(options);
     let status = node_status(socket, target.as_ref());
     if let Some(target) = &target {
-        target.inspect(report, None, status, Some(socket));
+        inspect_target(target, report, None, status, Some(socket));
         return;
     }
     if selected(options, Section::Ports) {
@@ -762,7 +1099,7 @@ fn inspect(options: &Options) -> Report {
         .context("缺少 control_socket；可用 --socket 指定")
         .and_then(|socket| node_status(socket, target.as_ref()));
     if let Some(target) = &target {
-        target.inspect(&mut report, Some(&config), status, socket);
+        inspect_target(target, &mut report, Some(&config), status, socket);
         return report;
     }
     if selected(options, Section::Ports) {

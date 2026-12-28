@@ -2201,6 +2201,56 @@ impl Declarations<'_> {
             .map(|entry| (&entry.rule, entry.op))
     }
 
+    /// 只读声明及其当前版本。已删除的键只保留恢复所需的并发条件。
+    pub fn policy_versions(&self) -> Vec<(Action, OpId, bool)> {
+        let mut rows = Vec::new();
+        for entry in self.state.firewall_rules.values() {
+            rows.push((
+                Action::PutFirewallRule(entry.put.clone()),
+                entry.deleted.unwrap_or(entry.op),
+                entry.deleted.is_some(),
+            ));
+        }
+        for e in self.state.path_policies.values() {
+            rows.push((
+                Action::PutPathPolicy(PutPathPolicy {
+                    node: e.node,
+                    peer: e.peer,
+                    enforcement: e.enforcement,
+                    route: e.route,
+                    family: e.family,
+                    expected_op: e.expected_op,
+                }),
+                e.deleted.unwrap_or(e.op),
+                e.deleted.is_some(),
+            ));
+        }
+        for e in self.state.peering_relations.values() {
+            rows.push((Action::PutPeeringRelation(e.relation.clone()), e.op, false));
+        }
+        for e in self.state.peering_discoveries.values() {
+            rows.push((Action::PutPeeringDiscovery(e.policy.clone()), e.op, false));
+        }
+        for e in self.state.peering_access_rules.values() {
+            rows.push((
+                Action::PutPeeringAccessRule(e.rule.clone()),
+                e.deleted.unwrap_or(e.op),
+                e.deleted.is_some(),
+            ));
+        }
+        for e in self.state.peering_relay_policies.values() {
+            rows.push((Action::PutPeeringRelayPolicy(e.policy.clone()), e.op, false));
+        }
+        for e in self.state.peering_resources.values() {
+            rows.push((Action::PutPeeringResources(e.policy.clone()), e.op, false));
+        }
+        rows
+    }
+
+    pub fn governance_root(&self) -> [u8; 32] {
+        self.state.root
+    }
+
     /// 重建治理代时可导出的防火墙规则，不含已删除规则。
     pub fn firewall_rules(&self) -> impl Iterator<Item = &FirewallRule> {
         self.state

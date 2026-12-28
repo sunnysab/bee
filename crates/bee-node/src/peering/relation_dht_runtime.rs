@@ -80,6 +80,32 @@ impl Node {
         bootstrap: Vec<String>,
         wall: u64,
     ) -> Result<bool> {
+        let changed = self.apply_set_dht_binding(
+            relation,
+            ipv4_socket,
+            ipv6_socket,
+            mode,
+            key_file,
+            key_generation,
+            bootstrap,
+            wall,
+        )?;
+        self.persist_peering_control()?;
+        Ok(changed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_set_dht_binding(
+        &mut self,
+        relation: PeeringRelationId,
+        ipv4_socket: Option<usize>,
+        ipv6_socket: Option<usize>,
+        mode: DhtMode,
+        key_file: Option<PathBuf>,
+        key_generation: Option<u64>,
+        bootstrap: Vec<String>,
+        wall: u64,
+    ) -> Result<bool> {
         let _ = self.privacy_relation_remote(relation, wall)?;
         super::endpoints::validate_dht_sockets(ipv4_socket, ipv6_socket)?;
         if !bootstrap.is_empty() {
@@ -147,7 +173,6 @@ impl Node {
             self.peering_relation_dht_invalidate(relation, true);
         }
         self.peering.enforcement.relation_dht_bindings.insert(relation, binding);
-        self.persist_peering_control()?;
         Ok(true)
     }
 }

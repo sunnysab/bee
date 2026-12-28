@@ -37,10 +37,54 @@ struct CachedFlowDecision {
     expires: u64,
 }
 
+/// 仅对在途申请限频；不承载授权或撤销水位。时间单位为单调毫秒。
+#[derive(Default)]
+pub(super) struct AccessRequests {
+    pending: BTreeMap<AccessRequest, u64>,
+}
+
+impl AccessRequests {
+    const LIMIT: usize = 1024;
+    const WINDOW_MS: u64 = 2_000;
+
+    pub(super) fn begin(&mut self, request: AccessRequest, now: u64) -> Result<bool> {
+        if self.pending.get(&request).is_some_and(|until| *until > now) {
+            return Ok(false);
+        }
+        if self.pending.len() >= Self::LIMIT {
+            self.prune(now);
+            if self.pending.len() >= Self::LIMIT {
+                return Err(Error::Rpc(RpcFailure::ResourceExhausted));
+            }
+        }
+        self.pending.insert(request, now.saturating_add(Self::WINDOW_MS));
+        Ok(true)
+    }
+
+    pub(super) fn prune(&mut self, now: u64) {
+        self.pending.retain(|_, until| *until > now);
+    }
+
+    pub(super) fn remove(&mut self, request: &AccessRequest) {
+        self.pending.remove(request);
+    }
+
+    fn clear_relation(&mut self, relation: PeeringRelationId) {
+        self.pending.retain(|request, _| request.relation != relation);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CredentialSource {
+    Negotiated,
+    Administrator,
+}
+
 /// 进程内临时状态；重启时不恢复中继注册或通道。
 #[derive(Default)]
 pub(crate) struct EnforcementState {
     pub(crate) credentials: BTreeMap<[u8; 32], PeeringAccessCredential>,
+    pub(super) persistent_credentials: BTreeSet<[u8; 32]>,
     credential_index: BTreeMap<(PeeringRelationId, NetworkId, u64), BTreeSet<[u8; 32]>>,
     flow_decisions: BTreeMap<FlowDecisionKey, CachedFlowDecision>,
     pub(crate) floors: PeeringAuthorizationFloor,
@@ -88,7 +132,7 @@ pub(crate) struct EnforcementState {
     pub(crate) directory_requested: BTreeMap<PeeringRelationId, u64>,
     pub(crate) directory_refreshed: BTreeMap<PeeringRelationId, u64>,
     pub(crate) directory_return: super::directory::ReturnPathState,
-    pub(crate) access_requested: BTreeMap<AccessRequest, u64>,
+    pub(super) access_requested: AccessRequests,
     pub(crate) issuer_delegations: BTreeMap<PeeringRelationId, PeeringIssuerDelegation>,
     pub(crate) relation_wire: super::relation_wire::RelationWireState,
     pub(crate) privacy_member: super::privacy_member::PrivacyMemberState,
@@ -122,10 +166,13 @@ impl EnforcementState {
 
     fn retain_credentials(&mut self, mut keep: impl FnMut(&PeeringAccessCredential) -> bool) {
         self.credentials.retain(|_, entry| keep(entry));
+        self.persistent_credentials
+            .retain(|id| self.credentials.contains_key(id));
         self.rebuild_credential_index();
     }
 
     fn remove_credential(&mut self, digest: &[u8; 32]) {
+        self.persistent_credentials.remove(digest);
         if let Some(credential) = self.credentials.remove(digest) {
             let key = (credential.relation, credential.issuing_network, credential.generation);
             if let Some(digests) = self.credential_index.get_mut(&key) {
@@ -155,6 +202,12 @@ impl EnforcementState {
         let index_key = (credential.relation, credential.issuing_network, credential.generation);
         // 新凭据只替换材料；已有流在每次转发时重新核对全部规则、成员组、
         // 凭据和撤销水位，不能仅因版本递增就把仍获许可的长连接丢弃。
+        // 只有新签发且覆盖请求的材料才能结束在途等待；旧响应重放不解除续期限频。
+        if !self.credentials.contains_key(&digest) {
+            self.access_requested.pending.retain(|request, _| {
+                !credential.matches_request(request, now) || credential.check_member_signer(request.target).is_err()
+            });
+        }
         self.credentials.insert(digest, credential);
         self.credential_index.entry(index_key).or_default().insert(digest);
         Ok(())
@@ -192,63 +245,60 @@ impl EnforcementState {
                     entry.policy_version,
                 )
             });
-            // 水位覆盖等版本，且流表不保存签发网络；不能保留关系内无法核验的旧流。
-            self.flows.remove_relation(relation);
-            self.flow_decisions.retain(|key, _| key.relation != relation);
-            self.relation_wire.revoke_access(relation);
-            self.directory_return.clear_relation(relation);
-            self.service.revoke_pending(relation);
+            self.clear_access_runtime(relation);
         }
         if matches!(
             revocation.purpose,
             RevocationPurpose::Relay | RevocationPurpose::Relation
         ) {
-            self.registry.revoke_relation(relation);
-            self.relay_credentials
-                .retain(|_, credential| credential.relation != relation);
-            self.registrations.retain(|_, (entry, _)| *entry != relation);
-            self.channels.revoke_relation(relation);
-            self.privacy.revoke_relation(relation);
-            self.privacy_member.revoke_relation(relation);
-            self.service.revoke_pending(relation);
+            self.clear_relay_runtime(relation);
         }
         if revocation.purpose == RevocationPurpose::Relation {
-            self.endpoints.clear_runtime(relation);
-            self.directory.clear_relation(relation);
-            self.directory_requested.remove(&relation);
-            self.directory_refreshed.remove(&relation);
-            self.directory_targets.remove(&relation);
-            self.directory_target_members.retain(|(entry, _), _| *entry != relation);
-            self.directory_return.clear_relation(relation);
-            self.access_requested.retain(|request, _| request.relation != relation);
-            self.service.revoke_relation(relation);
-            self.relation_wire.revoke_relation(relation);
+            self.clear_directory_runtime(relation);
         }
         Ok(true)
     }
 
-    pub(crate) fn clear_relation_runtime(&mut self, relation: PeeringRelationId) -> bool {
-        let had_credentials = self.credentials.values().any(|entry| entry.relation == relation);
-        self.retain_credentials(|entry| entry.relation != relation);
+    fn clear_access_runtime(&mut self, relation: PeeringRelationId) {
+        // 流表不保存签发网络，不能保留关系内无法核验的旧流。
         self.flows.remove_relation(relation);
         self.flow_decisions.retain(|key, _| key.relation != relation);
+        self.access_requested.clear_relation(relation);
+        self.relation_wire.revoke_access(relation);
+        self.directory_return.clear_relation(relation);
+        self.service.revoke_pending(relation);
+    }
+
+    fn clear_relay_runtime(&mut self, relation: PeeringRelationId) {
         self.registry.revoke_relation(relation);
         self.relay_credentials
             .retain(|_, credential| credential.relation != relation);
         self.registrations.retain(|_, (entry, _)| *entry != relation);
         self.channels.revoke_relation(relation);
-        self.privacy.clear_relation_runtime(relation);
+        self.privacy.revoke_relation(relation);
         self.privacy_member.revoke_relation(relation);
+        self.service.revoke_pending(relation);
+    }
+
+    fn clear_directory_runtime(&mut self, relation: PeeringRelationId) {
         self.endpoints.clear_runtime(relation);
         self.directory.clear_relation(relation);
         self.directory_requested.remove(&relation);
         self.directory_refreshed.remove(&relation);
         self.directory_targets.remove(&relation);
         self.directory_target_members.retain(|(entry, _), _| *entry != relation);
-        self.directory_return.clear_relation(relation);
-        self.access_requested.retain(|request, _| request.relation != relation);
         self.service.revoke_relation(relation);
         self.relation_wire.revoke_relation(relation);
+    }
+
+    pub(crate) fn clear_relation_runtime(&mut self, relation: PeeringRelationId) -> bool {
+        let had_credentials = self.credentials.values().any(|entry| entry.relation == relation);
+        if had_credentials {
+            self.retain_credentials(|entry| entry.relation != relation);
+        }
+        self.clear_access_runtime(relation);
+        self.clear_relay_runtime(relation);
+        self.clear_directory_runtime(relation);
         had_credentials
     }
 
@@ -1754,7 +1804,7 @@ impl Node {
             return Err(Error::Rpc(RpcFailure::PeeringMemberIngressDenied));
         }
         let forwarding = super::ForwardingSession { remote: peer };
-        self.peering_authorize_relation(relation, forwarding, self.id(), false, packet, wall)?;
+        self.authorize_relation_view(relation, forwarding, self.id(), false, ip, wall)?;
         self.check_packet_acl(peer, false, packet, Some(now))?;
         if ip.protocol() == 6 {
             let (_, destination_port) = transport
@@ -1988,8 +2038,26 @@ impl Node {
         packet: &[u8],
         wall: u64,
     ) -> Result<(Option<PeeringRelationId>, Option<PeeringFlowKey>)> {
+        let denied = if outbound {
+            RpcFailure::PeeringMemberEgressDenied
+        } else {
+            RpcFailure::PeeringMemberIngressDenied
+        };
+        let ip = bee_core::packet::PacketView::parse(packet).map_err(|_| Error::Rpc(denied))?;
+        self.authorize_relation_view(relation, session, local, outbound, ip, wall)
+    }
+
+    fn authorize_relation_view(
+        &mut self,
+        relation: PeeringRelationId,
+        session: super::ForwardingSession,
+        local: bee_core::NodeId,
+        outbound: bool,
+        ip: bee_core::packet::PacketView<'_>,
+        wall: u64,
+    ) -> Result<(Option<PeeringRelationId>, Option<PeeringFlowKey>)> {
         use bee_core::{
-            packet::{PacketView, parse_quoted_transport},
+            packet::parse_quoted_transport,
             peering::authorization::{
                 AccessDirection, AccessRequest, PEERING_ICMP_REPLY_WINDOW_SECS, PEERING_TCP_CLOSING_GRACE_SECS,
                 PEERING_UDP_REPLY_WINDOW_SECS, PROTOCOL_ICMP, PROTOCOL_ICMPV6, PROTOCOL_TCP, PROTOCOL_UDP,
@@ -2001,7 +2069,6 @@ impl Node {
         } else {
             RpcFailure::PeeringMemberIngressDenied
         };
-        let ip = PacketView::parse(packet).map_err(|_| Error::Rpc(denied))?;
         let transport = ip.firewall_related_transport().ok_or(Error::Rpc(denied))?;
         let protocol = transport.protocol();
         let echo = transport.echo();
@@ -2412,10 +2479,28 @@ impl Node {
         remote_root: [u8; 32],
         wall: u64,
     ) -> Result<()> {
+        self.accept_access_credential(
+            PeeringAccessCredential::decode(bytes)?,
+            expected_network,
+            expected_relation,
+            remote_root,
+            wall,
+            CredentialSource::Administrator,
+        )
+    }
+
+    pub(super) fn accept_access_credential(
+        &mut self,
+        credential: PeeringAccessCredential,
+        expected_network: NetworkId,
+        expected_relation: PeeringRelationId,
+        remote_root: [u8; 32],
+        wall: u64,
+        source: CredentialSource,
+    ) -> Result<()> {
         if !self.peering_relation_matches(expected_relation, expected_network, remote_root, wall) {
             return Err(Error::Rpc(RpcFailure::PeeringDenied));
         }
-        let credential = PeeringAccessCredential::decode(bytes)?;
         let local_network = self
             .management_state()
             .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?
@@ -2440,9 +2525,16 @@ impl Node {
             return Err(Error::Rpc(RpcFailure::PeeringStaleGrant));
         }
         let digest = credential.digest()?;
+        let already_cached = self.peering.enforcement.credentials.contains_key(&digest);
         self.peering.enforcement.install_credential(credential.clone(), wall)?;
-        if let Err(error) = self.persist_peering_control() {
-            self.peering.enforcement.remove_credential(&digest);
+        if source == CredentialSource::Administrator
+            && self.peering.enforcement.persistent_credentials.insert(digest)
+            && let Err(error) = self.persist_peering_control()
+        {
+            self.peering.enforcement.persistent_credentials.remove(&digest);
+            if !already_cached {
+                self.peering.enforcement.remove_credential(&digest);
+            }
             return Err(error);
         }
         let protected = self.peering_relation_protected_addresses();

@@ -1,17 +1,15 @@
 //! 构造并签署治理操作，支持单项修改和网络配置应用。
-use super::{Args, Result, bad, client::Client, number, timeout};
+use super::{Result, bad, client::Client};
 use crate::cli::error::CliError;
 use anyhow::Context;
 use bee::{CommitId, GovernanceHead, Method, OperationState, OperationStatus, Submission};
 use bee_core::{
-    firewall::Direction,
     identity::Identity,
     management::{self as gov, Action, Op, OpId, OperationClaims, PERMANENT},
     membership::TicketClaims,
-    network_config::{Cidr, PacketAclSpec, PacketPorts, PacketProtocol},
 };
 use bee_local_config::journal::Journal;
-use bee_node::management_rpc::{PrefixName, decode, hex, signing_input_base64};
+use bee_node::management_rpc::{hex, signing_input_base64};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -19,40 +17,106 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-fn term(value: Option<&str>) -> Result<u64> {
-    match value {
-        None | Some("permanent") => Ok(PERMANENT),
-        Some(value) => number(value),
+#[derive(clap::Args)]
+pub(super) struct Signed {
+    #[command(flatten)]
+    pub(super) connection: crate::cli::endpoint::Connection,
+    #[command(flatten)]
+    pub(super) options: SigningArgs,
+}
+#[derive(clap::Args)]
+pub(super) struct SigningArgs {
+    /// 治理签名身份，同时用于控制认证；已指定 --admin-key 时可省略。
+    #[arg(long, value_name = "FILE")]
+    signer: Option<String>,
+    /// 委托签名者的授权操作 ID。
+    #[arg(long)]
+    proof: Option<OpId>,
+    /// 等待治理提交。
+    #[arg(long)]
+    wait: bool,
+    /// 等待本机治理视图就绪，不代表远端业务已生效。
+    #[arg(long)]
+    wait_materialized: bool,
+    /// 等待上限，单位毫秒。
+    #[arg(long, default_value_t=super::TIMEOUT, value_parser=clap::value_parser!(u32).range(..=30000))]
+    timeout: u32,
+}
+
+impl Signed {
+    fn connect(mut self) -> anyhow::Result<(Client, SigningOptions)> {
+        let signer = self
+            .options
+            .signer
+            .or_else(|| self.connection.admin_key.as_ref()?.to_str().map(str::to_owned))
+            .ok_or_else(|| CliError::bad_arguments("MANAGEMENT_SIGNER_REQUIRED"))?;
+        self.connection.admin_key.get_or_insert_with(|| signer.clone().into());
+        let client = Client::connect(self.connection)?;
+        let signing = SigningOptions {
+            signer,
+            proof: self.options.proof.unwrap_or(OpId::NONE),
+            wait: self.options.wait || self.options.wait_materialized,
+            wait_materialized: self.options.wait_materialized,
+            timeout: self.options.timeout,
+        };
+        Ok((client, signing))
+    }
+    pub(super) fn execute(self, action: Action) -> anyhow::Result<()> {
+        action.encode()?;
+        self.execute_with(|_, _| Ok(action))
+    }
+    pub(super) fn execute_with(
+        self,
+        build: impl FnOnce(&Client, &GovernanceHead) -> anyhow::Result<Action>,
+    ) -> anyhow::Result<()> {
+        let (client, signing) = self.connect()?;
+        let mut writer = signing.open(&client)?;
+        let action = build(&client, &writer.head)?;
+        let method = match &action {
+            Action::AddMember(_) => Method::MembersAdd,
+            Action::RemoveMember(_) => Method::MembersRemove,
+            Action::SetDnsDomain(_)
+            | Action::SetNodeName { .. }
+            | Action::SetServiceName { .. }
+            | Action::SetDnsAlias { .. }
+                if writer.author.public() != writer.head.governance_public =>
+            {
+                return Err(CliError::precondition("MANAGEMENT_DNS_ROOT_REQUIRED").into());
+            }
+            _ => Method::ManagementSubmitOp,
+        };
+        let rule = match &action {
+            Action::PutFirewallRule(put) => Some(put.rule.rule.to_string()),
+            _ => None,
+        };
+        let result = writer.submit(&client, method, action, writer.wait);
+        if client.json
+            && let Err(error) = &result
+            && let Some(pending) = unknown_submission(error)
+        {
+            client.output_mutation(&pending)?;
+        }
+        let (_, outcome) = match &rule {
+            Some(id) => result.context(format!("（规则 {id}）"))?,
+            None => result?,
+        };
+        let mut value = outcome.value()?;
+        if let Some(id) = rule {
+            value["rule"] = json!(id);
+        }
+        client.output_mutation(&value)
     }
 }
-struct SigningOptions<'a> {
-    signer: &'a str,
+struct SigningOptions {
+    signer: String,
     proof: OpId,
     wait: bool,
     wait_materialized: bool,
     timeout: u32,
 }
-impl<'a> SigningOptions<'a> {
-    fn parse(args: &mut Args<'a>) -> Result<Self> {
-        let signer = args.get("--signer")?;
-        let proof = args
-            .take("--proof")
-            .map(str::parse::<OpId>)
-            .transpose()?
-            .unwrap_or(OpId::NONE);
-        let wait_materialized = args.flag("--wait-materialized");
-        let wait = args.flag("--wait") || wait_materialized;
-        let timeout = timeout(args)?;
-        Ok(Self {
-            signer,
-            proof,
-            wait,
-            wait_materialized,
-            timeout,
-        })
-    }
+impl SigningOptions {
     fn open(self, client: &Client) -> Result<Writer> {
-        let author = bee_local_config::identity::load(Path::new(self.signer))?;
+        let author = bee_local_config::identity::load(Path::new(&self.signer))?;
         if client.rpc.admin_public_key().is_some_and(|key| key != author.public()) {
             return Err(CliError::precondition("MANAGEMENT_SIGNER_ADMIN_MISMATCH"));
         }
@@ -173,6 +237,22 @@ impl SubmitOutcome {
         }
     }
 }
+#[derive(Debug)]
+struct SubmittedId(OpId);
+impl std::fmt::Display for SubmittedId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, " 请用 bee admin governance op-status {} 核对原操作。", self.0)
+    }
+}
+fn unknown_submission(error: &anyhow::Error) -> Option<Value> {
+    let id = error.downcast_ref::<SubmittedId>()?.0;
+    if crate::cli::error::describe(error).1 != crate::cli::diagnostic::Exit::Unknown {
+        return None;
+    }
+    Some(
+        json!({"state":"unknown","code":"MANAGEMENT_RESULT_UNKNOWN","op_id":id.to_string(),"query":format!("bee admin governance op-status {id}")}),
+    )
+}
 impl Writer {
     fn submit(
         &mut self,
@@ -266,7 +346,7 @@ impl Writer {
             _ => return Err(bad().into()),
         };
         // 提交失败时附上操作 ID，便于按 ID 查询是否已生效。
-        let submission = submission.map_err(CliError::from).context(format!(" (OpId {id})"))?;
+        let submission = submission.map_err(CliError::from).context(SubmittedId(id))?;
         let external_root_required = !self.has_root() && !submission.committed();
         if external_root_required {
             eprintln!("提案 {id} 已排队，等待外部治理根节点提交。");
@@ -286,315 +366,136 @@ impl Writer {
     }
 }
 
-/// 复用配置文件和管理协议的字段解析规则。
-fn field<T: serde::de::DeserializeOwned>(text: &str) -> Result<T> {
-    T::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(text)).map_err(|_| bad())
+#[derive(clap::Subcommand)]
+pub(super) enum Governance {
+    /// 读取当前治理头。
+    Head,
+    /// 列出治理提交。
+    Commits,
+    #[command(flatten)]
+    Capability(Capability),
+    /// 查询治理操作状态。
+    OpStatus { op_id: OpId },
+    /// 等待治理提交，可要求本机治理视图就绪。
+    Wait {
+        op_id: OpId,
+        #[arg(long,default_value_t=super::TIMEOUT,value_parser=clap::value_parser!(u32).range(..=30000))]
+        timeout: u32,
+        #[arg(long)]
+        require_materialized: bool,
+    },
+    #[command(flatten)]
+    Offline(super::epoch::Offline),
 }
-
-fn packet_ports(text: &str) -> Result<PacketPorts> {
-    match text.parse::<u16>() {
-        Ok(port) => PacketPorts::new(port, port).map_err(|_| bad()),
-        Err(_) => field(text),
-    }
-}
-
-fn packet_action(args: &mut Args<'_>) -> Result<Action> {
-    let proto = args.get("--proto")?;
-    let spec = PacketAclSpec {
-        rule: args.get("--rule")?.parse()?,
-        priority: number(args.get("--priority")?)?,
-        src: field(args.get("--src")?)?,
-        dst: field(args.get("--dst")?)?,
-        proto: match proto.parse::<u8>() {
-            Ok(n) => PacketProtocol::Other(n),
-            Err(_) => PacketProtocol::Named(field(proto)?),
-        },
-        effect: effect(args)?,
-        valid_until: term(args.take("--valid-until"))?,
-        src_ports: args.take("--src-ports").map(packet_ports).transpose()?,
-        dst_ports: args.take("--dst-ports").map(packet_ports).transpose()?,
-    };
-    spec.validate().map_err(|_| bad())?;
-    Ok(Action::PutPacketAclRule((&spec).into()))
-}
-
-fn capability_action(args: &mut Args<'_>, grant: bool) -> Result<Action> {
-    let action = if grant {
-        let subject = gov::PrincipalId(decode(args.get("--principal")?).map_err(|_| bad())?);
-        let mask = number(args.get("--mask")?)?;
-        let network = args.flag("--scope-network");
-        let resource = args.take("--scope-resource");
-        let scope = match (network, resource) {
-            (true, None) => gov::Scope::Network,
-            (false, Some(resource)) => gov::Scope::Resource(resource.parse()?),
-            _ => return Err(bad()),
-        };
-        let not_before = match args.take("--not-before") {
-            Some(value) => number(value)?,
-            None => SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|_| CliError::precondition("CLOCK_UNAVAILABLE"))?
-                .as_secs(),
-        };
-        let expires = match args.take("--expires") {
-            None | Some("never") => PERMANENT,
-            Some(value) => number(value)?,
-        };
-        Action::GrantCapability(gov::GrantCapability {
-            subject,
-            mask,
-            scope,
-            not_before,
-            expires,
-        })
-    } else {
-        Action::RevokeCapability(gov::RevokeCapability {
-            grant: args.get("--capability")?.parse()?,
-        })
-    };
-    action.encode().map_err(|_| bad())?;
-    Ok(action)
-}
-
-fn firewall_ports(value: Option<&str>) -> Result<(u16, u16)> {
-    let Some(value) = value else {
-        return Ok((0, 0));
-    };
-    let (first, last) = value.split_once('-').unwrap_or((value, value));
-    Ok((number(first)?, number(last)?))
-}
-
-fn existing_op(text: &str) -> Result<OpId> {
-    let op: OpId = text.parse()?;
-    if op == OpId::NONE {
-        return Err(bad());
-    }
-    Ok(op)
-}
-
-fn firewall_action(args: &mut Args<'_>, remove: bool, head: &GovernanceHead) -> Result<Action> {
-    let members = args.flag("--members");
-    let member_context = bee_core::SessionScope::Member(head.network).bytes();
-    let context = if members {
-        member_context
-    } else {
-        let context = decode(args.get("--context")?).map_err(|_| bad())?;
-        if context == member_context {
-            return Err(bad());
+impl Governance {
+    pub(super) fn run(self, connection: crate::cli::endpoint::Connection) -> anyhow::Result<()> {
+        match self {
+            Self::Offline(cmd) => cmd
+                .run(connection.json)
+                .map_err(anyhow::Error::from)
+                .context("EPOCH_FAILED"),
+            Self::Capability(cmd) => {
+                let (options, action) = cmd.action()?;
+                Signed { connection, options }.execute(action)
+            }
+            query => {
+                let client = Client::connect(connection)?;
+                let gov = client.rpc.governance();
+                let result = match query {
+                    Self::Head => Client::value(&gov.head()?)?,
+                    Self::Commits => Client::listing(&gov.commits()?)?,
+                    Self::OpStatus { op_id } => Client::value(&gov.op_status(&op_id)?)?,
+                    Self::Wait {
+                        op_id,
+                        timeout,
+                        require_materialized,
+                    } => Client::value(&client.wait(op_id, timeout, require_materialized)?)?,
+                    _ => unreachable!(),
+                };
+                client.output(&result)
+            }
         }
-        context
-    };
-    if remove {
-        let action = Action::RemoveFirewallRule(gov::RemoveFirewallRule {
-            context,
-            rule: args.get("--rule")?.parse()?,
-            expected_op: existing_op(args.get("--expected-op")?)?,
-        });
+    }
+}
+fn mask_help() -> String {
+    use bee_core::management::*;
+    format!(
+        "权限位：MANAGE_MEMBERS {MANAGE_MEMBERS}、MANAGE_ACL {MANAGE_ACL}、ALLOCATE_ADDRESSES {ALLOCATE_ADDRESSES}、MANAGE_IP_POOLS {MANAGE_IP_POOLS}、PUBLISH_SERVICES {PUBLISH_SERVICES}、MANAGE_PEERING {MANAGE_PEERING}、DELEGATE_ADMIN {DELEGATE_ADMIN}、ALLOCATE_OWN_ADDRESS {ALLOCATE_OWN_ADDRESS}"
+    )
+}
+#[derive(clap::Subcommand)]
+pub(super) enum Capability {
+    /// 授予主体治理权限。
+    #[command(after_help=mask_help())]
+    GrantCapability {
+        #[command(flatten)]
+        options: SigningArgs,
+        /// 主体 ID，区别于节点 ID。
+        #[arg(long,value_parser=super::directory::id::<32>)]
+        principal: [u8; 32],
+        #[arg(long)]
+        mask: u16,
+        #[arg(long, required_unless_present = "scope_resource", conflicts_with = "scope_resource")]
+        scope_network: bool,
+        #[arg(long)]
+        scope_resource: Option<gov::ResourceId>,
+        #[arg(long)]
+        not_before: Option<u64>,
+        #[arg(long,default_value="never",value_parser=super::directory::expiry)]
+        expires: u64,
+    },
+    /// 按授权操作 ID 撤销权限。
+    RevokeCapability {
+        #[command(flatten)]
+        options: SigningArgs,
+        #[arg(long)]
+        capability: OpId,
+    },
+}
+impl Capability {
+    fn action(self) -> Result<(SigningArgs, Action)> {
+        let (options, action) = match self {
+            Self::GrantCapability {
+                options,
+                principal,
+                mask,
+                scope_resource,
+                not_before,
+                expires,
+                ..
+            } => {
+                let not_before = match not_before {
+                    Some(t) => t,
+                    None => SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_err(|_| CliError::precondition("CLOCK_UNAVAILABLE"))?
+                        .as_secs(),
+                };
+                (
+                    options,
+                    Action::GrantCapability(gov::GrantCapability {
+                        subject: gov::PrincipalId(principal),
+                        mask,
+                        scope: scope_resource.map_or(gov::Scope::Network, gov::Scope::Resource),
+                        not_before,
+                        expires,
+                    }),
+                )
+            }
+            Self::RevokeCapability { options, capability } => (
+                options,
+                Action::RevokeCapability(gov::RevokeCapability { grant: capability }),
+            ),
+        };
         action.encode().map_err(|_| bad())?;
-        return Ok(action);
-    }
-    let (rule, expected_op) = match (args.flag("--new-rule"), args.take("--rule"), args.take("--expected-op")) {
-        (true, None, None) => (gov::RuleId::try_from(bee_core::random::<16>()?)?, OpId::NONE),
-        (false, Some(rule), Some(expected)) => (rule.parse()?, existing_op(expected)?),
-        _ => return Err(bad()),
-    };
-    let src = bee_core::routing::CidrPrefix::from(field::<PrefixName>(args.get("--source")?)?);
-    let dst = field::<PrefixName>(args.get("--destination")?)?.into();
-    let ipv4 = src.addr().is_ipv4();
-    let (protocol, icmp_type) = match args.get("--protocol")? {
-        "tcp" => (6, 0),
-        "udp" => (17, 0),
-        "icmp" | "icmp-echo" if ipv4 => (1, 8),
-        "icmp" | "icmp-echo" => (58, 128),
-        _ => return Err(bad()),
-    };
-    let direction = match (members, args.take("--direction")) {
-        (true, None) | (false, Some("local-to-remote")) => Direction::LocalToRemote,
-        (false, Some("remote-to-local")) => Direction::RemoteToLocal,
-        _ => return Err(bad()),
-    };
-    let src_ports = firewall_ports(args.take("--source-ports"))?;
-    let dst_ports = firewall_ports(args.take("--destination-ports"))?;
-    let permanent = args.flag("--permanent");
-    let ttl = args.take("--ttl");
-    let until = match (permanent, ttl) {
-        (true, None) => PERMANENT,
-        (false, Some(ttl)) => SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| CliError::precondition("CLOCK_UNAVAILABLE"))?
-            .as_secs()
-            .checked_add(number::<u64>(ttl)?)
-            .ok_or_else(bad)?,
-        _ => return Err(bad()),
-    };
-    let action = Action::PutFirewallRule(gov::PutFirewallRule {
-        expected_op,
-        rule: gov::FirewallRule {
-            context,
-            rule,
-            priority: number(args.get("--priority")?)?,
-            init_direction: direction,
-            src,
-            dst,
-            protocol,
-            src_ports,
-            dst_ports,
-            icmp_type,
-            icmp_code: 0,
-            effect: effect(args)?,
-            valid_until: until,
-        },
-    });
-    action.encode().map_err(|_| bad())?;
-    Ok(action)
-}
-
-fn realm(args: &mut Args<'_>, head: &GovernanceHead) -> Result<gov::RealmId> {
-    match args.take("--realm") {
-        Some(id) => Ok(id.parse()?),
-        None => Ok(head.realm.ok_or_else(CliError::bad_response)?),
+        Ok((options, action))
     }
 }
 
-fn effect(args: &mut Args<'_>) -> Result<gov::Effect> {
-    match args.get("--effect")? {
-        "allow" => Ok(gov::Effect::Allow),
-        "deny" => Ok(gov::Effect::Deny),
-        _ => Err(bad()),
-    }
-}
-
-fn governance_action(client: &Client, args: &mut Args<'_>, words: &[&str], head: &GovernanceHead) -> Result<Action> {
-    let action = match words {
-        ["firewall", "set"] => return firewall_action(args, false, head),
-        ["firewall", "remove"] => return firewall_action(args, true, head),
-        [
-            "peering",
-            command @ ("put-relation" | "put-discovery" | "put-access" | "remove-access" | "put-relay-policy"
-            | "put-resources"),
-        ] => {
-            return super::peering_policy::action(command, args);
-        }
-        ["acl", "set-default"] => Action::SetNodeDefault(effect(args)?),
-        ["acl", "put"] => Action::PutAclRule(gov::PutAclRule {
-            rule: args.get("--rule")?.parse()?,
-            subject: decode(args.get("--subject")?).map_err(|_| bad())?,
-            resource: args.get("--resource")?.parse()?,
-            effect: effect(args)?,
-            valid_until: term(args.take("--valid-until"))?,
-        }),
-        ["acl", "put-packet"] => return packet_action(args),
-        ["acl", action @ ("remove" | "remove-packet")] => {
-            let rule = args.get("--rule")?;
-            let rule_id = rule.parse()?;
-            let packet = *action == "remove-packet";
-            let expected = match args.take("--expected") {
-                Some(id) => id.parse()?,
-                None => {
-                    let rules = client.rpc.acl().rules()?;
-                    rules
-                        .items
-                        .iter()
-                        .find_map(|row| match (packet, row) {
-                            (true, bee::AclRuleRecord::Packet(row)) if row.rule.rule == rule_id => Some(row.op),
-                            (false, bee::AclRuleRecord::Node(row)) if row.rule == rule_id => Some(row.op),
-                            _ => None,
-                        })
-                        .ok_or_else(|| CliError::precondition("ACL_RULE_NOT_FOUND"))?
-                }
-            };
-            if packet {
-                Action::RemovePacketAclRule(gov::RemovePacketAclRule {
-                    rule: rule_id,
-                    expected,
-                })
-            } else {
-                Action::RemoveAclRule(gov::RemoveAclRule {
-                    rule: rule_id,
-                    expected,
-                })
-            }
-        }
-        ["ipam", "set-pool"] => {
-            let cidr: Cidr = number(args.get("--cidr")?)?;
-            Action::SetIpPool(gov::SetIpPool {
-                pool: args.get("--pool")?.parse()?,
-                realm: realm(args, head)?,
-                address: cidr.address(),
-                prefix_len: cidr.prefix_len(),
-                kind: match args.take("--kind") {
-                    None | Some("member") => gov::PoolKind::Member,
-                    Some("guest") => gov::PoolKind::Guest,
-                    _ => return Err(bad()),
-                },
-                lease_secs: number(args.get("--lease-secs")?)?,
-            })
-        }
-        ["ipam", "reserve"] => {
-            let text = args.take("--generation").unwrap_or("1");
-            let generation: u64 = number(text)?;
-            if generation.to_string() != text {
-                return Err(bad());
-            }
-            Action::ReserveAddress(gov::ReserveAddress {
-                claim: args.get("--claim")?.parse()?,
-                realm: realm(args, head)?,
-                pool: args.get("--pool")?.parse()?,
-                node: decode(args.get("--node-id")?).map_err(|_| bad())?,
-                address: args.get("--address")?.parse().map_err(|_| bad())?,
-                kind: gov::AddressClaimKind::Static,
-                generation,
-                valid_until: term(args.take("--valid-until"))?,
-            })
-        }
-        ["ipam", "release"] => Action::ReleaseAddress(gov::ReleaseAddress {
-            claim: args.get("--claim")?.parse()?,
-        }),
-        ["guest", "set-address"] => {
-            let guest_public = decode(args.get("--guest-public")?).map_err(|_| bad())?;
-            if guest_public == [0; 32] {
-                return Err(bad());
-            }
-            let text = args.take("--generation").unwrap_or("1");
-            let generation: u64 = number(text)?;
-            if generation.to_string() != text || generation == 0 {
-                return Err(bad());
-            }
-            Action::SetGuestAddress(gov::SetGuestAddress {
-                claim: args.get("--claim")?.parse()?,
-                realm: realm(args, head)?,
-                pool: args.get("--pool")?.parse()?,
-                guest_public,
-                guest_address: args
-                    .take("--address")
-                    .map(|value| value.parse().map_err(|_| bad()))
-                    .transpose()?,
-                generation,
-                valid_until: term(args.take("--valid-until"))?,
-            })
-        }
-        ["guest", "remove-address"] => Action::ReleaseAddress(gov::ReleaseAddress {
-            claim: args.get("--claim")?.parse()?,
-        }),
-        ["connectivity", "set"] => Action::SetConnectivityPolicy(gov::SetConnectivityPolicy {
-            node: decode(args.get("--node-id")?).map_err(|_| bad())?,
-            mapping_allow: args.get("--mapping")?.parse().map_err(|_| bad())?,
-            dht_allow: match args.get("--dht")? {
-                "off" => gov::DhtMode::Off,
-                "lookup" => gov::DhtMode::Lookup,
-                "announce" => gov::DhtMode::Announce,
-                _ => return Err(bad()),
-            },
-        }),
-        _ => return Err(bad()),
-    };
-    Ok(action)
-}
-
-pub(super) fn write_network(client: &Client, args: &mut Args<'_>, file: &str) -> anyhow::Result<()> {
-    let signing = SigningOptions::parse(args)?;
-    args.finish()?;
-    let (plan, view) = client.plan(Path::new(file))?;
+pub(super) fn write_network(signed: Signed, desired: &bee_core::network_config::NetworkConfig) -> anyhow::Result<()> {
+    let (client, signing) = signed.connect()?;
+    let client = &client;
+    let (plan, view) = client.plan(desired)?;
     if plan.actions.is_empty() {
         if !client.json {
             super::display::network_apply(&plan.summary, &[])?;
@@ -610,60 +511,69 @@ pub(super) fn write_network(client: &Client, args: &mut Args<'_>, file: &str) ->
         return Err(CliError::precondition("由外部治理根节点提交多项变更时，请指定 --wait").into());
     }
     let mut outcomes = Vec::new();
-    let mut submitted = Vec::new();
+    let mut actions = plan.actions.into_iter().peekable();
     let result = (|| -> anyhow::Result<()> {
-        let mut actions = plan.actions.into_iter().peekable();
         while let Some(action) = actions.next() {
             let more = actions.peek().is_some();
-            let wait = writer.wait || more;
-            let (id, outcome) = writer.submit(client, Method::ManagementSubmitOp, action, wait)?;
-            submitted.push(id.to_string());
+            let (id, receipt) = writer.submit(client, Method::ManagementSubmitOp, action, false)?;
+            // 等待和刷新治理头都可能失败，不能因此丢弃已经拿到的回执。
+            outcomes.push(receipt);
+            let outcome = outcomes.last_mut().expect("刚记录的回执");
+            if writer.wait || more {
+                let status = client.wait(id, writer.timeout, writer.wait_materialized)?;
+                *outcome = SubmitOutcome::Status(Box::new(status));
+            }
             if more {
                 let head = client.author_head(&writer.author, &writer.proof)?;
                 if head.commit_id != outcome.commit_id().ok_or_else(CliError::bad_response)? {
-                    return Err(CliError::precondition(
-                        "STALE_VERSION  已有其他提交改变了配置，请重新生成并核对变更计划。",
-                    )
-                    .into());
+                    return Err(CliError::precondition("STALE_VERSION").into());
                 }
                 writer.head = head;
             }
-            outcomes.push(outcome);
         }
-        if client.json {
-            let state = outcomes.last().map(SubmitOutcome::state);
-            let operations: Vec<Value> = outcomes.iter().map(SubmitOutcome::value).collect::<Result<_>>()?;
-            client.output_mutation(&json!({"state":state,"operations":operations,"summary":plan.summary}))
-        } else {
-            super::display::network_apply(&plan.summary, &outcomes)
-                .map_err(|source| CliError::undelivered("MANAGEMENT_RESULT_UNDELIVERED", source))?;
-            Ok(())
-        }
+        Ok(())
     })();
-    result.map_err(|error| {
-        if submitted.is_empty() {
-            error
-        } else {
-            error.context(format!(
-                "。网络配置逐项提交，可能部分生效。已提交请求的操作 ID 为 {}",
-                submitted.join(", ")
-            ))
+    let remaining = actions.len();
+    let unexecuted = &plan.summary.preview[plan.summary.preview.len().saturating_sub(remaining)..];
+    if client.json {
+        let operations: Vec<Value> = outcomes.iter().map(SubmitOutcome::value).collect::<Result<_>>()?;
+        let mut report =
+            json!({"state":outcomes.last().map(SubmitOutcome::state),"operations":operations,"summary":plan.summary});
+        if let Err(error) = &result {
+            report["state"] = json!("interrupted");
+            if let Some(pending) = unknown_submission(error) {
+                report["in_flight"] = pending;
+            }
+            report["exit_code"] = json!(crate::cli::error::describe(error).1.code());
+            report["unexecuted"] = json!(unexecuted);
+            report["interrupted_at"] = json!(plan.summary.preview.len() - remaining);
         }
+        client.output_mutation(&report)?;
+    } else if result.is_ok() || !outcomes.is_empty() {
+        super::display::network_apply(&plan.summary, &outcomes)
+            .map_err(|source| CliError::undelivered("MANAGEMENT_RESULT_UNDELIVERED", source))?;
+    }
+    result.with_context(|| {
+        format!(
+            "。第 {} 项中断，后续 {} 项未执行：{}。请核对操作状态并重新预览。",
+            plan.summary.preview.len() - remaining,
+            remaining,
+            unexecuted.join("；")
+        )
     })
 }
 /// 先提交成员移除操作，再广播短期票据撤销。
 pub(super) fn revoke_member(
-    client: &Client,
-    args: &mut Args<'_>,
+    signed: Signed,
     authority: [u8; 32],
     claims: TicketClaims,
+    key: Option<&str>,
 ) -> anyhow::Result<()> {
-    let signing = SigningOptions::parse(args)?;
-    let key = args.take("--key");
     if let Some(key) = key {
         super::client::request_key(key)?;
     }
-    args.finish()?;
+    let (client, signing) = signed.connect()?;
+    let client = &client;
     let node = bee_core::identity::node_id(&claims.subject);
     let mut writer = signing.open(client)?;
     if claims.network != writer.head.network {
@@ -705,105 +615,11 @@ pub(super) fn revoke_member(
     }
 }
 
-pub(super) fn mutate(client: &Client, args: &mut Args<'_>, words: &[&str]) -> anyhow::Result<()> {
-    let signing = SigningOptions::parse(args)?;
-    let local = match words {
-        ["dns", command] => {
-            let action = match *command {
-                "set-domain" => Action::SetDnsDomain(args.get("--domain")?.to_owned()),
-                "set-node" | "remove-node" => Action::SetNodeName {
-                    node: decode(args.get("--node-id")?).map_err(|_| bad())?,
-                    name: if *command == "set-node" {
-                        Some(args.get("--name")?.to_owned())
-                    } else {
-                        None
-                    },
-                },
-                "set-alias" | "remove-alias" => {
-                    let name = args.get("--name")?.to_owned();
-                    let target = if *command == "set-alias" {
-                        match (args.take("--target"), args.take("--node-id")) {
-                            (Some(target), None) => Some(target.to_owned()),
-                            (None, Some(node)) => {
-                                let node: [u8; 32] = decode(node).map_err(|_| bad())?;
-                                if node == [0; 32] {
-                                    return Err(bad().into());
-                                }
-                                Some(hex(&node[..8]))
-                            }
-                            _ => return Err(bad().into()),
-                        }
-                    } else {
-                        None
-                    };
-                    Action::SetDnsAlias { name, target }
-                }
-                "set-service" | "remove-service" => Action::SetServiceName {
-                    service: decode(args.get("--service")?).map_err(|_| bad())?,
-                    name: if *command == "set-service" {
-                        Some(args.get("--name")?.to_owned())
-                    } else {
-                        None
-                    },
-                },
-                _ => return Err(bad().into()),
-            };
-            action.encode()?;
-            Some((Method::ManagementSubmitOp, action))
-        }
-        ["governance", "grant-capability"] => Some((Method::ManagementSubmitOp, capability_action(args, true)?)),
-        ["governance", "revoke-capability"] => Some((Method::ManagementSubmitOp, capability_action(args, false)?)),
-        ["member", "add"] => Some((
-            Method::MembersAdd,
-            Action::AddMember(gov::AddMember {
-                group: None,
-                node: decode(args.get("--node-id")?).map_err(|_| bad())?,
-                relay: args.flag("--relay"),
-                data: args.flag("--data"),
-                expires: term(args.take("--expires"))?,
-            }),
-        )),
-        ["member", "remove"] => Some((
-            Method::MembersRemove,
-            Action::RemoveMember(gov::RemoveMember {
-                node: decode(args.get("--node-id")?).map_err(|_| bad())?,
-            }),
-        )),
-        _ => None,
-    };
-    let (mut writer, method, action) = if let Some((method, action)) = local {
-        args.finish()?;
-        (signing.open(client)?, method, action)
-    } else {
-        let writer = signing.open(client)?;
-        let action = governance_action(client, args, words, &writer.head)?;
-        args.finish()?;
-        (writer, Method::ManagementSubmitOp, action)
-    };
-    if matches!(words, ["dns", _]) && writer.author.public() != writer.head.governance_public {
-        return Err(CliError::precondition("MANAGEMENT_DNS_ROOT_REQUIRED").into());
-    }
-    let wait = writer.wait;
-    let firewall_rule = match &action {
-        Action::PutFirewallRule(put) => Some(put.rule.rule.to_string()),
-        _ => None,
-    };
-    let submitted = writer.submit(client, method, action, wait);
-    let (_, outcome) = match &firewall_rule {
-        Some(rule) => submitted.context(format!("（规则 {rule}）"))?,
-        None => submitted?,
-    };
-    let mut result = outcome.value()?;
-    if let Some(rule) = firewall_rule {
-        result["rule"] = json!(rule);
-    }
-    client.output_mutation(&result)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use bee_node::management_rpc::{ActionDto, OpDto, PrepareOp};
+    use clap::FromArgMatches;
 
     fn action(arguments: &[&str], grant: bool) -> Result<Value> {
         let command = if grant { "grant-capability" } else { "revoke-capability" };
@@ -814,10 +630,9 @@ mod tests {
                     .chain(arguments.iter().copied()),
             )
             .map_err(|_| bad())?;
-        let mut args = Args::from_matches(matches.subcommand().unwrap().1.subcommand().unwrap().1);
-        args.take("--signer");
-        let action = capability_action(&mut args, grant)?;
-        args.finish()?;
+        let (_, action) = Capability::from_arg_matches(matches.subcommand().unwrap().1)
+            .map_err(|_| bad())?
+            .action()?;
         Ok(serde_json::to_value(ActionDto::from(action)).unwrap())
     }
 
@@ -885,14 +700,18 @@ mod tests {
                     .chain(arguments.iter().map(String::as_str)),
             )
             .unwrap();
-        let mut args = Args::from_matches(matches.subcommand().unwrap().1.subcommand().unwrap().1);
-        let client = args.client().unwrap();
-        assert!(client.json);
-        let signing = SigningOptions::parse(&mut args).unwrap();
+        let admin = super::super::commands::Admin::from_arg_matches(&matches).unwrap();
+        assert!(admin.connection.json);
+        assert_eq!(
+            admin.connection.endpoint.socket.as_deref(),
+            Some(Path::new("/unused/member.sock"))
+        );
+        let (signing, action) = Capability::from_arg_matches(matches.subcommand().unwrap().1)
+            .unwrap()
+            .action()
+            .unwrap();
         assert!(signing.wait);
         assert_eq!(signing.timeout, 500);
-        let action = capability_action(&mut args, true).unwrap();
-        args.finish().unwrap();
         let prepare = PrepareOp {
             claims: OperationClaims {
                 network: [1; 6],
@@ -900,8 +719,8 @@ mod tests {
                 author_seq: 3,
                 issued: 100,
                 expires: PERMANENT,
-                capability_proof: signing.proof,
-                parents: vec![signing.proof],
+                capability_proof: signing.proof.unwrap(),
+                parents: vec![signing.proof.unwrap()],
             }
             .into(),
             author_public: [2; 32].into(),

@@ -126,7 +126,7 @@ kernel_endpoint = false
 
 在 Linux 主机按[模块说明](../kernel-dco/README.md)构建并在初始网络命名空间加载 `bee_dco`；成员选择 `kernel_relay` 时会通过 Generic Netlink 查询触发自动加载。运行成员的账户需要网络管理权限和进程密钥环访问能力。此处 `--mode userspace` 表示成员不创建宿主 TUN；授权的中继 DATA 由模块转发。
 
-管理员先为两端签发具有数据权限的成员票据，再使用 `bee network member add` 的 `--relay --no-data` 为中继签发专用票据。三方的治理状态都需包含这三个成员，较早签发的成员包可用 `bee network member refresh` 更新。中继完成入网后，替换 `member.toml` 中的同名顶层字段，保留身份、信任根、治理配置和控制 socket：
+管理员先为两端签发具有数据权限的成员票据，再使用 `bee network invite` 的 `--relay --no-data` 为中继签发专用票据。三方的治理状态都需包含这三个成员，较早签发的成员包可用 `bee network member refresh` 更新。中继完成入网后，替换 `member.toml` 中的同名顶层字段，保留身份、信任根、治理配置和控制 socket：
 
 ```toml
 kernel_relay = true
@@ -277,7 +277,7 @@ Windows 跨网通信使用与 Linux 相同的统一关系和撤销模型，不�
 Windows 为每个网络实例注册一个服务控制管理器（SCM）服务，行为与 Linux 的 `bee@<instance>.service` 对应。先以提升权限的管理员账户准备成员配置和材料，再注册实例：
 
 ```powershell
-bee member join --package C:\ProgramData\Bee\incoming\package `
+bee join C:\ProgramData\Bee\incoming\package `
   --bind 192.168.50.20:48120 --bootstrap C:\ProgramData\Bee\incoming\peer.tckt 203.0.113.10:48120 `
   "$env:LOCALAPPDATA\BeeMember"
 bee service install --instance office --config "$env:LOCALAPPDATA\BeeMember\member.toml" --name office.bee
@@ -319,8 +319,8 @@ listen = "127.0.0.1:15359"
 默认域是 `bee`。管理员可设置网络域和成员名称。所有同步治理记录的成员都必须先升级到支持 DNS 治理操作的版本。以下命令在管理端执行，`KEY` 为治理根身份文件，`ADMIN` 为管理套接字，`NODE` 是目标成员的 64 位十六进制节点 ID。
 
 ```bash
-bee admin dns set-domain --domain office.bee --signer "$KEY" --admin-key "$KEY" --socket "$ADMIN" --wait
-bee admin dns set-node --node-id "$NODE" --name laptop --signer "$KEY" --admin-key "$KEY" --socket "$ADMIN" --wait
+bee admin dns set-domain --domain office.bee --admin-key "$KEY" --socket "$ADMIN" --wait
+bee admin dns set-node --node-id "$NODE" --name laptop --admin-key "$KEY" --socket "$ADMIN" --wait
 bee admin dns list --admin-key "$KEY" --socket "$ADMIN" --json
 ```
 
@@ -338,9 +338,9 @@ dig @127.0.0.1 -p 15359 laptop.office.bee AAAA +tcp
 治理根身份还可为同一个节点或服务设置多个区内 CNAME。发布这些操作前，所有同步治理记录的成员都必须升级到支持 CNAME 治理的版本。先用 `dns list` 核实以下示例名称尚未被占用，必要时换成空闲名称：
 
 ```bash
-bee admin dns set-alias --name demo-desk-alias --node-id "$NODE" --signer "$KEY" --admin-key "$KEY" --socket "$ADMIN" --wait
-bee admin dns set-alias --name demo-desk-chain --target demo-desk-alias --signer "$KEY" --admin-key "$KEY" --socket "$ADMIN" --wait
-bee admin dns remove-alias --name demo-desk-chain --signer "$KEY" --admin-key "$KEY" --socket "$ADMIN" --wait
+bee admin dns set-alias --name demo-desk-alias --node-id "$NODE" --admin-key "$KEY" --socket "$ADMIN" --wait
+bee admin dns set-alias --name demo-desk-chain --target demo-desk-alias --admin-key "$KEY" --socket "$ADMIN" --wait
+bee admin dns remove-alias --name demo-desk-chain --admin-key "$KEY" --socket "$ADMIN" --wait
 dig @127.0.0.1 -p 15359 demo-desk-alias.office.bee A
 ```
 

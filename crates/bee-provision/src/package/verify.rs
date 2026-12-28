@@ -1,13 +1,13 @@
 use crate::device::{checked_directory, decode, protected, ticket_file, wall};
 use bee_core::RpcFailure;
 use bee_core::membership::Ticket;
-use bee_core::network_config::NetworkConfig;
+
 use bee_core::{
     Error, NetworkId, NodeId, Result,
     identity::network_id,
     management::{MAX_SNAPSHOT, RealmId, State},
 };
-use bee_local_config::{identity, network_config};
+use bee_local_config::identity;
 use std::{io::ErrorKind, net::IpAddr, path::Path};
 
 /// 验包摘要。治理快照和永久证书只供安装流程使用。
@@ -21,6 +21,7 @@ pub struct VerifiedPackage {
     pub realm: RealmId,
     pub root: [u8; 32],
     pub epoch: u64,
+    pub bootstrap: Option<std::net::SocketAddr>,
 }
 
 pub(super) struct Materials {
@@ -49,20 +50,44 @@ pub(super) fn verify_with_identity(package: &Path, device: &bee_core::identity::
     if !package.is_absolute() {
         return Err(Error::Rpc(RpcFailure::BadOnboardingPath));
     }
-    let config = network_config::parse(&protected(
-        &package.join("network.toml"),
-        NetworkConfig::MAX_BYTES,
+    let bytes = protected(
+        &package.join("membership.toml"),
+        1024,
         RpcFailure::UnsafeNetworkProfileFile,
-    )?)?;
+    )?;
+    let invalid = || Error::Rpc(RpcFailure::JoinConfigInvalid);
+    let doc = std::str::from_utf8(&bytes)
+        .map_err(|_| invalid())?
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|_| invalid())?;
+    if doc
+        .iter()
+        .any(|(key, _)| !matches!(key, "root" | "epoch" | "realm" | "bootstrap"))
+    {
+        return Err(invalid());
+    }
+    let field = |name: &str| doc.get(name).and_then(toml_edit::Item::as_str).ok_or_else(invalid);
+    let root = decode(field("root")?).ok_or_else(invalid)?;
+    let epoch = field("epoch")?.parse().map_err(|_| invalid())?;
+    let realm = field("realm")?.parse::<RealmId>().map_err(|_| invalid())?;
+    let bootstrap = doc
+        .get("bootstrap")
+        .map(|_| {
+            field("bootstrap")?
+                .parse()
+                .map_err(|_| Error::Rpc(RpcFailure::JoinBootstrapAddress))
+        })
+        .transpose()?;
     let invite = ticket_file(&package.join("invite.tckt"))?;
-    if invite.claims.subject != device.public() || invite.claims.network != config.network || invite.claims.revoked {
+    let network = invite.claims.network;
+    if invite.claims.subject != device.public() || invite.claims.revoked {
         return Err(Error::Rpc(RpcFailure::JoinTicketMismatch));
     }
-    if network_id(&invite.issuer) != config.network {
+    if network_id(&invite.issuer) != network {
         return Err(Error::Rpc(RpcFailure::UnknownAuthority));
     }
     let now = wall()?;
-    invite.verify(config.network, &[invite.issuer], now)?;
+    invite.verify(network, &[invite.issuer], now)?;
     let cert = match ticket_file(&package.join("member.tckt")) {
         Err(Error::Io(error)) if error.kind() == ErrorKind::NotFound => {
             return Err(Error::Rpc(RpcFailure::JoinCertificateRequired));
@@ -70,7 +95,7 @@ pub(super) fn verify_with_identity(package: &Path, device: &bee_core::identity::
         result => result?,
     };
     if cert.claims.subject != device.public()
-        || cert.claims.network != config.network
+        || cert.claims.network != network
         || cert.claims.revoked
         || cert.issuer != invite.issuer
         || cert.claims.not_before != invite.claims.not_before
@@ -81,32 +106,17 @@ pub(super) fn verify_with_identity(package: &Path, device: &bee_core::identity::
     {
         return Err(Error::Rpc(RpcFailure::JoinCertificateMismatch));
     }
-    cert.verify(config.network, &[invite.issuer], now)?;
+    cert.verify(network, &[invite.issuer], now)?;
     let snapshot = protected(
         &package.join("governance.snap"),
         MAX_SNAPSHOT,
         RpcFailure::UnsafeGovernanceSnapshot,
     )?;
-    let template = protected(
-        &package.join("member.toml.template"),
-        crate::device::MAX_MEMBER_CONFIG,
-        RpcFailure::UnsafeMemberConfig,
-    )?;
-    let text = std::str::from_utf8(&template).map_err(|_| Error::Rpc(RpcFailure::JoinConfigInvalid))?;
-    let doc = text
-        .parse::<toml_edit::DocumentMut>()
-        .map_err(|_| Error::Rpc(RpcFailure::JoinConfigInvalid))?;
-    let root = doc
-        .get("management")
-        .and_then(|v| v.get("root"))
-        .and_then(toml_edit::Item::as_str)
-        .and_then(decode)
-        .ok_or(Error::Rpc(RpcFailure::JoinConfigInvalid))?;
     if root != invite.issuer {
         return Err(Error::Rpc(RpcFailure::JoinGovernanceRootMismatch));
     }
-    let realm = config.realm.ok_or(Error::Rpc(RpcFailure::NetworkRealmRequired))?;
-    let mut state = State::new(config.network, root, config.epoch)?;
+
+    let mut state = State::new(network, root, epoch)?;
     state.install_snapshot(&snapshot)?;
     let member = state
         .member(&device.id(), now)
@@ -127,7 +137,7 @@ pub(super) fn verify_with_identity(package: &Path, device: &bee_core::identity::
         .and_then(|claim| pools.iter().find(|pool| pool.pool == claim.pool && pool.realm == realm));
     Ok(Materials {
         summary: VerifiedPackage {
-            network_id: config.network,
+            network_id: network,
             public: device.public(),
             node_id: device.id(),
             address: claim.map(|claim| claim.address),
@@ -136,7 +146,8 @@ pub(super) fn verify_with_identity(package: &Path, device: &bee_core::identity::
                 .transpose()?,
             realm,
             root,
-            epoch: config.epoch,
+            epoch,
+            bootstrap,
         },
         snapshot,
         certificate: cert,

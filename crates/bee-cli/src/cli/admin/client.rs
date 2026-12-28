@@ -1,16 +1,14 @@
 //! 管理命令的分页、业务参数与结果展示。
-use super::read_bounded;
 use crate::cli::error::CliError;
 use anyhow::Context;
 use bee::{GovernanceHead, GovernanceView, OperationStatus};
 use bee_core::{
     identity::Identity,
     management::OpId,
-    network_config::{NetworkConfig, NetworkPlan, plan_network_declarations},
+    network_config::{NetworkConfig, NetworkPlan},
 };
-use bee_local_config::network_config::parse;
 use serde_json::Value;
-use std::{collections::BTreeMap, io::Write, path::Path};
+use std::io::Write;
 
 pub(super) struct Client {
     pub(super) rpc: bee::Client,
@@ -56,6 +54,16 @@ impl Client {
     pub(super) fn output_mutation(&self, value: &Value) -> anyhow::Result<()> {
         self.write_output(value).map_err(|source| {
             let mut error = anyhow::Error::new(CliError::undelivered("MANAGEMENT_RESULT_UNDELIVERED", source));
+            for receipt in value["operations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(value.get("in_flight"))
+            {
+                if let Some(id) = receipt["op_id"].as_str() {
+                    error = error.context(format!(" (op_id={id})"));
+                }
+            }
             for field in ["op_id", "reload_id", "rejoin_id", "run_id", "ticket_sha256"] {
                 if let Some(id) = value[field].as_str() {
                     error = error.context(format!(" ({field}={id})"));
@@ -63,6 +71,14 @@ impl Client {
             }
             error
         })
+    }
+
+    pub(super) fn output_settings<T: serde::Serialize>(&self, result: &T, complete: bool) -> anyhow::Result<()> {
+        self.output_mutation(&Self::value(result)?)?;
+        if !complete {
+            return Err(CliError::SaveUnconfirmed.into());
+        }
+        Ok(())
     }
 
     pub(super) fn peers(&self, paths: bool) -> anyhow::Result<()> {
@@ -131,27 +147,9 @@ impl Client {
         Ok((export.toml, export.view))
     }
 
-    pub(super) fn plan(&self, source: &Path) -> Result<(NetworkPlan, GovernanceView), CliError> {
-        let desired = parse(&read_bounded(source, NetworkConfig::MAX_BYTES)?)?;
-        let (export, view) = self.export()?;
-        let current = parse(export.as_bytes())?;
-        let rules = self.rpc.acl().rules()?;
-        if view != rules.view {
-            return Err(CliError::precondition("CURSOR_EXPIRED"));
-        }
-        let mut node = BTreeMap::new();
-        let mut packet = BTreeMap::new();
-        for rule in rules.items {
-            match rule {
-                bee::AclRuleRecord::Node(rule) => {
-                    node.insert(rule.rule, rule.op);
-                }
-                bee::AclRuleRecord::Packet(rule) => {
-                    packet.insert(rule.rule.rule, rule.op);
-                }
-            }
-        }
-        Ok((plan_network_declarations(&desired, &current, &node, &packet)?, view))
+    pub(super) fn plan(&self, desired: &NetworkConfig) -> Result<(NetworkPlan, GovernanceView), CliError> {
+        let export = self.rpc.network().export()?;
+        Ok((export.plan(desired)?, export.view))
     }
 }
 

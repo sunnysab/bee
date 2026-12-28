@@ -1,21 +1,60 @@
 //! 成员停机时直接读取治理存储。只有明确确认并通过备份检查后才能轮换。
-use super::{Args, Result, bad};
+use super::{Result, bad};
 use crate::cli::error::CliError;
 use bee_node::management::epoch::{self, Inspection, ResetPlan};
 use bee_node::management_rpc::hex;
 use serde_json::json;
-use std::{io::Write, path::PathBuf, process::ExitCode};
+use std::{io::Write, path::PathBuf};
 
-pub(super) fn dispatch(command: &str, args: Args<'_>) -> ExitCode {
-    match run(command, args) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("EPOCH_FAILED: {error}");
-            error.exit().process()
-        }
-    }
+#[derive(clap::Subcommand)]
+pub(super) enum Offline {
+    /// 离线检查治理存储。
+    #[command(name = "epoch-inspect")]
+    Inspect {
+        state_file: PathBuf,
+        #[arg(long)]
+        backup_dir: Option<PathBuf>,
+    },
+    /// 离线导出治理声明。
+    #[command(name = "epoch-export")]
+    Export {
+        state_file: PathBuf,
+        #[arg(long)]
+        realm: Option<bee_core::management::RealmId>,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// 列出轮换将移除的文件。
+    #[command(name = "epoch-plan")]
+    Plan {
+        state_file: PathBuf,
+        #[arg(long)]
+        backup_dir: PathBuf,
+        #[arg(long)]
+        epoch: u64,
+    },
+    /// 备份轮换涉及的文件并校验 SHA-256。
+    #[command(name = "epoch-backup")]
+    Backup {
+        state_file: PathBuf,
+        #[arg(long)]
+        backup_dir: PathBuf,
+    },
+    /// 核验备份并移除旧纪元文件。
+    #[command(name = "epoch-apply")]
+    Apply {
+        state_file: PathBuf,
+        #[arg(long)]
+        backup_dir: PathBuf,
+        #[arg(long)]
+        epoch: u64,
+        #[arg(long, value_name = "rotate-epoch")]
+        confirm: String,
+        #[arg(long)]
+        force_reason: Option<String>,
+    },
 }
-
+#[derive(Default)]
 struct Options {
     state_file: PathBuf,
     backup_dir: Option<PathBuf>,
@@ -26,32 +65,61 @@ struct Options {
     force_reason: Option<String>,
     json: bool,
 }
-
-fn run(command: &str, mut args: Args<'_>) -> Result<()> {
-    let options = Options {
-        state_file: PathBuf::from(args.words.first().ok_or_else(bad)?),
-        backup_dir: args.take("--backup-dir").map(PathBuf::from),
-        epoch: args.take("--epoch").map(super::number).transpose()?,
-        realm: args
-            .take("--realm")
-            .map(str::parse::<bee_core::management::RealmId>)
-            .transpose()?,
-        output: args.take("--output").map(PathBuf::from),
-        confirm: args.take("--confirm").map(str::to_owned),
-        force_reason: args.take("--force-reason").map(str::to_owned),
-        json: args.flag("--json"),
-    };
-    args.finish()?;
-    match command {
-        "epoch-inspect" => inspect(&options),
-        "epoch-export" => export(&options),
-        "epoch-plan" => print_plan(&options),
-        "epoch-backup" => backup(&options),
-        "epoch-apply" => apply(&options),
-        _ => Err(bad()),
+impl Offline {
+    pub(super) fn run(self, json: bool) -> Result<()> {
+        match self {
+            Self::Inspect { state_file, backup_dir } => inspect(&Options {
+                state_file,
+                backup_dir,
+                json,
+                ..Default::default()
+            }),
+            Self::Export {
+                state_file,
+                realm,
+                output,
+            } => export(&Options {
+                state_file,
+                realm,
+                output,
+                json,
+                ..Default::default()
+            }),
+            Self::Plan {
+                state_file,
+                backup_dir,
+                epoch,
+            } => print_plan(&Options {
+                state_file,
+                backup_dir: Some(backup_dir),
+                epoch: Some(epoch),
+                json,
+                ..Default::default()
+            }),
+            Self::Backup { state_file, backup_dir } => backup(&Options {
+                state_file,
+                backup_dir: Some(backup_dir),
+                json,
+                ..Default::default()
+            }),
+            Self::Apply {
+                state_file,
+                backup_dir,
+                epoch,
+                confirm,
+                force_reason,
+            } => apply(&Options {
+                state_file,
+                backup_dir: Some(backup_dir),
+                epoch: Some(epoch),
+                confirm: Some(confirm),
+                force_reason,
+                json,
+                ..Default::default()
+            }),
+        }
     }
 }
-
 fn inspect(options: &Options) -> Result<()> {
     let inspection = epoch::inspect(&options.state_file)?;
     emit(options, &summary(&inspection), &text(&inspection))

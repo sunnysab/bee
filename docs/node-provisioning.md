@@ -6,11 +6,11 @@ NetworkID 是 6 字节的短编号，配置与命令行使用 12 位小写十六
 
 ## 创网与创建设备身份
 
-用 `bee network create --name NAME [--cidr CIDR]... /absolute/admin/network` 创建新网络；输出目录必须不存在，父目录必须已存在。命令生成 `authority.identity`、`network.toml` 和签名的 `genesis.snap`，其中同一管理员身份同时作为 Authority 和治理根；妥善备份并保护该私钥。初始快照没有成员、票据或 ACL，也不生成设备配置。网络声明 `network.toml` 最多 8 MiB，离线签发时它和 `genesis.snap` 均须为当前用户或 root 持有的 0600 普通文件。使用 `--authority FILE` 可复用既有治理根身份创建新纪元目录，网络 ID 保持由该根公钥派生；旧治理状态与成员配置需按当前格式重新签发。
+用 `bee network create home [--name NAME] [--cidr CIDR]...` 创建新网络。这里的 home 是管理员目录，默认显示名取目录名，既不是本地注册实例名，也不能替代网络 ID。输出目录必须不存在，父目录必须已存在。命令生成 `authority.identity`、`network.toml` 和签名的 `genesis.snap`，其中同一管理员身份同时作为 Authority 和治理根；妥善备份并保护该私钥。初始快照没有成员、票据或 ACL，也不生成设备配置。网络声明 `network.toml` 最多 8 MiB，离线签发时它和 `genesis.snap` 均须为当前用户或 root 持有的 0600 普通文件。使用 `--authority FILE` 可复用既有治理根身份创建新纪元目录，网络 ID 保持由该根公钥派生；旧治理状态与成员配置需按当前格式重新签发。
 
-如需让成员通过名称访问，创建网络时指定 `--dns-domain office.bee`，签发时用 `bee network member add --name laptop` 指定节点短名。名称绑定到成员身份，地址由治理视图提供，不需要逐台维护静态地址表。成员还需启用[本地 DNS 监听](member-daemon.md#magic-dns)。
+如需让成员通过名称访问，创建网络时指定 `--dns-domain office.bee`，签发时用 `bee network invite --name laptop` 指定节点短名。名称绑定到成员身份，地址由治理视图提供，不需要逐台维护静态地址表。成员还需启用[本地 DNS 监听](member-daemon.md#magic-dns)。
 
-`network create`、`network profile`、`network member add` 和 `network member refresh` 默认显示文本。脚本读取时加 `--json`。
+`network create`、`network profile`、`network invite` 和 `network member refresh` 默认显示文本。脚本读取时加 `--json`。
 
 可以重复使用 `--cidr` 指定不重叠的 IPv4 或 IPv6 地址池，支持双栈；未指定 `--cidr` 时自动生成随机 IPv6 ULA `/48`，每个地址池都会以 `CIDR: 地址/前缀` 输出，便于复制。地址必须是规范网络前缀，不能带主机位；IPv4 不允许默认路由、未指定、广播、组播、回环或链路本地地址，不能与保留 VIP 段重叠。IPv6 必须位于 `fd00::/8`，前缀长度至少为 `/48`，且不能与保留 VIP 段重叠。
 
@@ -29,21 +29,45 @@ bee identity show /absolute/device/identity
 
 `member init`、`member discovery`、`member join` 和 `member host-config` 默认显示文本。自动化脚本请显式指定 `--json`。
 
-Linux 上，`member join --instance NAME` 将新配置的控制入口设为 `/run/bee/NAME/member.sock`。实例名由 1 到 32 个小写字母、数字或连字符组成，首字符不能是连字符。未指定时使用网络 ID 的 12 位小写十六进制文本。票据模式下使用 `--replace-config` 更新已有配置时，省略 `--instance` 会保留原控制入口。成员包模式的 `--local-socket` 与 `--instance` 互斥。入网只写设备文件，不会注册或启动系统服务。
+Linux 上，`member join --instance NAME` 将新配置的控制入口设为 `/run/bee/NAME/member.sock`。实例名由 1 到 32 个小写字母、数字或连字符组成，首字符不能是连字符。未指定时使用网络 ID 的 12 位小写十六进制文本。票据模式下使用 `--replace-config` 更新已有配置时，省略 `--instance` 会保留原控制入口。成员包模式用 `bee join`，默认控制入口为设备目录内的 `member.sock`，可用 `--instance NAME` 改用服务控制入口。入网只写设备文件，不会注册或启动系统服务。
 
 ## 离线成员包
 
-`network member add` 和 `network member refresh` 先检查完整的命令行参数，再检查业务参数。存在未知参数时，命令优先报告未知参数；参数格式正确但地址无效时，仍返回 `NETWORK_BAD_ADDRESS`。
+`network invite` 和 `network member refresh` 先检查完整的命令行参数，再检查业务参数。存在未知参数时，命令优先报告未知参数；参数格式正确但地址无效时，仍返回 `NETWORK_BAD_ADDRESS`。
 
-管理员从设备取得公钥后，执行 `bee network member add --network /absolute/admin/network --public HEX --out /absolute/member-package`。可选 `--address IP`、`--relay`、`--no-data` 与 `--valid-seconds N`（1–3600，默认 3600）。命令推进签名治理快照。显式指定 `--address IP` 时写入静态预留；未指定地址时，数据成员默认获得全网 `ALLOCATE_OWN_ADDRESS` 授权，设备启动后由该成员在成员池内自行申请动态地址，离线签发不再按地址顺序挑选或预留地址。该授权只允许成员为自己申请动态成员地址，不能创建或释放静态预留，也不能管理访客地址。`--no-data` 成员不获得地址分配授权。在线持有治理根签名器且未关闭 `auto_claim.auto_pin` 的节点会在首次观察到有效动态地址后自动写入 `pinned` 保留；声明文件中省略 `pinned` 记录不会释放它，需显式执行 `bee admin ipam release`。没有在线根签名节点时，动态地址只在运行时续租，不会自动固定为永久预留。包目录为 0700，包含 0600 的 `invite.tckt`、`member.tckt`、`governance.snap`、`network.toml` 和 `member.toml.template`，不含 Authority 私钥。`--json` 结果的 `address` 只在成员存在 `static` 或 `pinned` 保留时为地址字符串，否则为 `null`。管理员离线后设备仍可兑换。设备目录必须已有受保护的 `identity`，使用 `bee member join --package /absolute/member-package /absolute/device`；配置默认写到该目录的 `member.toml`，也可用 `--config-output` 指定绝对路径。可在兑换时直接指定[监听地址和引导节点](#linux-双栈与多个引导节点)。
+管理员从设备取得公钥后，执行 `bee network invite /absolute/admin/network --public HEX --out /absolute/member-package`。可选 `--address IP`、`--relay`、`--no-data` 与 `--valid-seconds N`（1–3600，默认 3600）。命令推进签名治理快照。显式指定 `--address IP` 时写入静态预留；未指定地址时，数据成员默认获得全网 `ALLOCATE_OWN_ADDRESS` 授权，设备启动后由该成员在成员池内自行申请动态地址，离线签发不再按地址顺序挑选或预留地址。该授权只允许成员为自己申请动态成员地址，不能创建或释放静态预留，也不能管理访客地址。`--no-data` 成员不获得地址分配授权。在线持有治理根签名器且未关闭 `auto_claim.auto_pin` 的节点会在首次观察到有效动态地址后自动写入 `pinned` 保留；声明文件中省略 `pinned` 记录不会释放它，需显式执行 `bee admin ipam release`。没有在线根签名节点时，动态地址只在运行时续租，不会自动固定为永久预留。包目录为 0700，包含 0600 的 `invite.tckt`、`member.tckt`、`governance.snap` 和 `membership.toml`，不含管理员声明或 Authority 私钥。使用 `--bootstrap TICKET IP:PORT` 后，包内另有 `bootstrap.tckt`。`--json` 结果的 `address` 只在成员存在 `static` 或 `pinned` 保留时为地址字符串，否则为 `null`。管理员离线后设备仍可兑换。设备目录必须已有受保护的 `identity`，使用 `bee join /absolute/member-package /absolute/device`；配置默认写到该目录的 `member.toml`，也可用 `--config-output` 指定绝对路径。可在兑换时直接指定[监听地址和引导节点](#linux-双栈与多个引导节点)。
 
-成员包中的 `member.toml.template` 只提供待核对的治理根。本机根据已验证材料和设备选项生成运行配置。Linux 省略 `--bind` 时在启动时自动选择可用网卡。若只希望监听某个接口或回环地址，请显式指定 `--bind`。Windows 默认使用本地回环临时端口。
+成员包中的 `membership.toml` 只记录根公钥、纪元、地址域和可选固定引导地址。它不是可信 profile，也不是可编辑的管理员声明。旧包请重新签发。先运行 `bee join PACKAGE DEVICE --check`，通过独立渠道核对 `root` 和 `network`；未提供根公钥时，包内签名只能证明材料相符，不能证明来源。安装时加 `--expect-root HEX --expect-network HEX`，不匹配时不写盘。设备目录默认为当前目录。Linux 可通过 `--host-config /absolute/host.toml` 选用已有宿主策略；显式 `bee up --config /absolute/device/member.toml --mode host` 才以 host 模式前台启动。
+
+Linux 从成员配置文件所在目录解析省略的路径，不使用启动命令的工作目录。例如 `/srv/robot/member.toml` 默认使用同目录的 `identity`、`member.tckt`、`state/` 和 `member.sock`。`management.state_file` 默认是实际 `state_dir` 下的 `management.state`。显式路径优先；用 `--config-output` 把配置放在设备目录之外时，安装器会写出设备文件位置。多个实例应使用各自的私有目录，或显式指定不同路径。不要只移动省略路径的配置文件。
+
+### 机器人使用普通成员配置
+
+管理员执行 `bee network invite home --public HEX --address 10.97.0.2 --bootstrap /absolute/server/member.tckt 192.0.2.1:51820 --out robot`，把示例端点换成服务器实际可达的地址。机器人在已有身份的私有设备目录中执行 `bee join /absolute/robot --expect-root HEX --expect-network HEX`，再用 `bee up --config "$PWD/member.toml"` 前台试用。已注册的实例可用 `bee up NAME`。
+
+以下示意设备目录为 `/srv/robot` 时生成的配置。尖括号代表从已验证材料取得的值；请使用安装器输出，不要照抄占位符。`initialize = true` 允许成员首次启动，治理部分的 `false` 要求恢复已安装的治理状态。
+
+```toml
+roots = ["<根公钥>"]
+initialize = true
+bootstraps = [{ ticket_file = "/srv/robot/state/bootstrap-<服务器节点ID>.tckt", endpoints = ["192.0.2.1:51820"] }]
+
+[management]
+root = "<根公钥>"
+epoch = 1
+realm = "<地址域>"
+initialize = false
+```
+
+示例不授予签发、目录、中继或公开公告职责。固定入口只用于发现对端，不限制可访问的成员；机器人间隔离需另配访问规则。默认 userspace 不创建 TUN。
+
+本机根据已验证材料和设备选项生成运行配置。Linux 省略 `--bind` 时在启动时自动选择可用网卡。若只希望监听某个接口或回环地址，请显式指定 `--bind`。Windows 默认使用本地回环临时端口。
 
 新网络默认通过签名治理允许有效数据成员之间的节点访问；建网时可用 `--node-default deny` 改为默认拒绝。显式节点 ACL 优先于默认策略；默认策略不授予服务和访客等精确资源权限，报文过滤仍然生效。
 
 旧网络缺少节点默认策略时，不会在离线签发或刷新时自动设置默认允许，已有签名治理权限保持不变。新成员声明不再指定互通组；刷新成员包不会改变权限。
 
-按顺序添加多个成员后，先加入的成员需要使用 `bee network member refresh --network /absolute/admin/network --public HEX --out /absolute/new-package` 获取含后加入成员的最新快照，再使用新包入网。输出目录必须不存在，已存在会报 `File exists`。完整双成员流程见[快速开始](two-member-quickstart.md)。
+按顺序添加多个成员后，先加入的成员需要使用 `bee network member refresh /absolute/admin/network --public HEX --out /absolute/new-package` 获取含后加入成员的最新快照，再使用新包入网。输出目录必须不存在，已存在会报 `File exists`。完整双成员流程见[快速开始](two-member-quickstart.md)。
 
 **安全限制：**包内同时包含限时邀请票和永久证书。邀请过期只会阻止正常兑换，不能阻止持有旧包的人直接使用其中的永久证书；必须保护、销毁旧包并在需要时发布撤销。入网仍要求证明设备私钥的持有权，但没有在线裁决：同一设备私钥的多份副本可以同时使用同一证书。在线管理接口的 `tickets.issue` 仍仅签发限时票据。
 
@@ -72,10 +96,10 @@ bee network member issue-committed \
 
 ### Linux 双栈与多个引导节点
 
-使用离线成员包时，可在入网命令中直接写入监听和引导设置。`--package DIR` 和末尾设备目录之间的选项顺序不限。可交替指定 `--bind` 和 `--bootstrap`，`--local-socket` 和 `--config-output` 各限一次。下面的示例假设设备已生成身份，使用文档示例地址，部署时换成本机地址和可信对端地址。
+使用离线成员包时，可在入网命令中直接写入监听和引导设置。可交替指定 `--bind` 和 `--bootstrap`，`--config-output` 各限一次。下面的示例假设设备已生成身份，使用文档示例地址，部署时换成本机地址和可信对端地址。
 
 ```bash
-bee member join --package /absolute/member-package \
+bee join /absolute/member-package \
   --bind 192.0.2.10:51820 --bind '[2001:db8::10]:51820' \
   --bootstrap /absolute/peers/east.tckt 192.0.2.11:51820 \
   --bootstrap /absolute/peers/east.tckt '[2001:db8::11]:51820' \
@@ -83,7 +107,7 @@ bee member join --package /absolute/member-package \
   /absolute/device
 ```
 
-最多声明四个监听地址或接口、四个引导节点，每个引导节点最多四个候选地址。同一路径的票据归为一个节点，候选地址按输入顺序保存。不同节点不能共用同一端点。Linux 和 Windows 使用 `--package` 入网时，`--bootstrap` 指定的对端票据必须已就位。Bee 核对网络、签名、有效期和对端身份，将票据保存到本机 `state` 目录，生成的配置不再依赖导入路径。Linux 上输入票据须归当前用户所有，权限为 `0600`。只需在本机试用时可在设备目录前加 `--local-socket`，详见[双成员快速开始](two-member-quickstart.md)。
+最多声明四个监听地址或接口、四个引导节点，每个引导节点最多四个候选地址。同一路径的票据归为一个节点，候选地址按输入顺序保存。不同节点不能共用同一端点。Linux 和 Windows 使用成员包入网时，`--bootstrap` 指定的对端票据必须已就位。Bee 核对网络、签名、有效期和对端身份，将票据保存到本机 `state` 目录，生成的配置不再依赖导入路径。Linux 上输入票据须归当前用户所有，权限为 `0600`。详见[双成员快速开始](two-member-quickstart.md)。
 
 ### Windows 用户态成员
 
@@ -107,7 +131,9 @@ if (Test-Path -LiteralPath $package) { throw '目标包目录已存在' }
 $dirAcl = [IO.Directory]::GetAccessControl($device)
 $fileAcl = [IO.File]::GetAccessControl("$device\identity")
 [IO.Directory]::CreateDirectory($package, $dirAcl) | Out-Null
-foreach ($name in 'invite.tckt','member.tckt','governance.snap','network.toml','member.toml.template') {
+$files = @('invite.tckt','member.tckt','governance.snap','membership.toml')
+if (Test-Path -LiteralPath (Join-Path $source 'bootstrap.tckt')) { $files += 'bootstrap.tckt' }
+foreach ($name in $files) {
     $inputFile = [IO.File]::OpenRead((Join-Path $source $name))
     try {
         $outputFile = [IO.FileStream]::new(
@@ -117,7 +143,7 @@ foreach ($name in 'invite.tckt','member.tckt','governance.snap','network.toml','
         try { $inputFile.CopyTo($outputFile) } finally { $outputFile.Dispose() }
     } finally { $inputFile.Dispose() }
 }
-& $bee member join --package $package $device
+& $bee join $package $device
 if ($LASTEXITCODE -ne 0) { throw '成员包导入失败' }
 ```
 

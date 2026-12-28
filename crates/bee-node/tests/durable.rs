@@ -134,6 +134,10 @@ impl Drop for Temp {
     }
 }
 fn fixture() -> (Temp, Identity) {
+    fixture_with_lifetime(120, &[])
+}
+
+fn fixture_with_lifetime(lifetime: u64, relays: &[&str]) -> (Temp, Identity) {
     use std::os::unix::fs::DirBuilderExt;
     let dir = std::env::temp_dir().join(format!(
         "bee-process-{}-{:x}",
@@ -146,24 +150,25 @@ fn fixture() -> (Temp, Identity) {
     let root = Identity::generate().unwrap();
     fs::write(dir.join("root.pub"), root.public()).unwrap();
     let now = wall();
-    let identities =
-        ["a", "b"].map(|role| bee_local_config::identity::create(&dir.join(format!("{role}.id"))).unwrap());
-    for (role, identity) in ["a", "b"].into_iter().zip(&identities) {
+    let mut identities = Vec::new();
+    for role in ["a", "b"].into_iter().chain(relays.iter().copied()) {
+        let identity = bee_local_config::identity::create(&dir.join(format!("{role}.id"))).unwrap();
         let t = Ticket::sign(
             TicketClaims {
                 network: [7; 6],
                 subject: identity.public(),
                 revision: 1,
                 not_before: now,
-                expires: now + 120,
+                expires: now + lifetime,
                 relay: true,
-                data: true,
+                data: matches!(role, "a" | "b"),
                 revoked: false,
             },
             &root,
         )
         .unwrap();
         fs::write(dir.join(format!("{role}.ticket")), t.encode().unwrap()).unwrap();
+        identities.push((role, identity));
     }
     actor::prepare_management(dir, &root, identities, now);
     (temp, root)
@@ -424,37 +429,9 @@ fn owned_nat_relays_recover_ten_real_process_faults_without_manual_overlay_route
     assert_eq!(mapping[2], "1", "host user namespace is forbidden");
     tool("ip", &["link", "set", "lo", "up"]);
     fs::write("/proc/sys/net/ipv4/ip_forward", "1").unwrap();
-    let (temp, root) = fixture();
+    // 在初始化治理状态前签发最终票据，同一修订号不可替换期限。
+    let (temp, _root) = fixture_with_lifetime(3600, &["r1", "r2"]);
     let dir = &temp.0;
-    let now = wall();
-    for role in ["r1", "r2"] {
-        let identity = bee_local_config::identity::create(&dir.join(format!("{role}.id"))).unwrap();
-        let grant = Ticket::sign(
-            TicketClaims {
-                network: [7; 6],
-                subject: identity.public(),
-                revision: 1,
-                not_before: now,
-                expires: now + 3600,
-                relay: true,
-                data: false,
-                revoked: false,
-            },
-            &root,
-        )
-        .unwrap();
-        fs::write(dir.join(format!("{role}.ticket")), grant.encode().unwrap()).unwrap();
-    }
-    // This long, owned cell needs fresh valid endpoint grants, not the short two-process window.
-    for role in ["a", "b"] {
-        let mut claims = ticket(dir, role).claims;
-        claims.expires = now + 3600;
-        fs::write(
-            dir.join(format!("{role}.ticket")),
-            Ticket::sign(claims, &root).unwrap().encode().unwrap(),
-        )
-        .unwrap();
-    }
     let mut r1 = NatPeer::create(dir, "r1", "10.200.1.2", "10.200.1.1", vec![]);
     let mut r2 = NatPeer::create(dir, "r2", "10.200.2.2", "10.200.2.1", vec![]);
     let seeds = vec![

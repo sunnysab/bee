@@ -244,9 +244,19 @@ pub(super) fn show(socket: &Path, monotonic: Option<u64>, view: &StatusView, out
         "  分片重组  过期={} 淘汰={}",
         view.mesh.reassembly_expired, view.mesh.reassembly_evicted,
     )?;
-    for (queue, title, with_expired) in [
-        (&view.bridge.path_wait, "路径等待", true),
-        (&view.bridge.aggregate_queue, "聚合队列", false),
+    for (queue, title, expired) in [
+        (&view.bridge.path_wait, "路径等待", Some(view.bridge.path_wait_expired)),
+        (
+            &view.bridge.discovery_queue,
+            "发现队列",
+            Some(view.bridge.discovery_queue_expired),
+        ),
+        (
+            &view.bridge.relation_queue,
+            "关系队列",
+            Some(view.bridge.relation_queue_expired),
+        ),
+        (&view.bridge.aggregate_queue, "聚合队列", None),
     ] {
         let sent = queue.sent;
         let total = queue.total_wait_ms;
@@ -260,8 +270,8 @@ pub(super) fn show(socket: &Path, monotonic: Option<u64>, view: &StatusView, out
             queue.invalidated,
             queue.send_failed,
         )?;
-        if with_expired {
-            write!(out, " 过期={}", view.bridge.path_wait_expired)?;
+        if let Some(count) = expired {
+            write!(out, " 过期={count}")?;
         }
         writeln!(out)?;
     }

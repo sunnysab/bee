@@ -1,7 +1,5 @@
 //! 成员配置的无写入预检。控制命令继续使用自己的校验入口。
 use super::{connectivity, runtime, transport};
-#[cfg(feature = "connectivity-mapping")]
-use crate::MAX_BIND_ADDRESSES;
 use crate::egress::EgressConfig;
 use crate::{MAX_NEIGHBOR_ENDPOINTS, bind, bind_plan, enrollment, fs::read_protected as protected};
 use bee_core::RpcFailure;
@@ -41,8 +39,9 @@ pub(super) struct GuestPublication {
 
 // Keep the established display text while retaining the location and reason as structured data.
 #[derive(thiserror::Error)]
-#[error("{legacy_code}: {path}")]
+#[error("{location}{legacy_code}: {path}")]
 pub(super) struct MemberDiagnostic {
+    location: String,
     pub path: String,
     pub reason: &'static str,
     legacy_code: &'static str,
@@ -62,6 +61,7 @@ fn diagnostic_with_reason(code: &'static str, location: &str, reason: &'static s
     io::Error::new(
         io::ErrorKind::InvalidData,
         MemberDiagnostic {
+            location: String::new(),
             path: location.to_owned(),
             reason,
             legacy_code: code,
@@ -84,19 +84,42 @@ fn key_path(parent: &str, key: &str) -> String {
     }
 }
 
-fn parse_toml(bytes: &[u8]) -> Result<(DocumentMut, ConfigValue)> {
+fn parse_document(bytes: &[u8]) -> Result<toml_edit::Document<&str>> {
     let bad = || diagnostic_with_reason("BAD_MEMBER_CONFIG_TOML", "$", "invalid TOML document");
     let text = std::str::from_utf8(bytes).map_err(|_| bad())?;
-    let document = text.parse::<DocumentMut>().map_err(|error| {
-        if error.message().contains("duplicate key") {
+    toml_edit::Document::parse(text).map_err(|error| {
+        let mut failure = if error.message().contains("duplicate key") {
             // 只报告文档根路径，避免原始诊断泄露配置值。
             diagnostic_with_reason("DUPLICATE_MEMBER_CONFIG_KEY", "$", "duplicate key")
         } else {
             bad()
+        };
+        if let Some(span) = error.span() {
+            locate(&mut failure, text, span.start);
         }
-    })?;
-    let value = ConfigValue::from_document(&document).map_err(|_| bad())?;
+        failure
+    })
+}
+
+fn locate(error: &mut Error, text: &str, offset: usize) {
+    if let Error::Io(source) = error
+        && let Some(diagnostic) = source.get_mut().and_then(|e| e.downcast_mut::<MemberDiagnostic>())
+        && let Some(prefix) = text.get(..offset)
+    {
+        let line = prefix.bytes().filter(|b| *b == b'\n').count() + 1;
+        let column = prefix.rsplit('\n').next().unwrap_or_default().chars().count() + 1;
+        diagnostic.location = format!("{line}:{column}: ");
+    }
+}
+
+fn document_value(document: DocumentMut) -> Result<(DocumentMut, ConfigValue)> {
+    let value = ConfigValue::from_document(&document).map_err(|_| diagnostic("BAD_MEMBER_CONFIG_TOML", "$"))?;
     Ok((document, value))
+}
+
+#[cfg(test)]
+fn parse_toml(bytes: &[u8]) -> Result<(DocumentMut, ConfigValue)> {
+    document_value(parse_document(bytes)?.into_mut())
 }
 
 pub(super) struct Source {
@@ -107,11 +130,7 @@ pub(super) struct Source {
 }
 
 impl Source {
-    /// 从受保护的配置文件读取有界输入，再保留原始内容供热重载使用。
-    fn load(path: &Path) -> Result<Self> {
-        Self::parse(path.to_path_buf(), protected(path, MAX_CONFIG_BYTES)?)
-    }
-
+    #[cfg(test)]
     pub(super) fn parse(path: PathBuf, bytes: Vec<u8>) -> Result<Self> {
         let (document, value) = parse_toml(&bytes)?;
         Ok(Self {
@@ -123,30 +142,30 @@ impl Source {
     }
 }
 
-struct Field<'a> {
-    value: &'a ConfigValue,
-    path: String,
+pub(super) struct Field<'a> {
+    pub(super) value: &'a ConfigValue,
+    pub(super) path: String,
 }
 impl<'a> Field<'a> {
-    fn child(&self, key: &str) -> Self {
+    pub(super) fn child(&self, key: &str) -> Self {
         Self {
             value: self.value.get(key).unwrap_or(&ConfigValue::Null),
             path: key_path(&self.path, key),
         }
     }
-    fn optional(&self, key: &str) -> Option<Self> {
+    pub(super) fn optional(&self, key: &str) -> Option<Self> {
         self.value.get(key).map(|value| Self {
             value,
             path: key_path(&self.path, key),
         })
     }
-    fn error(&self, code: &'static str) -> Error {
+    pub(super) fn error(&self, code: &'static str) -> Error {
         diagnostic(code, &self.path)
     }
-    fn invalid(&self) -> Error {
+    pub(super) fn invalid(&self) -> Error {
         diagnostic_with_reason("BAD_SERVICE_CONFIG_OR_COMMAND", &self.path, "invalid or missing value")
     }
-    fn keys(&self, allowed: &[&str]) -> Result<()> {
+    pub(super) fn keys(&self, allowed: &[&str]) -> Result<()> {
         let object = self.value.as_object().ok_or_else(|| self.invalid())?;
         if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
             return Err(diagnostic_with_reason(
@@ -157,7 +176,7 @@ impl<'a> Field<'a> {
         }
         Ok(())
     }
-    fn array(&self, range: std::ops::RangeInclusive<usize>) -> Result<Vec<Self>> {
+    pub(super) fn array(&self, range: std::ops::RangeInclusive<usize>) -> Result<Vec<Self>> {
         let array = self
             .value
             .as_array()
@@ -172,22 +191,22 @@ impl<'a> Field<'a> {
             })
             .collect())
     }
-    fn text(&self) -> Result<&'a str> {
+    pub(super) fn text(&self) -> Result<&'a str> {
         self.value.as_str().ok_or_else(|| self.invalid())
     }
-    fn number(&self) -> Result<u64> {
+    pub(super) fn number(&self) -> Result<u64> {
         self.value.as_u64().ok_or_else(|| self.invalid())
     }
     fn backend(&self) -> Result<crate::dco::Preference> {
         crate::dco::Preference::parse(self.value).ok_or_else(|| self.invalid())
     }
-    fn flag(&self) -> Result<bool> {
+    pub(super) fn flag(&self) -> Result<bool> {
         self.value.as_bool().ok_or_else(|| self.invalid())
     }
-    fn parse<T: std::str::FromStr>(&self) -> Result<T> {
+    pub(super) fn parse<T: std::str::FromStr>(&self) -> Result<T> {
         self.text()?.parse().map_err(|_| self.invalid())
     }
-    fn decode<const N: usize>(&self) -> Result<[u8; N]> {
+    pub(super) fn decode<const N: usize>(&self) -> Result<[u8; N]> {
         runtime::decode(self.text()?).map_err(|_| self.invalid())
     }
     fn file_path(&self) -> Result<PathBuf> {
@@ -197,7 +216,7 @@ impl<'a> Field<'a> {
         }
         Ok(PathBuf::from(path))
     }
-    fn absolute_path(&self) -> Result<PathBuf> {
+    pub(super) fn absolute_path(&self) -> Result<PathBuf> {
         let path = self.file_path()?;
         if !path.is_absolute() {
             return Err(self.invalid());
@@ -220,102 +239,14 @@ impl<'a> Field<'a> {
 
 // DHT 相关的两处路径校验共用同一形状：secret 必填，seeds 可选，都必须是绝对路径。
 #[cfg(feature = "connectivity-dht")]
-fn dht_seeds_path(dht: &Field<'_>) -> Result<()> {
-    dht.child("secret_file").absolute_path()?;
+pub(super) fn dht_seeds_path(dht: &Field<'_>) -> Result<(PathBuf, Option<PathBuf>)> {
+    let secret = dht.child("secret_file").absolute_path()?;
     // 可选：声明后 daemon 只用该文件列出的票据作 DHT 种子；未声明时保持旧行为。
-    if let Some(seeds_file) = dht.optional("seeds_file") {
-        seeds_file.absolute_path()?;
-    }
-    Ok(())
-}
-
-// 传输和连通性各自的解析器仍是唯一的语义检查入口。其通用错误缺少字段，
-// 只在拒绝时检查形状以补充诊断，不改变 native 和 feature 拒绝的优先级。
-fn tcp_fields(tcp: &Field<'_>) -> Result<()> {
-    tcp.keys(&["listen", "dial"])?;
-    for item in tcp.child("listen").array(0..=4)? {
-        item.parse::<SocketAddr>()?;
-    }
-    for item in tcp.child("dial").array(0..=4)? {
-        item.keys(&["peer", "source", "endpoint", "simultaneous_open_at"])?;
-        item.child("peer").decode::<32>()?;
-        item.child("source").parse::<SocketAddr>()?;
-        item.child("endpoint").parse::<SocketAddr>()?;
-        if let Some(at) = item.optional("simultaneous_open_at") {
-            at.number()?;
-        }
-    }
-    Ok(())
-}
-
-fn connectivity_fields(connectivity: &Field<'_>) -> Result<()> {
-    connectivity.keys(&["stun", "mapping", "dht"])?;
-    parse_stun(connectivity)?;
-    #[cfg(feature = "connectivity-mapping")]
-    if let Some(mapping) = connectivity.optional("mapping") {
-        if let Some(gateway) = mapping.optional("gateway") {
-            mapping.keys(&["gateway", "interface", "source_socket"])?;
-            if gateway.text()? != "auto" {
-                gateway.parse::<std::net::Ipv4Addr>()?;
-            }
-            if let Some(interface) = mapping.optional("interface") {
-                interface.text()?;
-            }
-        } else {
-            mapping.keys(&["local_addr", "gateway_addr", "interface", "source_socket"])?;
-            mapping.child("local_addr").parse::<std::net::Ipv4Addr>()?;
-            mapping.child("gateway_addr").parse::<std::net::Ipv4Addr>()?;
-            mapping.child("interface").text()?;
-        }
-        if let Some(socket) = mapping.optional("source_socket")
-            && socket.number()? >= MAX_BIND_ADDRESSES as u64
-        {
-            return Err(socket.invalid());
-        }
-    }
-    #[cfg(feature = "connectivity-dht")]
-    if let Some(dht) = connectivity.optional("dht") {
-        // Keep these keys in sync with service/connectivity.rs: the backend owns their semantics,
-        // and rejecting a known field here would hide the actual configuration failure.
-        dht.keys(&[
-            "mode",
-            "secret_file",
-            "seeds_file",
-            "seed_ids",
-            "bootstrap",
-            "announce",
-            "source_socket",
-            "read_only",
-            "listen_port",
-            "public_ip",
-            "public_endpoint",
-        ])?;
-        dht_seeds_path(&dht)?;
-        for item in dht
-            .child("bootstrap")
-            .array(0..=crate::connectivity::dht::MAX_BOOTSTRAP)?
-        {
-            item.text()?;
-        }
-        for key in ["announce", "read_only"] {
-            if let Some(flag) = dht.optional(key) {
-                flag.flag()?;
-            }
-        }
-        if let Some(port) = dht.optional("listen_port") {
-            port.number()?;
-        }
-        if let Some(endpoint) = dht.optional("public_endpoint") {
-            endpoint.parse::<std::net::SocketAddr>()?;
-        }
-        if let Some(ip) = dht.optional("public_ip") {
-            ip.parse::<std::net::IpAddr>()?;
-        }
-        if let Some(socket) = dht.optional("source_socket") {
-            socket.number()?;
-        }
-    }
-    Ok(())
+    let seeds = dht
+        .optional("seeds_file")
+        .map(|field| field.absolute_path())
+        .transpose()?;
+    Ok((secret, seeds))
 }
 
 enum StunSource<'a> {
@@ -761,6 +692,7 @@ pub(super) fn parse_aggregate(value: Option<&ConfigValue>, mode: ScheduleMode) -
 fn management_config(
     value: Option<Field<'_>>,
     initialize: bool,
+    state_dir: &Path,
 ) -> Result<(bee_local_config::management_store::Config, Option<PathBuf>)> {
     let value = value.ok_or(DecodeError::InvalidValue {
         field: "$.management",
@@ -768,7 +700,11 @@ fn management_config(
     })?;
     value.keys(&["state_file", "root", "epoch", "realm", "signer_file", "initialize"])?;
     let config = bee_local_config::management_store::Config {
-        state_file: value.child("state_file").absolute_path()?,
+        state_file: value
+            .optional("state_file")
+            .map(|field| field.absolute_path())
+            .transpose()?
+            .unwrap_or_else(|| state_dir.join("management.state")),
         governance_public: value.child("root").decode()?,
         epoch: value.child("epoch").number()?,
         realm: value
@@ -1390,6 +1326,9 @@ fn bootstraps(
         Some((bee_platform::dco::Mode::Endpoint, limit)) => 1..=limit,
         None => 0..=4,
     };
+    if dco.is_none() && cfg.optional("bootstraps").is_none() {
+        return Ok(bootstraps);
+    }
     for bootstrap in cfg.child("bootstraps").array(range)? {
         bootstrap.keys(&["ticket_file", "endpoints"])?;
         let ticket_file = bootstrap.child("ticket_file");
@@ -1453,18 +1392,11 @@ pub(super) struct Config {
     pub alias: String,
     pub peers: BTreeMap<NodeId, String>,
     pub auto_claim: Option<crate::management::AutoClaimPolicy>,
-    pub binds: Vec<SocketAddr>,
+    pub bind_plan: bind_plan::BindPlan,
+    pub initial_binds: bind_plan::ResolvedBinds,
+    pub dynamic_binds: bool,
     pub family_preference: bind::FamilyPreference,
     pub interfaces: BTreeMap<String, bind::FamilyPreference>,
-    /// Device provenance aligned with `binds`; IP literals have no device declaration.
-    pub bind_interfaces: Vec<Option<String>>,
-    pub automatic_binds: bool,
-    pub literal_binds: Vec<SocketAddr>,
-    /// Parsed declarations remain authoritative across interface and address changes.
-    pub bind_plan: bind_plan::BindPlan,
-    pub initial_candidates: Vec<bind_plan::BindCandidate>,
-    pub bind_waits: Vec<(Option<usize>, bind_plan::BindWait)>,
-    pub dynamic_binds: bool,
     pub path_policy: Option<CompiledPathPolicy>,
     pub governance: PolicyAuthority,
     pub limits: crate::Limits,
@@ -1512,7 +1444,53 @@ pub(super) struct Config {
 
 impl Config {
     pub(super) fn load(path: &Path, permit_path: Option<&Path>, mode: runtime::Mode) -> Result<Self> {
-        let source = Source::load(path)?;
+        let bytes = protected(path, MAX_CONFIG_BYTES)?;
+        Self::load_bytes(path, permit_path, mode, &bytes).map_err(|mut error| {
+            if let Error::Io(source) = &mut error
+                && let Some(diagnostic) = source.get_mut().and_then(|e| e.downcast_mut::<MemberDiagnostic>())
+            {
+                diagnostic.location = format!("{}:{}{}: ", path.display(), diagnostic.location, diagnostic.reason);
+            }
+            error
+        })
+    }
+
+    fn load_bytes(path: &Path, permit_path: Option<&Path>, mode: runtime::Mode, bytes: &[u8]) -> Result<Self> {
+        let original = parse_document(bytes)?;
+        let (document, value) = document_value(original.clone().into_mut())?;
+        let source = Source {
+            path: path.to_owned(),
+            bytes: bytes.to_vec(),
+            document,
+            value,
+        };
+        Self::from_source(source, permit_path, mode).map_err(|mut error| {
+            if let Error::Io(source) = &error
+                && let Some(diagnostic) = source.get_ref().and_then(|e| e.downcast_ref::<MemberDiagnostic>())
+            {
+                let mut item = original.as_item();
+                for key in diagnostic
+                    .path
+                    .trim_start_matches('$')
+                    .split(['.', '[', ']'])
+                    .filter(|key| !key.is_empty())
+                {
+                    let next = match key.parse::<usize>() {
+                        Ok(index) => item.get(index),
+                        Err(_) => item.get(key),
+                    };
+                    let Some(next) = next else { break };
+                    item = next;
+                }
+                if let Some(span) = item.span() {
+                    locate(&mut error, original.raw(), span.start);
+                }
+            }
+            error
+        })
+    }
+
+    fn from_source(source: Source, permit_path: Option<&Path>, mode: runtime::Mode) -> Result<Self> {
         let value = &source.value;
         let removed: Vec<_> = ["duration_seconds", "business_pid", "business_inode"]
             .into_iter()
@@ -1578,28 +1556,15 @@ impl Config {
             .transpose()?;
         let dns = dns_config(cfg.optional("dns"))?;
         let native = permit_path.is_some();
-        // 保留 TCP 在非原生入口、以及可选后端缺少 feature 时的明确拒绝。
-        let tcp = transport::Config::parse(value.get("tcp"), native).map_err(|error| match error {
-            Error::Invalid("BAD_SERVICE_CONFIG_OR_COMMAND" | "SERVICE_TCP_CONFIG_OR_CONTEXT") => {
-                let field = cfg.child("tcp");
-                tcp_fields(&field)
-                    .err()
-                    .unwrap_or_else(|| field.error("SERVICE_TCP_CONFIG_OR_CONTEXT"))
-            }
-            _ => error,
-        })?;
-        let mut connectivity =
-            connectivity::Config::parse_backends(value.get("connectivity")).map_err(|error| match error {
-                Error::Invalid("BAD_CONNECTIVITY_CONFIG") => {
-                    let field = cfg.child("connectivity");
-                    connectivity_fields(&field)
-                        .err()
-                        .unwrap_or_else(|| field.error("BAD_CONNECTIVITY_CONFIG"))
-                }
-                _ => error,
-            })?;
+        let tcp = transport::Config::parse(value.get("tcp"), native)?;
+        let mut connectivity = connectivity::Config::parse_backends(value.get("connectivity"))?;
         let stun_entries = parse_stun(&cfg.child("connectivity"))?;
-        let control_socket = cfg.child("control_socket").socket_path("UNSAFE_CONTROL_SOCKET")?;
+        let defaults = bee_local_config::network_registry::MemberPaths::for_config(&source.path)?;
+        let control_socket = cfg
+            .optional("control_socket")
+            .map(|field| field.socket_path("UNSAFE_CONTROL_SOCKET"))
+            .transpose()?
+            .unwrap_or(defaults.control_socket);
         let (admin_socket, packet_acl) = local_options(&cfg)?;
         let admin_public = match (admin_socket.as_ref(), cfg.optional("admin_public_key")) {
             (Some(_), Some(field)) => {
@@ -1687,8 +1652,16 @@ impl Config {
                 return Err(cfg.child("exposure_enabled").error("EXPOSURE_REQUIRES_HOST_MODE"));
             }
         }
-        let identity = identity::load(&cfg.child("identity_file").file_path()?)?;
-        let ticket = cfg.child("ticket_file").ticket()?;
+        let identity_path = cfg
+            .optional("identity_file")
+            .map(|field| field.file_path())
+            .transpose()?
+            .unwrap_or(defaults.identity_file);
+        let identity = identity::load(&identity_path)?;
+        let ticket = match cfg.optional("ticket_file") {
+            Some(field) => field.ticket()?,
+            None => Ticket::decode(&protected(&defaults.ticket_file, TICKET_LEN)?)?,
+        };
         let roots = cfg
             .child("roots")
             .array(1..=4)?
@@ -1721,13 +1694,17 @@ impl Config {
         if !dynamic_binds {
             strict_waits(&resolved.waits, &bind_origins)?;
         }
-        let initial_candidates = resolved.candidates.clone();
-        let bind_waits = resolved.waits.clone();
+        let mut resolved = resolved;
+        let waits = std::mem::take(&mut resolved.waits);
         let mut expanded = expand_resolved(bind_origins.clone(), resolved);
         let (path_policy, governance) = path_policy_options(value, identity.id())?;
         let limits = limits_config(value.get("limits"), &crate::Limits::default())?;
         let initialize = cfg.child("initialize").flag()?;
-        let directory = cfg.child("state_dir").absolute_path()?;
+        let directory = cfg
+            .optional("state_dir")
+            .map(|field| field.absolute_path())
+            .transpose()?
+            .unwrap_or(defaults.state_dir);
         let initial = runtime::wall()?;
         let network = ticket.claims.network;
         let admin_access = admin_public.map(|public| super::control::AdminAccess {
@@ -1736,7 +1713,7 @@ impl Config {
             local_operator: admin_local_operator,
         });
         let local = identity.id();
-        let (management, signer_file) = management_config(cfg.optional("management"), initialize)?;
+        let (management, signer_file) = management_config(cfg.optional("management"), initialize, &directory)?;
         let auto_claim = auto_claim_config(cfg.optional("auto_claim"))?;
         let alias = alias_config(cfg.optional("alias"))?;
         let peers = match cfg.optional("peers") {
@@ -1798,11 +1775,6 @@ impl Config {
         let bind_interfaces = expanded.interfaces;
         let stun = resolve_stun_entries(stun_entries, &binds, &bind_interfaces)?;
         connectivity.set_stun(stun);
-        // 实际打开 DHT 密钥会创建锁，只能由后端启动负责。这里仅校验路径格式。
-        #[cfg(feature = "connectivity-dht")]
-        if let Some(dht) = cfg.child("connectivity").optional("dht") {
-            dht_seeds_path(&dht)?;
-        }
         let signer = signer_file.map(|path| identity::load(&path)).transpose()?;
         let relay_backend = cfg
             .optional("kernel_relay")
@@ -1883,16 +1855,16 @@ impl Config {
                 sequence_file,
                 management: management.clone(),
             },
-            binds,
+            bind_plan,
+            initial_binds: bind_plan::ResolvedBinds {
+                automatic: expanded.automatic,
+                literals: expanded.literals,
+                candidates: expanded.candidates,
+                waits,
+            },
+            dynamic_binds,
             family_preference,
             interfaces,
-            bind_interfaces,
-            automatic_binds: expanded.automatic,
-            literal_binds: expanded.literals,
-            bind_plan,
-            initial_candidates,
-            bind_waits,
-            dynamic_binds,
             path_policy,
             governance,
             limits,
@@ -2691,12 +2663,7 @@ mod tests {
                 "simultaneous_open_at": 1234,
             }],
         });
-        let error = tcp_fields(&Field {
-            value: &value,
-            path: "$.tcp".into(),
-        })
-        .unwrap_err()
-        .to_string();
+        let error = transport::Config::parse(Some(&value), false).err().unwrap().to_string();
         assert!(error.ends_with("$.tcp.dial[0].endpoint"), "{error}");
         assert!(!error.contains("UNKNOWN_MEMBER_CONFIG_FIELD"), "{error}");
     }
@@ -2709,7 +2676,10 @@ mod tests {
             value: &value,
             path: "$.connectivity".into(),
         };
-        let error = connectivity_fields(&field).unwrap_err().to_string();
+        let error = connectivity::Config::parse_backends(Some(field.value))
+            .err()
+            .unwrap()
+            .to_string();
         assert!(error.ends_with("$.connectivity.mapping.interface"), "{error}");
         assert!(!error.contains("UNKNOWN_MEMBER_CONFIG_FIELD"), "{error}");
     }
@@ -2741,7 +2711,7 @@ mod tests {
     #[test]
     fn duplicate_toml_key_keeps_the_exact_diagnostic() {
         let error = parse_toml(b"state_dir = '/var/lib/bee'\nstate_dir = '/var/lib/bee-alt'\n").unwrap_err();
-        assert_eq!(error.to_string(), "I/O: DUPLICATE_MEMBER_CONFIG_KEY: $");
+        assert_eq!(error.to_string(), "I/O: 2:1: DUPLICATE_MEMBER_CONFIG_KEY: $");
         let Error::Io(source) = error else {
             panic!("expected invalid data")
         };
@@ -2795,7 +2765,6 @@ mod tests {
                 value: &value["connectivity"],
                 path: "$.connectivity".into(),
             };
-            connectivity_fields(&connectivity)?;
             connectivity::Config::parse(Some(connectivity.value))?;
             Ok::<(), Error>(())
         };
@@ -2875,6 +2844,7 @@ mod tests {
                 path: "$.management".into(),
             }),
             true,
+            &temp.0,
         )
         .unwrap();
         assert!(!management.initialize);
@@ -2912,7 +2882,7 @@ mod tests {
             Err(Error::Store(bee_core::StoreError::ManagementRequired))
         ));
         assert!(matches!(
-            management_config(None, true),
+            management_config(None, true, &temp.0),
             Err(Error::Decode(DecodeError::InvalidValue {
                 field: "$.management",
                 reason: "required",

@@ -34,13 +34,13 @@ for i in range(N):
  os.mkdir(mem(i),0o700)
  run('mount','-t','tmpfs','-o','size=60m,mode=0700','tmpfs',mem(i))
  ids.append(info('identity','create',mem(i)+'/identity','--json'))
- bee('network','member','add','--network','/mesh','--public',ids[i]['public'],'--address',addr(i),'--out','/issue'+str(i))
+ bee('network','invite','/mesh','--public',ids[i]['public'],'--address',addr(i),'--out','/issue'+str(i))
 for i in range(N):
  pkg='/p'+str(i)
- bee('network','member','refresh','--network','/mesh','--public',ids[i]['public'],'--out',pkg)
- args=['member','join','--package',pkg,'--bind',bind(i)]
+ bee('network','member','refresh','/mesh','--public',ids[i]['public'],'--out',pkg)
+ args=['join',pkg,'--bind',bind(i)]
  for j in (range(1,N) if i==0 else [0]):args+=['--bootstrap',mem(j)+'/member.tckt',bind(j)]
- bee(*args,'--local-socket',mem(i))
+ bee(*args,mem(i))
  if i==0:
   cfg='/m0/member.toml'
   txt=open(cfg).read()

@@ -486,6 +486,16 @@ pub fn join_with_ticket(profile: &Profile, output: TicketJoin<'_>) -> Result<Tic
         Err(error) => return Err(error.into()),
     }
     let mut member = member_document(profile, &identity_path, ticket_path, &state, &binds, &endpoints, dht);
+    let defaults = bee_local_config::network_registry::MemberPaths::for_config(&config_path)?;
+    if identity_path == defaults.identity_file {
+        member.remove("identity_file");
+    }
+    if ticket_path == defaults.ticket_file {
+        member.remove("ticket_file");
+    }
+    if state == defaults.state_dir {
+        member.remove("state_dir");
+    }
     if let Some(instance) = output.instance {
         let socket = instance.member_socket();
         member.insert("control_socket", ConfigValue::String(path_text(&socket)));
@@ -625,6 +635,9 @@ fn member_bytes(member: &ConfigValue) -> Result<Vec<u8>> {
         ("initialize", "首次启动允许初始化；恢复由持久首启标记控制。"),
         ("control_socket", "同用户管理控制 socket 的绝对路径。"),
     ] {
+        if !doc.contains_key(key) {
+            continue;
+        }
         let comment = if key == first {
             format!("Bee 成员配置；请以 0600 权限保护此文件。\n此文件仅供本节点使用，不随治理在网络内同步。\n{comment}")
         } else {
@@ -810,6 +823,8 @@ fn replace_config_file(path: &Path, mut member: ConfigValue, preserve_socket: bo
                     .filter(|s| Path::new(s).is_absolute())
                     .ok_or(Error::Rpc(RpcFailure::JoinControlSocket))?;
                 member.insert("control_socket", ConfigValue::String(path.to_owned()));
+            } else {
+                member.remove("control_socket");
             }
         }
         let bytes = member_bytes(&member)?;

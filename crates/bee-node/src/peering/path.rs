@@ -734,6 +734,22 @@ impl Node {
     }
 
     /// 已注册且有期限的路径、其中经转发者到达的路径及本机已发业务字节数。
+    pub(crate) fn peering_target_paths(&self, relation: PeeringRelationId, peer: NodeId, wall: u64, now: u64) -> u64 {
+        self.peering
+            .paths
+            .entries
+            .values()
+            .filter(|entry| {
+                entry.meta.relation == relation
+                    && entry.meta.peer == peer
+                    && entry.meta.kind != PathKind::PrivacyRelay
+                    && entry.missed < PROBE_MISS_LIMIT
+                    && entry.wall_expires > wall
+                    && entry.monotonic_expires > now
+            })
+            .count() as u64
+    }
+
     pub(crate) fn peering_relation_path_status(
         &self,
         relation: PeeringRelationId,

@@ -601,7 +601,26 @@ pub(super) fn failure(id: String, failure: Error) -> Response {
             ..
         } => RpcFailure::RejoinPublishUncertain,
         Error::OutcomeUnknown { .. } => RpcFailure::ResultUnknown,
-        Error::Io(_) | Error::Wire(_) | Error::Control(_) | Error::Noise(_) => RpcFailure::Internal,
+        Error::Io(source) => {
+            if let Some(diagnostic) = source
+                .get_ref()
+                .and_then(|cause| cause.downcast_ref::<super::super::member_config::MemberDiagnostic>())
+            {
+                return error_with_reason(
+                    id,
+                    RpcFailure::InvalidArgument.code(),
+                    "CONFIG_INVALID",
+                    &format!("{}: {}", diagnostic.path, diagnostic.reason),
+                );
+            }
+            let code = if source.kind() == std::io::ErrorKind::PermissionDenied {
+                RpcFailure::PermissionDenied.code()
+            } else {
+                RpcFailure::Internal.code()
+            };
+            return error_with_reason(id, code, code, code);
+        }
+        Error::Wire(_) | Error::Control(_) | Error::Noise(_) => RpcFailure::Internal,
         _ => domain_category(&failure),
     };
     let message = failure.to_string();

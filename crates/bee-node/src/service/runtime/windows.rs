@@ -823,6 +823,7 @@ fn status_view(
     status.resources = Some(node_status.resources);
     status.mode = Some(mode.as_str().to_owned());
     status.tun = host.map(Host::status);
+    status.bridge = host.map(|host| crate::member_status::BridgeStatus::from(&host.stats));
     status.bind = Some(node.addresses()?);
     status.management = Some(crate::status::management_status(node));
     status.connectivity_summary = Some(connectivity_summary);
@@ -846,11 +847,33 @@ fn command(
     use bee_control_protocol::proto::{self as p, request::Operation as Op, response::Outcome};
     let id = request.id.clone();
     let result: Result<Outcome> = if request.idempotency_key.is_none()
-        && matches!(request.operation(), Some(Op::NodeStatus(_)))
+        && let Some(Op::NodeStatus(p)) = request.operation()
     {
-        status_view(node, wall, now, mode, host).and_then(|status| {
+        status_view(node, wall, now, mode, host).and_then(|mut status| {
+            let (target, service) = super::first_packet::parse_target(p).ok_or(Error::Invalid("BAD_REQUEST"))?;
+            let diagnosis = target.map(|ip| {
+                let source = if ip.is_ipv4() {
+                    status.ipv4.map(Into::into)
+                } else {
+                    status.ipv6.map(Into::into)
+                };
+                let mut result =
+                    super::first_packet::target_status(node, ip, service, source, wall, now, |_, addresses, ip| {
+                        addresses.get(&ip).copied()
+                    });
+                if let Some(host) = host {
+                    host.target_queues(ip, service, &mut result);
+                }
+                if let Some(peering) = &mut status.peering {
+                    peering
+                        .relations
+                        .retain(|r| Some(&r.relation) == result.relation.as_ref());
+                }
+                result.into()
+            });
             let v: p::MemberStatus = crate::control_types::wire(status)?;
             Ok(Outcome::NodeStatus(p::NodeStatusResult {
+                target: diagnosis,
                 node_id: v.node_id,
                 network_id: v.network_id,
                 management_ready: v.management_ready,
