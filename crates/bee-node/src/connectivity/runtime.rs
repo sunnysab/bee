@@ -52,13 +52,18 @@ pub(crate) fn select_source(listeners: &[(usize, SocketAddr, u64)], declared: Op
     found
 }
 
-pub(crate) fn append_resolved(all: &mut Vec<SocketAddr>, address: SocketAddr) -> Result<()> {
+fn validate_router(address: SocketAddr) -> Result<()> {
     if address.port() == 0 {
         return Err(Error::Invalid("DISCOVERY_BOOTSTRAP_PORT"));
     }
     if !unicast(address) {
         return Err(Error::Rpc(RpcFailure::DhtBootstrapNotPermitted));
     }
+    Ok(())
+}
+
+pub(crate) fn append_resolved(all: &mut Vec<SocketAddr>, address: SocketAddr) -> Result<()> {
+    validate_router(address)?;
     if !all.contains(&address) {
         if all.len() >= MAX_BOOTSTRAP {
             return Err(Error::Invalid("DHT_BOOTSTRAP_LIMIT"));
@@ -68,28 +73,51 @@ pub(crate) fn append_resolved(all: &mut Vec<SocketAddr>, address: SocketAddr) ->
     Ok(())
 }
 
-/// 先对完整作用域去重计费，再分族。显式引导绝不退回默认公共节点。
+/// 声明限制按配置项计。DNS 多地址按族公平分配后端名额，绝不退回默认公共节点。
 pub(crate) fn resolve_bootstrap(literals: &[SocketAddr], names: &[String]) -> Result<Vec<SocketAddr>> {
     if literals.len().saturating_add(names.len()) > MAX_BOOTSTRAP {
         return Err(Error::Invalid("DHT_BOOTSTRAP_LIMIT"));
     }
-    let mut all = Vec::new();
+    let mut selected = [Vec::new(), Vec::new()];
     for &address in literals {
-        append_resolved(&mut all, address)?;
+        append_resolved(&mut selected[usize::from(address.is_ipv6())], address)?;
     }
+    let mut answers = Vec::with_capacity(names.len());
     for name in names {
+        let mut by_family = [Vec::new(), Vec::new()];
         #[cfg(test)]
         if let Some(result) = super::discovery::fixture_resolution(name) {
-            append_resolved(&mut all, result?)?;
+            let address = result?;
+            append_resolved(&mut by_family[usize::from(address.is_ipv6())], address)?;
+            answers.push(by_family);
             continue;
         }
         let Ok(addresses) = name.to_socket_addrs() else {
             continue;
         };
         for address in addresses {
-            append_resolved(&mut all, address)?;
+            let family = &mut by_family[usize::from(address.is_ipv6())];
+            if family.len() < MAX_BOOTSTRAP {
+                append_resolved(family, address)?;
+            } else {
+                validate_router(address)?;
+            }
+        }
+        answers.push(by_family);
+    }
+    for (index, routers) in selected.iter_mut().enumerate() {
+        for round in 0..MAX_BOOTSTRAP {
+            for answer in &answers {
+                if routers.len() == MAX_BOOTSTRAP {
+                    break;
+                }
+                if let Some(&address) = answer[index].get(round) {
+                    append_resolved(routers, address)?;
+                }
+            }
         }
     }
+    let all: Vec<_> = selected.into_iter().flatten().collect();
     if all.is_empty() && !names.is_empty() {
         return Err(Error::Dht(DhtError::BootstrapUnresolved));
     }
