@@ -272,7 +272,12 @@ impl HostIo {
         // 导入前缀和治理授权目的前缀进入该表并由策略规则选择；否则保持旧行为写入主表。
         let policy_table = self.routes.peering_table();
         let mut peering_routes = BTreeSet::new();
-        let peering_sources = BTreeSet::new();
+        // 已有源地址的回包应先查本实例的私有表，不能被另一实例的主表路由截走。
+        let peering_sources = if policy_table.is_some() {
+            local.iter().copied().map(host_prefix).collect()
+        } else {
+            BTreeSet::new()
+        };
         let governance_by_relation = node.peering_access_target_prefixes_by_relation(wall);
         let governance_prefixes = governance_by_relation
             .values()
