@@ -98,7 +98,7 @@ impl Node {
             .filter(|address| address.is_ipv6() == ipv6)
             .map(|address| address.ip().to_string());
         family.blocked_reason = fallback.map(str::to_owned);
-        #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+        #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-dht"))]
         if let Some(entry) = self
             .peering
             .enforcement
@@ -209,14 +209,14 @@ impl Node {
                 use bee_core::management::DhtMode;
                 let binding = self.peering.enforcement.relation_dht_bindings.get(&id);
                 let local_dht = binding.map_or(DhtMode::Off, |binding| binding.mode);
-                #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+                #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-dht"))]
                 let (effective_dht, blocked_reason) = self
                     .peering
                     .enforcement
                     .relation_dht_effective
                     .get(&id)
                     .map_or((DhtMode::Off, None), |entry| (entry.effective, entry.blocked_reason));
-                #[cfg(not(all(target_os = "linux", feature = "connectivity-dht")))]
+                #[cfg(not(all(any(target_os = "linux", windows), feature = "connectivity-dht")))]
                 let (effective_dht, blocked_reason) = (
                     DhtMode::Off,
                     (configured_dht != DhtMode::Off || local_dht != DhtMode::Off).then_some("DHT_UNSUPPORTED"),

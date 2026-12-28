@@ -1286,7 +1286,18 @@ impl KeyFileStamp {
     }
 }
 
+impl RelationDhtKey {
+    pub(crate) fn still_current(&self) -> bool {
+        #[cfg(unix)]
+        return relation_key_stamp(&self.key_file).is_ok_and(|stamp| stamp == self.stamp);
+        // Windows 上时间戳和长度不能证明权限仍有效或文件未被等长替换。
+        #[cfg(windows)]
+        load_relation_key_with_stamp(&self.key_file).is_ok_and(|(key, stamp)| key == self.key && stamp == self.stamp)
+    }
+}
+
 /// 读取密钥文件元数据；只用于判断缓存是否需要重新加载。
+#[cfg(unix)]
 pub(crate) fn relation_key_stamp(path: &Path) -> Result<KeyFileStamp> {
     let metadata = std::fs::symlink_metadata(path)?;
     if !metadata.is_file() {
@@ -1305,8 +1316,13 @@ pub(crate) fn load_relation_key_with_stamp(path: &Path) -> Result<([u8; 32], Key
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
             .open(path)?
     };
-    #[cfg(not(unix))]
-    let mut file = std::fs::File::open(path)?;
+    #[cfg(windows)]
+    let (directory, name) = super::control_store::private_file(path)?;
+    #[cfg(windows)]
+    let mut file = directory.open_file(name, false).map_err(|error| match error.kind() {
+        std::io::ErrorKind::PermissionDenied => Error::Invalid("PEERING_RELATION_KEY_PERMISSIONS"),
+        _ => error.into(),
+    })?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(Error::Invalid("PEERING_RELATION_KEY_NOT_FILE"));

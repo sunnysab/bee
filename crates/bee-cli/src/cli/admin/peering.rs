@@ -40,14 +40,7 @@ enum Operation {
         #[arg(long, value_name = "FILE")]
         key_file: PathBuf,
     },
-    #[cfg_attr(
-        target_os = "linux",
-        doc = "替换关系 DHT 的完整绑定；至少指定一族，两族索引不能相同，off 也适用。"
-    )]
-    #[cfg_attr(
-        windows,
-        doc = "Windows 本机关系 DHT 仅支持 off；仍须指定至少一族，两族索引不能相同。其他节点的治理上限用 put-discovery --dht 设置。"
-    )]
+    /// 替换关系 DHT 的完整绑定；至少指定一族，两族索引不能相同，off 也适用。
     SetDht(Dht),
     /// 查看跨网关系、用途、材料、路径与缺失原因。
     Status {
@@ -107,9 +100,7 @@ struct Dht {
     /// 本机 IPv6 UDP 绑定索引。
     #[arg(long)]
     ipv6_socket: Option<u64>,
-    #[arg(long, value_parser = dht)]
-    #[cfg_attr(windows, arg(value_name = "off"))]
-    #[cfg_attr(target_os = "linux", arg(value_name = "off|lookup|announce"))]
+    #[arg(long, value_parser = dht, value_name = "off|lookup|announce")]
     mode: bee::DhtMode,
     /// 32 字节原始关系发现密钥文件。
     #[arg(long, value_name = "FILE")]
@@ -269,11 +260,6 @@ pub(in crate::cli) fn run(matches: &ArgMatches) -> anyhow::Result<()> {
             client.output_mutation(&Client::value(&result)?)
         }
         SetDht(v) => {
-            #[cfg(windows)]
-            if v.mode != bee::DhtMode::Off {
-                return Err(super::CliError::precondition("DHT_UNSUPPORTED"))
-                    .context("：Windows 本机关系 DHT 仅支持 off；其他节点的治理上限用 put-discovery --dht 设置。");
-            }
             if v.ipv4_socket == v.ipv6_socket
                 || (v.key_generation == Some(0) && v.mode != bee::DhtMode::Off)
                 || v.bootstrap.len() > 8
@@ -292,12 +278,6 @@ pub(in crate::cli) fn run(matches: &ArgMatches) -> anyhow::Result<()> {
                 key.as_deref(),
             )?;
             let complete = result.durable == Some(true);
-            #[cfg(windows)]
-            let result = {
-                let mut receipt = Client::value(&result)?;
-                receipt["effective_mode"] = serde_json::json!("off");
-                receipt
-            };
             client.output_settings(&result, complete)
         }
         Status {

@@ -199,7 +199,7 @@ impl Node {
         {
             return self.directory_datagram(socket_index, address, bytes, wall, now);
         }
-        #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+        #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-dht"))]
         if forced_arrival.is_none()
             && !matches!(transport, Some(TransportKind::Tcp4 | TransportKind::Tcp6))
             && (bytes.starts_with(b"PEV1") || bytes.starts_with(b"PER1"))

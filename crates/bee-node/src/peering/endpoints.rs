@@ -313,7 +313,10 @@ pub(crate) struct EndpointStore {
 
 impl EndpointStore {
     /// 开始一轮 DHT 查询结果导入；同一轮插入的新地址受到保护，不会互相立刻替换。
-    #[cfg_attr(not(all(target_os = "linux", feature = "connectivity-dht")), allow(dead_code))]
+    #[cfg_attr(
+        not(all(any(target_os = "linux", windows), feature = "connectivity-dht")),
+        allow(dead_code)
+    )]
     pub(crate) fn begin_dht_batch(&mut self, wall: u64) {
         self.dht_batch = self.dht_batch.wrapping_add(1);
         if self.dht_batch == 0 {
@@ -380,7 +383,10 @@ impl EndpointStore {
     /// 32 个候选满时只替换仅由 DHT 支撑的候选，固定声明与签发服务提示优先保留；
     /// 同一前缀的 DHT 候选数量受 [`DHT_PREFIX_LIMIT`] 限制。查询续期只延长提示期限，
     /// 不延长独立确认期限。
-    #[cfg_attr(not(all(target_os = "linux", feature = "connectivity-dht")), allow(dead_code))]
+    #[cfg_attr(
+        not(all(any(target_os = "linux", windows), feature = "connectivity-dht")),
+        allow(dead_code)
+    )]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn add_dht(
         &mut self,
@@ -484,7 +490,10 @@ impl EndpointStore {
     }
 
     /// 入口确认通过后标记 DHT 地址可信；代次或期限不符时忽略。
-    #[cfg_attr(not(all(target_os = "linux", feature = "connectivity-dht")), allow(dead_code))]
+    #[cfg_attr(
+        not(all(any(target_os = "linux", windows), feature = "connectivity-dht")),
+        allow(dead_code)
+    )]
     pub(crate) fn confirm(
         &mut self,
         relation: PeeringRelationId,
@@ -512,7 +521,10 @@ impl EndpointStore {
     }
 
     /// 记录一次入口确认请求的发送时间，用于限制重试频率。
-    #[cfg_attr(not(all(target_os = "linux", feature = "connectivity-dht")), allow(dead_code))]
+    #[cfg_attr(
+        not(all(any(target_os = "linux", windows), feature = "connectivity-dht")),
+        allow(dead_code)
+    )]
     pub(crate) fn note_confirm_sent(
         &mut self,
         relation: PeeringRelationId,
@@ -693,7 +705,10 @@ impl EndpointStore {
 
     /// 选择需要发送入口确认的 DHT 候选；固定或签发服务地址不参与确认。
     /// 按最近一次确认探测时间轮转，避免少量持续失效地址占满每轮批次。
-    #[cfg_attr(not(all(target_os = "linux", feature = "connectivity-dht")), allow(dead_code))]
+    #[cfg_attr(
+        not(all(any(target_os = "linux", windows), feature = "connectivity-dht")),
+        allow(dead_code)
+    )]
     pub(crate) fn select_unconfirmed(
         &self,
         relation: PeeringRelationId,
@@ -735,7 +750,10 @@ impl EndpointStore {
     }
 
     /// 清理指定关系的 DHT 提示；固定声明与签发服务提示继续保留。
-    #[cfg_attr(not(all(target_os = "linux", feature = "connectivity-dht")), allow(dead_code))]
+    #[cfg_attr(
+        not(all(any(target_os = "linux", windows), feature = "connectivity-dht")),
+        allow(dead_code)
+    )]
     pub(crate) fn clear_dht(&mut self, relation: PeeringRelationId) {
         let Some(entries) = self.relations.get_mut(&relation) else {
             return;

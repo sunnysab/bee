@@ -189,7 +189,7 @@ impl Node {
             self.discovery = None;
             self.discovery_cleanup = None;
         }
-        #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+        #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-dht"))]
         {
             self.peering.enforcement.relation_dht = None;
             self.peering.enforcement.relation_dht_keys.clear();

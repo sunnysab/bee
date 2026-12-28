@@ -13,11 +13,32 @@ use bee_core::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
     io::{Read, Write},
     net::SocketAddr,
     path::{Path, PathBuf},
 };
+
+#[cfg(all(windows, test))]
+use std::fs;
+#[cfg(not(windows))]
+use std::fs::{self, File, OpenOptions};
+
+pub(super) fn valid_key_path(path: &Path) -> bool {
+    #[cfg(windows)]
+    return bee_local_config::valid_private_path(path);
+    #[cfg(not(windows))]
+    path.is_absolute()
+}
+
+#[cfg(windows)]
+pub(super) fn private_file(path: &Path) -> Result<(bee_local_config::ProtectedDir, &std::ffi::OsStr)> {
+    if !bee_local_config::valid_private_path(path) {
+        return Err(Error::Invalid("PEERING_PRIVATE_PATH"));
+    }
+    let parent = path.parent().ok_or(Error::Invalid("PEERING_PRIVATE_PATH"))?;
+    let name = path.file_name().ok_or(Error::Invalid("PEERING_PRIVATE_PATH"))?;
+    Ok((bee_local_config::ProtectedDir::open(parent)?, name))
+}
 
 const CONTROL_VERSION: u8 = 4;
 const CONTROL_MAX_BYTES: usize = 1024 * 1024;
@@ -68,7 +89,13 @@ struct RendezvousEntry {
 impl Node {
     /// 绑定本地统一 Peering 控制材料文件；启动时只恢复仍有效的条目。
     pub fn attach_peering_control_file(&mut self, path: &Path, wall: u64) -> Result<()> {
-        let file = match File::open(path) {
+        #[cfg(windows)]
+        let (directory, name) = private_file(path)?;
+        #[cfg(windows)]
+        let opened = directory.open_file(name, false);
+        #[cfg(unix)]
+        let opened = File::open(path);
+        let file = match opened {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 self.peering.enforcement.control_path = Some(path.to_path_buf());
@@ -116,7 +143,7 @@ impl Node {
                     "announce" => DhtMode::Announce,
                     _ => return Err(Error::Invalid("PEERING_CONTROL_DHT_MODE")),
                 };
-                if mode != DhtMode::Off && (entry.key_file.as_os_str().is_empty() || !entry.key_file.is_absolute()) {
+                if mode != DhtMode::Off && !valid_key_path(&entry.key_file) {
                     return Err(Error::Invalid("PEERING_CONTROL_KEY_FILE"));
                 }
                 if mode != DhtMode::Off && entry.key_generation == 0 {
@@ -277,6 +304,38 @@ impl Node {
     }
 }
 
+#[cfg(windows)]
+fn write_control(path: &Path, bytes: &[u8]) -> Result<Result<()>> {
+    let (directory, name) = private_file(path)?;
+    let replace = match directory.open_file(name, false) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.into()),
+    };
+    let random = bee_core::random::<16>()?;
+    let staging = format!(".peering-control-{}.tmp", encoding::hex(&random));
+    let staging = std::ffi::OsStr::new(&staging);
+    let mut file = directory.create_staging_file(staging)?;
+    let result = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        directory.verify_file(staging, &file)
+    })();
+    if let Err(error) = result {
+        bee_local_config::ProtectedDir::discard(&file)?;
+        return Err(error.into());
+    }
+    drop(file);
+    if let Err(error) = directory.publish(staging, name, replace) {
+        if let Ok(file) = directory.open_for_rename(staging) {
+            let _ = bee_local_config::ProtectedDir::discard(&file);
+        }
+        return Err(error.into());
+    }
+    Ok(Ok(()))
+}
+
+#[cfg(not(windows))]
 fn write_control(path: &Path, bytes: &[u8]) -> Result<Result<()>> {
     let parent = path
         .parent()
@@ -298,23 +357,9 @@ fn write_control(path: &Path, bytes: &[u8]) -> Result<Result<()>> {
         let _ = fs::remove_file(&temp);
     }
     result?;
-    Ok(sync_directory(parent))
-}
-
-fn sync_directory(path: &Path) -> Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-        OpenOptions::new()
-            .write(true)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(path)?
-            .sync_all()?;
-    }
-    #[cfg(not(windows))]
-    File::open(path)?.sync_all()?;
-    Ok(())
+    Ok(File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(Into::into))
 }
 
 #[cfg(all(test, any(target_os = "linux", windows)))]

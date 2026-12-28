@@ -87,7 +87,11 @@ bee peering set-rendezvous-endpoint --relation "$RELATION" \
 
 #### 离线转换控制文件
 
-运行时只接受 v4 控制文件和固定 199 字节的 PID1。没有控制文件或已经是 v4 时无需转换。升级前停止对应实例，核对输入是权限为 `600` 的普通文件，输出路径必须不存在。以下命令在具备 Unix 文件权限的离线环境中运行，需预装 Python 3 和 uv。在仓库根目录按输入格式选择一条命令：
+运行时只接受 v4 控制文件和固定 199 字节的 PID1。没有控制文件或已经是 v4 时无需转换格式。
+
+Windows 升级前须核对 `peering-control` 及其所在目录的所有者和访问控制。两者都必须位于本地受保护路径，使用受保护的私有 DACL。即使未启用关系 DHT，仅继承目录权限的旧版 v4 文件也可能使服务启动失败。若权限不符合要求，先保留原文件和权限信息，暂停切换，由管理员按服务账户核实文件来源、所有者和授权范围，配置显式私有权限并关闭继承，再核对服务账户能访问文件。不要删除控制文件或放宽目录权限来绕过检查。
+
+需要转换旧格式时，先停止对应实例，核对输入是权限为 `600` 的普通文件，输出路径必须不存在。以下命令在具备 Unix 文件权限的离线环境中运行，需预装 Python 3 和 uv。在仓库根目录按输入格式选择一条命令：
 
 ```bash
 # v0.6.6 的 v2：按原 Mesh UDP 监听顺序逐个指定地址族，不能根据引导地址推断。
@@ -111,11 +115,11 @@ uv --offline run --no-project scripts/migrate-peering-control.py --pid1 service.
 
 ### 关系 DHT 入口发现
 
-关系入口发现使用公共 Mainline DHT，独立于同网的 `[connectivity.dht]`。治理策略 `put-discovery --dht off|lookup|announce` 给出关系 DHT 权限上限；`--dht` 是必填参数，且属于整条发现策略，更新时必须提交完整的可见级别、受众、目标、字段掩码和有效期，不能把它当作只修改 DHT 的局部补丁。Windows 可提交这三种治理策略，供支持关系 DHT 的执行节点使用。
+关系入口发现使用公共 Mainline DHT，独立于同网的 `[connectivity.dht]`。治理策略 `put-discovery --dht off|lookup|announce` 给出关系 DHT 权限上限；`--dht` 是必填参数，且属于整条发现策略，更新时必须提交完整的可见级别、受众、目标、字段掩码和有效期，不能把它当作只修改 DHT 的局部补丁。Linux 和 Windows 可提交这三种治理策略。
 
-Windows 本机关系 DHT 的有效模式始终为 `off`。`peering set-dht --mode lookup` 和 `--mode announce` 在发出请求前返回 `DHT_UNSUPPORTED`；`--mode off` 仍须指定出口，回执中的 `effective_mode` 为 `off`，保存结果看 `durable`。此限制不改变同网成员 DHT 设置。
+`peering set-dht` 更新本机绑定，`--mode off` 也须指定出口。回执中的 `durable` 表示设置是否已保存，不能据此判断是否已查询或公告。请用 `bee peering status` 查看实际模式和阻塞原因。
 
-启用 `connectivity-dht` 的 Linux 节点可登记关系 DHT 绑定，例如：
+启用 `connectivity-dht` 的 Linux 和 Windows 节点可登记关系 DHT 绑定，例如：
 
 ```bash
 bee peering set-dht --relation "$RELATION" --ipv4-socket 0 --ipv6-socket 1 \
@@ -136,9 +140,9 @@ DHT 只产生候选地址提示。DHT 查询结果只接受非保留、非受保
 
 对于 NAT 后只做 `lookup` 或具有固定入口并在关系候选字段授权下主动出站的对端，节点可在同一接收 UDP socket 上把有效 `PDQ1` 的源地址作为有界待验证观察；收包路径只登记观察，不在每个 `PDQ1` 上同步处理多条观察、发起握手或申请凭据，统一由下一轮 `peering_material_tick` 调度 `RLH1` 成员握手身份往返确认。同一 socket/远端 tuple 的新观察若发现旧观察已过期，或 socket 代次、关系/策略代次、成员组已变化，立即替换旧观察；上下文未变化时不续期；观察容量满时先清理过期项。只有由该授权观察发起（或匹配该观察的响应方握手）并在同一 socket、同一关系和同一成员身份上完成成员凭据与 Noise 核验，且发起握手时的 socket 代次仍与当前绑定一致、关系代次、发现策略版本与期限、对端候选发布授权（候选字段与受众）和成员撤销水位仍匹配时，才把该远端 tuple 记为不超过 60 秒的回程候选；普通业务握手或没有候选授权的握手不产生回程候选。最后一次有界尝试写出的握手在响应窗口内收到合法响应时仍会完成确认，不因观察项到期或达到重试上限而丢弃已在途握手。候选只在内存中短期保存，不写回控制文件，不用于其他成员，不使用关系发现密钥或 `last_verified` 代替成员身份证明；候选在每次使用前重新核对上述关系、策略、撤销水位和绑定代次。双侧同时发现时两侧都先让出短暂窗口给正常业务发起（较小 NodeID 延后约 250ms，较大 NodeID 延后约 1s），冲突后重试也保持错开；已有健康或续期中的成员会话不会被回程验证替换；已有经授权确认的同一 socket/地址 tuple 回程地址仅在该成员会话重叠续期成功后随新的对端凭据期限刷新，不新增或替换其他回程地址。后方成员经其他成员转发的目录请求仍沿用已授权的转发回程，不把转发者地址归到该成员名下，也不把目录服务器的公网 IP 套到整个网络的成员上。
 
-关系发现密钥文件路径必须是绝对路径，避免服务进程工作目录与 CLI 不同造成误读。节点在运行调度时读取并校验密钥文件（普通文件、恰好 32 字节、Unix 权限 `0600`），失败时报告对应的 `blocked_reason` 且不执行该关系 DHT。
+关系发现密钥文件路径必须是绝对路径，避免服务进程工作目录与 CLI 不同造成误读。节点在运行调度时读取并校验密钥文件（普通文件、恰好 32 字节、Unix 权限 `0600`；Windows 要求本地受保护目录，目录和文件均使用受保护的私有 DACL），失败时报告对应的 `blocked_reason` 且不执行该关系 DHT。
 
-每条关系通过 `--ipv4-socket` 和 `--ipv6-socket` 选择一族或两族出口，分别使用同族引导节点。关系 DHT 不支持 Native 许可。未启用 `connectivity-dht` 的构建或非 Linux 平台不能执行本机关系 DHT，状态以 `blocked_reason` 报告 `DHT_UNSUPPORTED`；Native 许可下报告 `DHT_NATIVE_UNSUPPORTED`。其他本地条件缺失时也以 `blocked_reason` 区分（见[运维](operations.md#跨网关系故障排查)）；这些节点仍可作为普通成员经签发服务取得具体入口。当前入口来源为管理员固定入口、关系 DHT 与签发服务返回地址，尚未实现域名或指定解析器入口。
+每条关系通过 `--ipv4-socket` 和 `--ipv6-socket` 选择一族或两族出口，分别使用同族引导节点。关系 DHT 不支持 Native 许可。未启用 `connectivity-dht` 的构建不能执行本机关系 DHT，状态以 `blocked_reason` 报告 `DHT_UNSUPPORTED`；Native 许可下报告 `DHT_NATIVE_UNSUPPORTED`。其他本地条件缺失时也以 `blocked_reason` 区分（见[运维](operations.md#跨网关系故障排查)）；这些节点仍可作为普通成员经签发服务取得具体入口。当前入口来源为管理员固定入口、关系 DHT 与签发服务返回地址，尚未实现域名或指定解析器入口。
 
 ## 关系和四类策略
 
@@ -232,7 +236,7 @@ Linux 桥接在 TUN 出站时按目录或凭据索引选择关系目标，并按
 - 本机转发计数与目标最终交付（没有远端回执时保持未知）；
 - 缺失环节和拒绝原因。
 
-每项关系的 `dht` 字段报告关系 DHT 状态：`configured_mode`（发现策略已启用且有效时取其 DHT 权限，否则为 `off`）、`local_mode`（本机绑定模式，未绑定为 `off`）、`effective_mode`（两层交集及运行条件后的有效模式）、`blocked_reason`、`partial`、`fixed_endpoints`、`dht_candidates`、`service_candidates` 和 `confirmed_candidates`。`ipv4` 和 `ipv6` 分别报告监听、生命周期、`bootstrap_ready`、`has_announce_proof`、`last_lookup_error`、`last_lookup_age_ms`、`last_announce_error`、`announced_external` 和 `announce_renewals`。模式值为 `off`、`lookup` 或 `announce`；候选计数只统计当前有效来源，`announced_external` 是本机最近成功公告的外部 Mesh 地址，`announce_renewals` 是同一外部地址的续期次数；状态不暴露关系发现密钥或完整 DHT 索引。未启用 `connectivity-dht` 的构建或非 Linux 平台报告 `effective_mode` 为 `off`、`blocked_reason` 为 `DHT_UNSUPPORTED`。
+每项关系的 `dht` 字段报告关系 DHT 状态：`configured_mode`（发现策略已启用且有效时取其 DHT 权限，否则为 `off`）、`local_mode`（本机绑定模式，未绑定为 `off`）、`effective_mode`（两层交集及运行条件后的有效模式）、`blocked_reason`、`partial`、`fixed_endpoints`、`dht_candidates`、`service_candidates` 和 `confirmed_candidates`。`ipv4` 和 `ipv6` 分别报告监听、生命周期、`bootstrap_ready`、`has_announce_proof`、`last_lookup_error`、`last_lookup_age_ms`、`last_announce_error`、`announced_external` 和 `announce_renewals`。模式值为 `off`、`lookup` 或 `announce`；候选计数只统计当前有效来源，`announced_external` 是本机最近成功公告的外部 Mesh 地址，`announce_renewals` 是同一外部地址的续期次数；状态不暴露关系发现密钥或完整 DHT 索引。未启用 `connectivity-dht` 的构建报告 `effective_mode` 为 `off`、`blocked_reason` 为 `DHT_UNSUPPORTED`。
 
 `bee member status --json` 的 `peering.relations[]` 给出同一份状态。API 返回的队列、计数和批准事实不等于对端应用已经收到数据；端到端验收必须在两端应用层核对实际收发。Apiary 的“诊断 → 跨网管理”展示同一份关系、用途、材料、路径与交付状态，并提供治理草稿表单。
 
@@ -246,4 +250,4 @@ Linux 桥接在 TUN 出站时按目录或凭据索引选择关系目标，并按
 
 隔离验收至少覆盖：宽泛允许中的具体端口拒绝可由对端独立执行；合法 TCP 回包与 UDP/ICMP 有限窗口正确，过期流不能被新凭据复活；跨过原凭据截止时间的长连接连续续签且不中断；目标网中继覆盖 A 直连 C 优先、直连不可达后经 B 中继、B 未开放 `access_forward` 或 C 拒绝端口/五元组时失败、回程固定 B 路径以及授权/关系/成员/资源撤销或到期后停止；关系、访问与中继撤销、换址、重启和分区后不恢复已撤销权限；关闭跨网 IP 访问时隐私中继仍可用，提供者状态和注册材料中不出现借用成员长期身份。
 
-Linux 和 Windows 均提供 `bee peering`。Windows 成员通过本地命名管道提交管理请求，可配置跨网关系与策略、安装材料和查询状态；本机关系 DHT 仅支持关闭。Windows 内核快速路径尚未实现；用户态 host 模式可安装跨网宿主路由并完成相同的授权和转发检查，但其他宿主控制能力仍有限。
+Linux 和 Windows 均提供 `bee peering`。Windows 成员通过本地命名管道提交管理请求，可配置跨网关系与策略、安装材料、设置关系 DHT 和查询状态。Windows 内核快速路径尚未实现；用户态 host 模式可安装跨网宿主路由并完成相同的授权和转发检查，但其他宿主控制能力仍有限。

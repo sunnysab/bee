@@ -359,15 +359,15 @@ Windows 用户态成员可通过普通控制管道运行 `bee member bench --soc
 
 Linux 和 Windows 均可通过上述管理请求在线安装，也可使用 `bee peering install-access-credential FILE [--key KEY]` 和 `bee peering install-revocation FILE [--key KEY]`，文件为原始二进制，支持 `--socket`、`--instance`、`--admin-key`，结果为 JSON。不指定 key 时客户端生成随机 key。访问凭据只保存在运行中的节点内存；重启后须用新 key 重新安装仍有效的凭据，重放旧 key 只返回原收据，不重新执行安装。撤销水位由节点持久化。
 
-`peering.install_issuer_delegation`、`peering.set_bootstrap_endpoint`、`peering.remove_bootstrap_endpoint`、`peering.set_rendezvous_endpoint` 和 `peering.set_dht`（仅 Linux 服务端支持）也是需要幂等 key、`admin_local_operator` 和网络级 `MANAGE_PEERING` 的本机写请求。
+`peering.install_issuer_delegation`、`peering.set_bootstrap_endpoint`、`peering.remove_bootstrap_endpoint`、`peering.set_rendezvous_endpoint` 和 `peering.set_dht`也是需要幂等 key、`admin_local_operator` 和网络级 `MANAGE_PEERING` 的本机写请求。
 
 - 委托：参数 `{delegation}` 为原始 PID1 委托的标准 Base64，节点验证本网治理根、已提交关系、有效期及受委托者是否为本节点。
 - 固定入口：`set_bootstrap_endpoint` 参数 `{relation,socket,endpoint}`，其中 `relation` 是 32 字节关系 ID 的 64 位小写十六进制，`socket` 是本机 UDP 绑定索引的十进制字符串，`endpoint` 是 IPv4 `IP:port` 或 IPv6 `[IP]:port` 字面地址。`remove_bootstrap_endpoint` 使用相同参数，精确移除该固定声明并返回 `{accepted:true,changed}`，同一地址若仍有 DHT 或签发服务提示则保留。
 - 会合：`set_rendezvous_endpoint` 在固定入口参数上增加 `{key}`（32 字节原始会合密钥的标准 Base64），用于在本网成员间派生不透明索引和加解密位置记录；密钥只保存在运行内存，不应交给提供者。
 - 密钥路径：`set_dht` 的 `key_file` 必须是绝对路径；节点在运行调度时读取并校验该文件，失败时报告对应 `blocked_reason` 且不执行该关系 DHT。
-- 关系 DHT：`set_dht` 参数 `{relation,ipv4_socket?,ipv6_socket?,mode,key_file?,key_generation?,bootstrap}`，`mode` 为 `off`、`lookup`、`announce`；`key_file` 是 32 字节原始关系发现密钥文件路径，`key_generation` 为规范十进制字符串，`bootstrap` 为至多 8 个 `host:port` 字符串。`lookup` 或 `announce` 需提供或沿用已有的密钥文件路径和非零代次；`off` 可省略两者并保留已有绑定。`bootstrap` 为空时沿用已有列表，从未配置时使用公共 Mainline 默认路由器。成功返回 `{accepted:true,changed}`。
+- 关系 DHT：`set_dht` 参数 `{relation,ipv4_socket?,ipv6_socket?,mode,key_file?,key_generation?,bootstrap}`，`mode` 为 `off`、`lookup`、`announce`；`key_file` 是 32 字节原始关系发现密钥文件路径，`key_generation` 为规范十进制字符串，`bootstrap` 为至多 8 个 `host:port` 字符串。`lookup` 或 `announce` 需提供或沿用已有的密钥文件路径和非零代次；`off` 可省略两者并保留已有绑定。`bootstrap` 为空时沿用已有列表，从未配置时使用公共 Mainline 默认路由器。回执为 `{accepted:true,changed,durable,save_error?}`。`changed` 表示本机绑定是否变化，`accepted:true` 仅表示运行时已接受，只有 `durable:true` 才能确认保存成功。`durable:false` 时查看 `save_error`：`CONFIG_RUNTIME_ONLY` 表示仅在内存生效，`CONFIG_PERMISSION_DENIED` 表示权限不足，`CONFIG_WRITE_FAILED` 表示写入失败，`CONFIG_DIRECTORY_SYNC_FAILED` 表示文件已发布但目录同步失败。不要据此假定重启后仍能恢复本次设置。
 
-委托、固定入口和会合端点成功返回 `{accepted:true}`；移除固定入口和设置关系 DHT 返回 `{accepted:true,changed}`。Linux 和 Windows 均提供 `bee peering install-issuer-delegation FILE [--key KEY]`（FILE 为原始二进制 PID1）、`set-bootstrap-endpoint`、`remove-bootstrap-endpoint` 和 `set-rendezvous-endpoint`。`set-dht` 仅适用于 Linux 服务端。Windows 服务端对 `peering.set_dht` 返回 `UNSUPPORTED`，这不影响成员自身的 DHT 配置。命令形式：
+委托、固定入口和会合端点成功返回 `{accepted:true}`；移除固定入口和设置关系 DHT 还会返回 `changed`，持久化结果须另看 `durable`。Linux 和 Windows 均提供 `bee peering install-issuer-delegation FILE [--key KEY]`（FILE 为原始二进制 PID1）、`set-bootstrap-endpoint`、`remove-bootstrap-endpoint`、`set-rendezvous-endpoint` 和 `set-dht`。关系 DHT 独立于成员自身的 DHT 配置。命令形式：
 
 ```bash
 bee peering remove-bootstrap-endpoint --relation HEX --bind-socket N --endpoint ADDR [--key KEY]
@@ -375,7 +375,7 @@ bee peering set-dht --relation HEX [--ipv4-socket N] [--ipv6-socket M] --mode of
   [--key-file FILE] [--key-generation N] [--bootstrap HOST:PORT ...] [--key KEY]
 ```
 
-`set-dht` 每次替换完整的出口集合，至少指定一族，不能重复使用同一索引。原 `socket` 字段已移除，外部管理客户端须同步升级。`--bootstrap` 可重复，最多 8 项。上述命令均支持管理连接选项 `--socket PATH`、`--instance`、`--admin-key`；`--bind-socket` 是数据面的 UDP 绑定索引，不是管理 socket。`set-bootstrap-endpoint` 为同一关系登记固定入口，单关系候选总数上限为 32，每轮目录查询最多发送 8 个入口；在签发服务节点配置的入口和会合材料会随认证 `PSR1` 响应下发给普通成员，普通成员收到后作为 60 秒有效的服务提示使用。委托、固定入口声明、关系 DHT 本地绑定、会合配置和管理员显式安装的访问凭据保存到由 `management.state_file` 派生的 `peering-control` 文件（权限 `0600`，版本 4）；其中关系 DHT 本地绑定只记录密钥文件路径和密钥代次，不记录密钥内容，文件也不保存 DHT 查询结果、签发服务返回地址或入口确认状态。旧文件须先[离线转换](peering.md#离线转换控制文件)。自动协商的短期 `PAC1` 不写盘，重启后按需重新申请。重启时委托、会合材料和显式安装的访问凭据只恢复仍通过当前治理关系、有效期、权限和撤销水位验证的条目，固定入口声明和关系 DHT 本地绑定按声明加载；活动会话与临时注册仍在运行内存中重新建立，旧 key 只回读收据。
+`set-dht` 每次替换完整的出口集合，至少指定一族，不能重复使用同一索引。原 `socket` 字段已移除，外部管理客户端须同步升级。`--bootstrap` 可重复，最多 8 项。上述命令均支持管理连接选项 `--socket PATH`、`--instance`、`--admin-key`；`--bind-socket` 是数据面的 UDP 绑定索引，不是管理 socket。`set-bootstrap-endpoint` 为同一关系登记固定入口，单关系候选总数上限为 32，每轮目录查询最多发送 8 个入口；在签发服务节点配置的入口和会合材料会随认证 `PSR1` 响应下发给普通成员，普通成员收到后作为 60 秒有效的服务提示使用。委托、固定入口声明、关系 DHT 本地绑定、会合配置和管理员显式安装的访问凭据在保存成功时写入由 `management.state_file` 派生的 `peering-control` 文件（版本 4；Linux 权限 `0600`，Windows 要求目录和文件均使用受保护的私有 DACL）；其中关系 DHT 本地绑定只记录密钥文件路径和密钥代次，不记录密钥内容，文件也不保存 DHT 查询结果、签发服务返回地址或入口确认状态。旧格式须先[离线转换](peering.md#离线转换控制文件)，Windows 已有 v4 文件也须先核对权限。自动协商的短期 `PAC1` 不写盘，重启后按需重新申请。重启时委托、会合材料和显式安装的访问凭据只恢复仍通过当前治理关系、有效期、权限和撤销水位验证的条目，固定入口声明和关系 DHT 本地绑定按声明加载；活动会话与临时注册仍在运行内存中重新建立，旧 key 只回读收据。
 
 ### 票据
 
@@ -486,7 +486,7 @@ Windows 支持 `management.submit_op`、`members.add`、`members.remove` 和 `no
 Windows 上，`node.stop` 同时要求本机操作员权限和全网 `MANAGE_PEERING`。治理状态不可用时，Windows 不适用 Linux 的紧急停机例外。
 
 - 写入请求意图失败时，服务返回 `INTERNAL` 或 `RESOURCE_EXHAUSTED`，该请求尚未交给运行时执行。
-- 运行时接手后，只有关闭节点、释放宿主设备（如有）并持久化审计和请求终态后，才能确认停机成功。关闭失败或无法确认终态落盘时，服务返回 `RESULT_UNKNOWN`。若管道连接先超时，客户端可能收不到回执，不能据此断定停机未执行。
+- 运行时接手后，只有关闭节点、释放宿主设备（如有）并持久化审计终态（如已启用）和请求终态后，才能确认停机成功。关闭失败或无法确认终态落盘时，服务返回 `RESULT_UNKNOWN`。若管道连接先超时，客户端可能收不到回执，不能据此断定停机未执行。
 
 显式授予本机操作员权限且具有全网 `MANAGE_PEERING` 的管理员还可发起测速和 STUN 探测、安装跨网访问凭据、签发者委派及撤销证明、增删固定引导端点和设置会合端点。可用 `requests.get` 核对原请求，查询时重新检查权限。首次创建请求日志时若中断，已有目录缺失 `records.json` 会报 `REQUEST_JOURNAL_MISSING`。审计轮换期间若中断，缺少活动段 `audit.ndjson` 或段头损坏会报 `MANAGEMENT_AUDIT_MISSING` 或 `MANAGEMENT_AUDIT_CORRUPT`。这些情况都会阻止启动。保留现场，核对同一节点的完整状态和日志，从一致的副本恢复。不要清空目录、把暂存文件当成正式记录或重发结果未知的操作。
 

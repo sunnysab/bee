@@ -169,7 +169,7 @@ impl Node {
         #[cfg(any(target_os = "linux", windows))]
         self.peering_relation_prune_inactive_relayed_flows(wall);
         let mut first_error = None;
-        #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+        #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-dht"))]
         if let Err(error) = self.peering_relation_dht_tick(&relations, wall, now) {
             first_error = Some(error);
         }
@@ -197,7 +197,7 @@ impl Node {
             let outcome =
                 (|| -> Result<()> {
                     self.peering.enforcement.endpoints.prune(relation, wall, &generations);
-                    #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+                    #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-dht"))]
                     self.peering_relation_confirm_tick(relation, wall, &generations)?;
                     self.peering_ensure_member_credential(relation, wall, now)?;
                     self.privacy_relay_tick(relation, wall)?;

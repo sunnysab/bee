@@ -607,7 +607,7 @@ impl Node {
         query.verify_for_responder(remote_root, remote_network, relation, wall)?;
         self.check_directory_scope(query.delegation.as_ref())?;
         // 只发布本关系 DHT 绑定 socket 上、当前有效且具备外部证明的地址；不跨 socket 或跨关系复用。
-        #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+        #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-dht"))]
         let announce_external = {
             let families = self
                 .peering
@@ -640,7 +640,7 @@ impl Node {
                 .map(|(external, _)| external)
                 .collect::<Vec<_>>()
         };
-        #[cfg(not(all(target_os = "linux", feature = "connectivity-dht")))]
+        #[cfg(not(all(any(target_os = "linux", windows), feature = "connectivity-dht")))]
         let announce_external: Vec<SocketAddr> = {
             let _ = now;
             Vec::new()

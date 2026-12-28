@@ -107,27 +107,27 @@ pub(crate) struct EnforcementState {
     pub(crate) directory: DirectoryCache<DirectoryRecord>,
     pub(crate) endpoints: super::endpoints::EndpointStore,
     pub(crate) relation_dht_bindings: BTreeMap<PeeringRelationId, super::endpoints::RelationDhtBinding>,
-    #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+    #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-dht"))]
     pub(crate) relation_dht: Option<super::relation_dht::RelationDht>,
-    #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+    #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-dht"))]
     pub(crate) relation_dht_keys: BTreeMap<PeeringRelationId, super::relation_dht::RelationDhtKey>,
-    #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+    #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-dht"))]
     pub(crate) relation_dht_status: BTreeMap<super::relation_dht::FamilyKey, super::relation_dht::RelationDhtStatus>,
-    #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+    #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-dht"))]
     pub(crate) relation_dht_effective: BTreeMap<PeeringRelationId, super::relation_dht::RelationDhtEffective>,
-    #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+    #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-dht"))]
     pub(crate) relation_dht_sent: Vec<super::relation_dht::RelationDhtBindingConfig>,
-    #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+    #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-dht"))]
     pub(crate) relation_dht_sent_at: u64,
-    #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+    #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-dht"))]
     pub(crate) entry_confirmations:
         BTreeMap<(PeeringRelationId, usize, std::net::SocketAddr), super::relation_dht::EntryConfirmation>,
     /// 每位分别记录 DHT 可用来源：目录、可发送入口、活动路径；任一来源从可用转为不可用都触发提前刷新。
-    #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+    #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-dht"))]
     pub(crate) relation_dht_availability: BTreeMap<PeeringRelationId, u8>,
-    #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+    #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-dht"))]
     pub(crate) relation_dht_quota: super::relation_dht::RelationDhtQuota,
-    #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+    #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-dht"))]
     pub(crate) relation_dht_clock: Option<(u64, std::time::Instant)>,
     pub(crate) directory_requested: BTreeMap<PeeringRelationId, u64>,
     pub(crate) directory_refreshed: BTreeMap<PeeringRelationId, u64>,

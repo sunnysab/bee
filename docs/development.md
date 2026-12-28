@@ -119,7 +119,7 @@ cargo build --locked -p bee-cli
 
 Windows 支持成员库的 UDP/TCP、网卡枚举、跨网关系运行路径和本地控制组件。`bee.exe` 支持 `identity`、`doctor`、`ticket`、`join`、`admin`、`peering`、`member run/status/stop/show/stats/bench` 和 `service install/uninstall/start/stop/status`；`up` 和 `member run` 默认使用 userspace 模式，Windows 服务使用 host 模式。host 模式使用 Wintun，需要提升权限，详见[Windows 前台成员](member-daemon.md#windows-前台成员)。Windows 系统服务按网络实例注册为 `Bee-<instance>`，由 LocalSystem 账户运行；实例注册表位于 `%ProgramData%\Bee\networks.d`，详见[Windows 服务](member-daemon.md#windows-服务)。
 
-Windows 的 `bee admin` 和 `bee peering` 通过本地命名管道提交管理请求，仍须满足服务端能力与认证要求。`admin governance epoch-*`、`admin network migrate` 和 `admin network export --output/--split-dir` 仅在 Linux 提供；Windows 可向标准输出导出声明，也可执行 `plan`、`apply`。Windows 支持跨网治理和材料管理，但[本机关系 DHT](peering.md#关系-dht-入口发现) 仅支持关闭。
+Windows 的 `bee admin` 和 `bee peering` 通过本地命名管道提交管理请求，仍须满足服务端能力与认证要求。`admin governance epoch-*`、`admin network migrate` 和 `admin network export --output/--split-dir` 仅在 Linux 提供；Windows 可向标准输出导出声明，也可执行 `plan`、`apply`。Windows 支持跨网治理和材料管理，启用 `connectivity-dht` 后可运行[本机关系 DHT](peering.md#关系-dht-入口发现)。
 
 Windows 上的管理身份、声明、跨网证明和会合密钥文件须使用本地 NTFS 私有目录中的绝对路径。文件本身也须有受保护的 DACL（`SE_DACL_PROTECTED`），仅继承目录权限不够。`peering sign-member-delegation` 在已存在的受保护目录中新建符合安装要求的 PID1 文件，不覆盖已有文件。
 

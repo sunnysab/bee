@@ -206,8 +206,8 @@ HMAC-SHA256(共享发现密钥, b"mesh-mainline-discovery-v1\0" || NetworkID 原
 
 跨网 peering 的入口发现也可使用公共 Mainline DHT，但与前面同网成员发现是两条独立路径：治理权限由 `put-discovery --dht off|lookup|announce` 给出，本机执行节点用 `bee peering set-dht --relation ... --ipv4-socket N --ipv6-socket M --mode ... --key-file ... --key-generation ...` 登记绑定。它使用关系专用 32 字节发现密钥，不读取 `[connectivity.dht]` 的 `secret_file`、种子、模式或监听。`[connectivity.dht].bootstrap` 的空列表规则也不适用于关系 DHT：关系绑定未给出 `--bootstrap` 且没有已有列表时，使用公共 Mainline 默认路由器。
 
-- Windows 的 `bee peering set-dht` 只接受 `--mode off`，本机启用请求在发出前即返回 `DHT_UNSUPPORTED`。`put-discovery --dht` 仍可为具备执行能力的节点设置治理上限。两者均不修改同网成员 DHT。
-- 每条关系一次指定一个或两个不同族的出口，各自使用同族引导节点。显式引导缺少某族可用地址时，该族等待重试，不改用公共默认路由器。关系 DHT 不支持 Native 许可。未启用 `connectivity-dht` 的构建或非 Linux 平台不能执行本机关系 DHT，`effective_mode` 为 `off` 且 `blocked_reason` 为 `DHT_UNSUPPORTED`，Native 许可下为 `DHT_NATIVE_UNSUPPORTED`；普通成员仍可通过本网签发服务取得具体入口，不需要持有关系发现密钥。
+- Linux 和 Windows 的 `bee peering set-dht` 均接受 `--mode off|lookup|announce`。Windows 的 `--key-file` 须指向本地受保护目录中的私有文件。设置成功不代表已公告，请用 `bee peering status` 检查有效模式和公告结果。
+- 每条关系一次指定一个或两个不同族的出口，各自使用同族引导节点。显式引导缺少某族可用地址时，该族等待重试，不改用公共默认路由器。关系 DHT 不支持 Native 许可。未启用 `connectivity-dht` 的构建不能执行本机关系 DHT，`effective_mode` 为 `off` 且 `blocked_reason` 为 `DHT_UNSUPPORTED`，Native 许可下为 `DHT_NATIVE_UNSUPPORTED`；普通成员仍可通过本网签发服务取得具体入口，不需要持有关系发现密钥。
 - 公告的是 Mesh UDP 端口，且还要求本机绑定 socket 具备 STUN 或端口映射外部地址证明。公告许可不会长于当前有效证明：节点采样时把证明剩余时间换算为绝对截止时刻，2 秒心跳持续更新最新截止时刻，公告 guard 始终读取当前截止，证明缩短或失效时在途公告立即中止，证明到期即停止续告。公告成功仍按 60 秒续期，外部地址变化后按 5 秒窗口合并；发布失败按 5、10、20、40、60 秒退避，成功后恢复常规续期。
 - Mainline 索引由 `HMAC-SHA256(关系发现密钥, "bee-peering-entry-v1\0" || relation[32] || publisher_network[6] || key_generation:u64_be)` 前 20 字节派生；本侧公告使用本网 NetworkID，查询对端公告使用关系的远端 NetworkID。入口确认 `PEV1`/`PER1` 帧与 tag/proof 派生见[协议编码](protocol-encoding.md#关系-dht-索引与入口确认)。
 - DHT 只返回地址提示。候选须先完成 `PEV1`/`PER1` 确认，才允许发送 `PDQ1`；固定入口和签发服务返回地址直接使用。DHT 提示本地有效 60 秒，单关系候选上限 32，每轮目录查询最多发送 8 个，按最久未尝试轮转，同时间优先固定与签发服务来源。

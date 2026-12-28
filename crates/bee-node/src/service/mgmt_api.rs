@@ -686,6 +686,7 @@ impl Dispatcher {
                     | Method::PeeringSetBootstrapEndpoint
                     | Method::PeeringRemoveBootstrapEndpoint
                     | Method::PeeringSetRendezvousEndpoint
+                    | Method::PeeringSetDht
             )
         {
             return Err(Error::Rpc(RpcFailure::Unsupported));

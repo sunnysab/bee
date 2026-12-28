@@ -7,46 +7,46 @@ use crate::Node;
 use bee_core::{Error, Result, management::DhtMode, peering::authorization::PeeringRelationId};
 use std::path::PathBuf;
 
-#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+#[cfg(feature = "connectivity-dht")]
 use bee_core::{NetworkId, peering::authorization::DELEGATION_PURPOSE_DISCOVERY};
-#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+#[cfg(feature = "connectivity-dht")]
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::{IpAddr, SocketAddr},
     time::{Duration, Instant},
 };
 
-#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+#[cfg(feature = "connectivity-dht")]
 const RELATION_DHT_HEARTBEAT_MS: u64 = 2_000;
-#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+#[cfg(feature = "connectivity-dht")]
 const RELATION_DHT_DEADLINE_SEND_MARGIN_MS: u64 = 250;
-#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+#[cfg(feature = "connectivity-dht")]
 const DHT_AVAILABLE_DIRECTORY: u8 = 1 << 0;
-#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+#[cfg(feature = "connectivity-dht")]
 const DHT_AVAILABLE_SENDABLE: u8 = 1 << 1;
-#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+#[cfg(feature = "connectivity-dht")]
 const DHT_AVAILABLE_SESSION: u8 = 1 << 2;
-#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+#[cfg(feature = "connectivity-dht")]
 const DHT_AVAILABLE_FORWARD: u8 = 1 << 3;
-#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+#[cfg(feature = "connectivity-dht")]
 const DHT_AVAILABLE_PEER: u8 = 1 << 4;
-#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+#[cfg(feature = "connectivity-dht")]
 const ENTRY_CONFIRM_BATCH: usize = 4;
-#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+#[cfg(feature = "connectivity-dht")]
 const ENTRY_CONFIRM_PENDING_LIMIT: usize = 256;
-#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+#[cfg(feature = "connectivity-dht")]
 const ENTRY_CONFIRM_RELATION_LIMIT: usize = 16;
-#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+#[cfg(feature = "connectivity-dht")]
 const ENTRY_CONFIRM_TTL_SECS: u64 = 5;
-#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+#[cfg(feature = "connectivity-dht")]
 const KEY_FILE_CHECK_MS: u64 = 1_000;
 
-#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+#[cfg(feature = "connectivity-dht")]
 fn availability_dropped(previous: u8, available: u8) -> bool {
     previous & !available != 0
 }
 
-#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+#[cfg(feature = "connectivity-dht")]
 fn intersect_dht_mode(configured: DhtMode, local: DhtMode) -> DhtMode {
     match (configured, local) {
         (DhtMode::Off, _) | (_, DhtMode::Off) => DhtMode::Off,
@@ -55,7 +55,7 @@ fn intersect_dht_mode(configured: DhtMode, local: DhtMode) -> DhtMode {
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+#[cfg(feature = "connectivity-dht")]
 fn relation_key_error_code(error: &Error) -> &'static str {
     match error {
         Error::Invalid("PEERING_RELATION_KEY_PERMISSIONS") => "DHT_KEY_PERMISSIONS",
@@ -149,7 +149,7 @@ impl Node {
         } else {
             bootstrap
         };
-        if mode != DhtMode::Off && !key_file.is_absolute() {
+        if mode != DhtMode::Off && !super::control_store::valid_key_path(&key_file) {
             return Err(Error::Invalid("PEERING_DHT_KEY_FILE"));
         }
         let binding = super::endpoints::RelationDhtBinding {
@@ -163,7 +163,7 @@ impl Node {
         if existing.as_ref() == Some(&binding) {
             return Ok(false);
         }
-        #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+        #[cfg(feature = "connectivity-dht")]
         if existing.as_ref().is_none_or(|old| {
             old.mode != binding.mode
                 || old.key_file != binding.key_file
@@ -177,7 +177,7 @@ impl Node {
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+#[cfg(feature = "connectivity-dht")]
 struct RelationDhtInput {
     relation: PeeringRelationId,
     local_network: NetworkId,
@@ -187,7 +187,7 @@ struct RelationDhtInput {
     policy_version: u64,
 }
 
-#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+#[cfg(feature = "connectivity-dht")]
 impl Node {
     /// 把节点单调毫秒截止稳定换算为进程 `Instant`，避免采样时延抖动改变同一证明截止。
     fn relation_dht_deadline_instant(&mut self, deadline_ms: u64, now: u64) -> Instant {
@@ -325,9 +325,7 @@ impl Node {
                     && let Some(cached) = cached.as_ref()
                     && now.saturating_sub(cached.checked_at) >= KEY_FILE_CHECK_MS
                 {
-                    if super::relation_dht::relation_key_stamp(&binding.key_file)
-                        .is_ok_and(|stamp| stamp == cached.stamp)
-                    {
+                    if cached.still_current() {
                         if let Some(entry) = self.peering.enforcement.relation_dht_keys.get_mut(&relation) {
                             entry.checked_at = now;
                         }
@@ -1100,7 +1098,7 @@ impl Node {
         }
         let local = self.transports.udp_local(socket).ok()?;
         let generation = self.transports.sockets.get(socket)?.generation();
-        #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
+        #[cfg(feature = "connectivity-mapping")]
         if let Some(observation) = self.port_mapping_observation()
             && observation.socket == socket
             && SocketAddr::V4(observation.local) == local

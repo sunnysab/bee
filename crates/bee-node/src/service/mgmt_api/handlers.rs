@@ -263,7 +263,6 @@ impl Dispatcher {
                 let changed = node.apply_remove_bootstrap_endpoint(relation, socket, endpoint, wall)?;
                 Ok(Reply::PeeringRemoveBootstrapEndpoint(local_settings(node, Some(changed))))
             }
-            #[cfg(target_os = "linux")]
             Method::PeeringSetDht => {
                 let Operation::PeeringSetDht(p) = params else { return Err(BAD) };
                 let relation = bee_core::peering::authorization::PeeringRelationId::from_bytes(
