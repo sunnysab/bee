@@ -41,6 +41,7 @@ struct Config {
     control_socket: PathBuf,
     admin_socket: Option<PathBuf>,
     admin_public: Option<Hex<32>>,
+    audit: Option<(PathBuf, Option<usize>)>,
     initialize: bool,
     management: Governance,
     bootstraps: Vec<Bootstrap>,
@@ -73,6 +74,9 @@ fn declarations(cfg: &Field<'_>) -> Result<Config> {
         "control_socket",
         "admin_socket",
         "admin_public",
+        "admin_audit",
+        "admin_audit_rotate_segments",
+        "admin_audit_dir",
         "initialize",
         "management",
         "bootstraps",
@@ -99,7 +103,45 @@ fn declarations(cfg: &Field<'_>) -> Result<Config> {
             endpoints: decode_field(bootstrap.child("endpoints"))?,
         });
     }
+    let enabled = cfg
+        .optional("admin_audit")
+        .map(decode_field::<bool>)
+        .transpose()?
+        .unwrap_or(false);
+    let segments = cfg
+        .optional("admin_audit_rotate_segments")
+        .map(decode_field::<usize>)
+        .transpose()?;
+    let directory = cfg
+        .optional("admin_audit_dir")
+        .map(decode_field::<PathBuf>)
+        .transpose()?;
+    let audit = if enabled {
+        if cfg.optional("admin_public").is_none() {
+            return Err(Error::Invalid("ADMIN_AUDIT_REQUIRES_ADMIN_KEY"));
+        }
+        if segments.is_some_and(|count| !(2..=super::audit::MAX_SEGMENTS).contains(&count)) {
+            return Err(BAD_CONFIG);
+        }
+        let path = match directory {
+            Some(path) => path,
+            None => decode_field::<PathBuf>(cfg.child("state_dir"))?.join("management-audit"),
+        };
+        if !bee_local_config::valid_private_path(&path) || path.file_name().is_none() {
+            return Err(BAD_CONFIG);
+        }
+        Some((path, segments))
+    } else {
+        if segments.is_some() {
+            return Err(Error::Invalid("ADMIN_AUDIT_ROTATE_REQUIRES_AUDIT"));
+        }
+        if directory.is_some() {
+            return Err(Error::Invalid("ADMIN_AUDIT_DIR_REQUIRES_AUDIT"));
+        }
+        None
+    };
     Ok(Config {
+        audit,
         identity_file: decode_field(cfg.child("identity_file"))?,
         ticket_file: decode_field(cfg.child("ticket_file"))?,
         roots: decode_field(cfg.child("roots"))?,
@@ -604,7 +646,7 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
         network,
         public: public.into(),
     });
-    let mut server = control::Server::bind_pair(&config.control_socket, config.admin_socket.as_deref().zip(admin))?;
+
     let declared_binds = config.bind.clone();
     let bindings = WindowsBindings::new(declared_binds);
     let peering_floor = config.management.state_file.with_extension("peering-floor");
@@ -648,6 +690,33 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
     for (ticket, addresses) in bootstraps {
         node.add_bootstrap(ticket, addresses, initial, 0)?;
     }
+    let mut rpc = super::mgmt_api::Dispatcher::new(statistics.mode())?;
+    if admin.is_some() {
+        let owner = node.id();
+        let (journal, audit) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let journal = super::request_journal::Journal::open(&config.state_dir, network, owner)?;
+            let audit = config
+                .audit
+                .map(|(path, segments)| {
+                    super::audit::Audit::open(
+                        path.parent().ok_or(BAD_CONFIG)?,
+                        path.file_name().ok_or(BAD_CONFIG)?,
+                        network,
+                        owner,
+                        segments,
+                    )
+                })
+                .transpose()?;
+            Ok((journal, audit))
+        })
+        .await
+        .map_err(|_| Error::Invalid("MANAGEMENT_STORAGE_UNAVAILABLE"))??;
+        rpc.install_journal(journal);
+        if let Some(audit) = audit {
+            rpc.install_audit(audit);
+        }
+    }
+    let mut server = control::Server::bind_pair(&config.control_socket, config.admin_socket.as_deref().zip(admin))?;
     node.set_statistics_enabled(statistics.mode() != "off");
     #[cfg(feature = "otel")]
     let _exporter = statistics
@@ -676,6 +745,7 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
         mode,
         statistics_mode: statistics.mode(),
         platform: driver::Platform {
+            rpc: &mut rpc,
             service_stop,
             console_stop,
             service_ready,

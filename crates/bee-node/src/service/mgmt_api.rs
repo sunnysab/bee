@@ -12,13 +12,14 @@ use bee_control_protocol::{
 };
 use errors::failure;
 
-#[cfg(target_os = "linux")]
 use super::runtime;
 #[cfg(target_os = "linux")]
 use super::{
     admin_artifacts::{self, Authority, Rejoin},
-    audit,
     reload::{self, Reload},
+};
+use super::{
+    audit,
     request_journal::{self, Journal},
 };
 use super::{
@@ -40,16 +41,12 @@ use bee_core::{
 #[cfg(target_os = "linux")]
 use bee_local_config::toml_config::ConfigValue;
 use hmac::{Hmac, KeyInit, Mac};
-#[cfg(target_os = "linux")]
 use serde::{Deserialize, de};
-#[cfg(any(test, target_os = "linux"))]
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-#[cfg(target_os = "linux")]
 use std::sync::Arc;
 use tokio::sync::oneshot::Sender;
-#[cfg(target_os = "linux")]
 use tokio::task::JoinHandle;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -74,9 +71,7 @@ pub(super) struct Request {
 }
 
 /// Reject ambiguous nested parameters before hashing or decoding any DTO.
-#[cfg(target_os = "linux")]
 pub(super) struct Unique(pub(super) Value);
-#[cfg(target_os = "linux")]
 impl<'de> Deserialize<'de> for Unique {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         struct Visitor;
@@ -160,7 +155,6 @@ type Outcome = Result<Reply>;
 
 /// 一次 keyed 写的审计关联：attempt 与 journal intent 同批持久化，终态与 journal 结果
 /// 在同一个阻塞 worker 中落盘。审计未启用时全部为空操作。
-#[cfg(target_os = "linux")]
 pub(super) struct Trail {
     audit: Option<audit::Audit>,
     attempt: Option<u64>,
@@ -168,7 +162,6 @@ pub(super) struct Trail {
     method: Method,
 }
 
-#[cfg(target_os = "linux")]
 impl Trail {
     /// 持久一条成功终态；审计已启用但 attempt 未持久化时返回错误，调用方不得报成功。
     pub(super) fn succeeded(&mut self, wall: u64) -> Result<()> {
@@ -240,7 +233,6 @@ impl Trail {
 }
 
 /// 终态原因码只用管理 API 已稳定的错误码。
-#[cfg(target_os = "linux")]
 fn audit_reason(code: &str) -> audit::Reason {
     use audit::Reason;
     match code {
@@ -264,7 +256,6 @@ fn audit_reason(code: &str) -> audit::Reason {
 }
 
 /// intent 持久化失败时关闭已经落盘的 attempt：请求确定没有交付 owner，属于可证未执行。
-#[cfg(target_os = "linux")]
 fn close_attempt(
     log: &mut Option<audit::Audit>,
     principal: [u8; 32],
@@ -458,16 +449,11 @@ struct Waiter {
 
 pub(super) struct Dispatcher {
     secret: [u8; 32],
-    #[cfg(target_os = "linux")]
     journal: Option<Journal>,
-    #[cfg(target_os = "linux")]
     audit: Option<audit::Audit>,
     /// 审计曾启用；worker 丢失后仍能识别停止的安全回退。
-    #[cfg(target_os = "linux")]
     audit_enabled: bool,
-    #[cfg(target_os = "linux")]
     records: Option<Arc<BTreeMap<String, request_journal::Record>>>,
-    #[cfg(target_os = "linux")]
     pending: Option<Pending>,
     waiters: Vec<Waiter>,
     streams: Vec<Stream>,
@@ -548,7 +534,6 @@ impl Authorized {
     }
 }
 
-#[cfg(target_os = "linux")]
 struct PendingRequest {
     method: Method,
     params: Operation,
@@ -559,12 +544,12 @@ struct PendingRequest {
     key: String,
 }
 
-#[cfg(target_os = "linux")]
 enum Pending {
     Intent {
         worker: JoinHandle<(Journal, Option<audit::Audit>, Result<Option<u64>>)>,
         request: Box<PendingRequest>,
     },
+    #[cfg(target_os = "linux")]
     Reload {
         worker: JoinHandle<Result<bool>>,
         prepared: Box<reload::PreparedReload>,
@@ -574,6 +559,7 @@ enum Pending {
         principal: [u8; 32],
         attempt: Option<u64>,
     },
+    #[cfg(target_os = "linux")]
     Service {
         object_id: [u8; 32],
         method: Method,
@@ -583,6 +569,7 @@ enum Pending {
         id: String,
         key: String,
     },
+    #[cfg(target_os = "linux")]
     Artifact {
         worker: JoinHandle<(Option<Authority>, Outcome)>,
         method: Method,
@@ -659,15 +646,10 @@ impl Dispatcher {
     ) -> Result<Self> {
         Ok(Self {
             secret: bee_core::random()?,
-            #[cfg(target_os = "linux")]
             journal: None,
-            #[cfg(target_os = "linux")]
             audit: None,
-            #[cfg(target_os = "linux")]
             audit_enabled: false,
-            #[cfg(target_os = "linux")]
             records: None,
-            #[cfg(target_os = "linux")]
             pending: None,
             waiters: Vec::new(),
             streams: Vec::new(),
@@ -688,29 +670,35 @@ impl Dispatcher {
         self.authority = Some(authority);
     }
 
-    /// Exposure 写入入口是否可用：禁用时租约声明和监听启动在授权、写 intent 之前就得到
-    /// UNSUPPORTED，包括历史结果回读。停止只移出运行表，不受这个开关限制。
-    #[cfg(target_os = "linux")]
-    fn exposure_available(&self, method: Method) -> Result<()> {
+    /// 启动时的功能限制同样适用于历史结果回读，在授权和写 intent 之前拒绝不可用方法。
+    fn method_available(&self, method: Method) -> Result<()> {
+        // Windows 只接受具有完整执行和回执路径的写操作，查询历史结果也受此限制。
+        #[cfg(windows)]
+        if AuditMethod::from_rpc(method).is_some()
+            && !matches!(
+                method,
+                Method::ManagementSubmitOp | Method::MembersAdd | Method::MembersRemove | Method::NodeDisconnect
+            )
+        {
+            return Err(Error::Rpc(RpcFailure::Unsupported));
+        }
+        #[cfg(target_os = "linux")]
         if method.is_exposure_write() && !self.exposure_enabled {
             return Err(Error::Rpc(RpcFailure::Unsupported));
         }
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
     pub fn install_journal(&mut self, journal: Journal) {
         self.records = Some(journal.view());
         self.journal = Some(journal);
     }
 
-    #[cfg(target_os = "linux")]
     pub fn install_audit(&mut self, audit: audit::Audit) {
         self.audit = Some(audit);
         self.audit_enabled = true;
     }
 
-    #[cfg(target_os = "linux")]
     fn trail(&mut self, method: Method, principal: [u8; 32], attempt: Option<u64>) -> Trail {
         Trail {
             audit: self.audit.take(),
@@ -721,7 +709,6 @@ impl Dispatcher {
     }
 
     /// 写一条观察终态：`Ok(false)` 表示审计未启用，`Ok(true)` 表示已持久。
-    #[cfg(target_os = "linux")]
     async fn observe(&mut self, mut trail: Trail, cancelled: bool) -> Result<bool> {
         if !trail.enabled() {
             return Ok(false);
@@ -768,7 +755,6 @@ impl Dispatcher {
         self.persist_unknown(journal, trail, reply, id, response, wall);
     }
 
-    #[cfg(target_os = "linux")]
     fn persist_unknown(
         &mut self,
         journal: Journal,
@@ -791,7 +777,6 @@ impl Dispatcher {
         });
     }
 
-    #[cfg(target_os = "linux")]
     fn recorded(&self, key: &str, wall: u64) -> Option<&request_journal::Record> {
         match self.journal.as_ref() {
             Some(journal) => journal.get(key, wall),
@@ -824,33 +809,24 @@ impl Dispatcher {
         } = request;
 
         // 禁用发生在检查历史结果之前：已落盘的终态也不能越过本机开关。
-        #[cfg(target_os = "linux")]
-        if let Err(err) = self.exposure_available(method) {
+        if let Err(err) = self.method_available(method) {
             let _ = reply.send(failure(id, err));
             return None;
         }
-        #[cfg(target_os = "linux")]
         let journal_wall = context.wall;
         if admin.is_some() {
             context.wall = management_wall(context.node, context.wall, context.now);
         }
-        #[cfg(target_os = "linux")]
         let identity = idempotency_key.as_ref().and_then(|key| {
             admin.map(|admin| request_journal::identity(&admin.network, &admin.public, method.as_str(), key))
         });
-        #[cfg(target_os = "linux")]
         let mut params = params;
-        #[cfg(target_os = "linux")]
         let digest = identity.as_ref().map(|_| operation_digest(&mut params));
-        #[cfg(target_os = "linux")]
         let matches = identity.as_ref().zip(digest).and_then(|(key, digest)| {
             self.recorded(key, journal_wall)
                 .map(|record| recorded_matches(record, method, &params, digest))
         });
-        #[cfg(target_os = "linux")]
         let recorded = (method.is_proposal() || method.is_object_write()) && matches == Some(true);
-        #[cfg(windows)]
-        let recorded = false;
         let mut target = Authorized::default();
         if let Err(err) = authorize(
             method,
@@ -866,15 +842,6 @@ impl Dispatcher {
             return None;
         }
         let keyed = AuditMethod::from_rpc(method).is_some();
-        #[cfg(windows)]
-        if keyed || method == Method::RequestsGet {
-            let _ = reply.send(error(
-                id,
-                "UNSUPPORTED",
-                "Windows management request journal unavailable",
-            ));
-            return None;
-        }
         if keyed != idempotency_key.is_some() {
             let _ = reply.send(error(
                 id,
@@ -906,7 +873,6 @@ impl Dispatcher {
             );
             return None;
         }
-        #[cfg(target_os = "linux")]
         {
             let recorded_entry = identity.as_ref().and_then(|key| self.recorded(key, journal_wall));
             if let Some(cached) = recorded_entry {
@@ -915,6 +881,9 @@ impl Dispatcher {
                 } else if let Some(stored) = &cached.outcome {
                     match stored.reply(method) {
                         Err(err) => failure(id, err),
+                        #[cfg(windows)]
+                        Ok(outcome) => result(id, outcome),
+                        #[cfg(target_os = "linux")]
                         Ok(mut outcome) => {
                             match &mut outcome {
                                 Reply::RejoinPrepare(value) => {
@@ -954,6 +923,7 @@ impl Dispatcher {
                     return None;
                 }
                 let Some(mut journal) = self.journal.take() else {
+                    #[cfg(target_os = "linux")]
                     if self.audit_enabled && method == Method::NodeStop {
                         if let Err(err) = authorize(
                             method,
@@ -1025,14 +995,11 @@ impl Dispatcher {
                 return None;
             }
         }
-        #[cfg(target_os = "linux")]
         let executed = if method == Method::RequestsGet {
             self.request_status(params, admin.expect("lookup requires admin"), journal_wall, context)
         } else {
             self.execute(method, params, &mut target, admin, context)
         };
-        #[cfg(windows)]
-        let executed = self.execute(method, params, &mut target, admin, context);
         let response = match executed {
             Ok(value) => result(id.clone(), value),
             Err(err) => failure(id, err),
@@ -1041,7 +1008,6 @@ impl Dispatcher {
         None
     }
 
-    #[cfg(target_os = "linux")]
     fn request_status(
         &self,
         params: Operation,
@@ -1058,7 +1024,7 @@ impl Dispatcher {
         if !valid_request_key(&idempotency_key) {
             return Err(BAD);
         }
-        self.exposure_available(method)?;
+        self.method_available(method)?;
         let key = request_journal::identity(&admin.network, &admin.public, method.as_str(), &idempotency_key);
         let entry = self.recorded(&key, journal_wall);
         let matches = entry.is_some_and(|entry| {
@@ -1072,6 +1038,7 @@ impl Dispatcher {
             context.node,
             context.wall,
             matches,
+            #[cfg(target_os = "linux")]
             Some(&context.running),
         )?;
         let Some(entry) = entry else {
@@ -1098,7 +1065,6 @@ impl Dispatcher {
         )
     }
 
-    #[cfg(target_os = "linux")]
     fn finish_intent(
         &mut self,
         request: PendingRequest,
@@ -1123,9 +1089,11 @@ impl Dispatcher {
             context.node,
             context.wall,
             false,
+            #[cfg(target_os = "linux")]
             Some(&context.running),
         )
-        .and_then(|()| self.exposure_available(method));
+        .and_then(|()| self.method_available(method));
+        #[cfg(target_os = "linux")]
         if authorization.is_ok() && method == Method::NodeStop {
             let trail = self.trail(method, principal, attempt);
             return Some((
@@ -1135,6 +1103,7 @@ impl Dispatcher {
                 key,
             ));
         }
+        #[cfg(target_os = "linux")]
         if method.is_object_write() {
             if let Err(err) = authorization {
                 let trail = self.trail(method, principal, attempt);
@@ -1190,6 +1159,7 @@ impl Dispatcher {
             }
             return None;
         }
+        #[cfg(target_os = "linux")]
         if authorization.is_ok()
             && matches!(
                 method,
@@ -1239,6 +1209,7 @@ impl Dispatcher {
             }
             return None;
         }
+        #[cfg(target_os = "linux")]
         let executed = authorization.and_then(|()| {
             if method == Method::ConfigReload {
                 let Operation::ConfigReload(request) = params else {
@@ -1260,6 +1231,7 @@ impl Dispatcher {
                     .map(|value| reload::Apply::Other(Box::new(value)))
             }
         });
+        #[cfg(target_os = "linux")]
         let executed = match executed {
             Ok(reload::Apply::Write { worker, prepared }) => {
                 self.pending = Some(Pending::Reload {
@@ -1277,12 +1249,13 @@ impl Dispatcher {
             Ok(reload::Apply::Other(value)) => Ok(*value),
             Err(err) => Err(err),
         };
+        #[cfg(windows)]
+        let executed = authorization.and_then(|()| self.execute(method, params, &mut target, admin, context));
         let trail = self.trail(method, principal, attempt);
         self.finish_execution(trail, executed, reply, id, key, context.wall);
         None
     }
 
-    #[cfg(target_os = "linux")]
     fn finish_execution(
         &mut self,
         mut trail: Trail,
@@ -1310,6 +1283,7 @@ impl Dispatcher {
                     || (trail.method.is_proposal()
                         && matches!(&err, Error::Rpc(RpcFailure::ManagementProposalQueueFull)))
                     || (trail.method.is_object_write() && matches!(&err, Error::Rpc(RpcFailure::ServiceCommitBusy)));
+                #[cfg(target_os = "linux")]
                 let err = if trail.method == Method::ProxyStart {
                     proxy_failure(err)
                 } else {
@@ -1355,12 +1329,17 @@ impl Dispatcher {
         });
     }
 
-    #[cfg(target_os = "linux")]
     pub async fn poll_journal(&mut self, context: &mut Context<'_>) -> Option<Stop> {
         let finished = match self.pending.as_ref() {
+            #[cfg(windows)]
+            Some(Pending::Intent { worker, .. }) => worker.is_finished(),
+            #[cfg(target_os = "linux")]
             Some(Pending::Intent { worker, .. }) => worker.is_finished() && !context.node.service_pending(),
+            #[cfg(target_os = "linux")]
             Some(Pending::Reload { worker, .. }) => worker.is_finished(),
+            #[cfg(target_os = "linux")]
             Some(Pending::Artifact { worker, .. }) => worker.is_finished(),
+            #[cfg(target_os = "linux")]
             Some(Pending::Service { .. }) => !context.node.service_pending(),
             Some(Pending::Outcome { worker, .. }) => worker.is_finished(),
             None => false,
@@ -1395,6 +1374,7 @@ impl Dispatcher {
                     None
                 }
             },
+            #[cfg(target_os = "linux")]
             Pending::Reload {
                 worker,
                 prepared,
@@ -1429,6 +1409,7 @@ impl Dispatcher {
                 }
                 None
             }
+            #[cfg(target_os = "linux")]
             Pending::Artifact {
                 worker,
                 method,
@@ -1461,6 +1442,7 @@ impl Dispatcher {
                 self.finish_execution(trail, executed, reply, id, key, context.wall);
                 None
             }
+            #[cfg(target_os = "linux")]
             Pending::Service {
                 object_id,
                 method,
@@ -1520,7 +1502,6 @@ impl Dispatcher {
         }
     }
 
-    #[cfg(target_os = "linux")]
     pub async fn shutdown_journal(&mut self) {
         match self.pending.take() {
             Some(Pending::Intent { worker, request }) => {
@@ -1547,6 +1528,7 @@ impl Dispatcher {
                 };
                 let _ = request.reply.send(response);
             }
+            #[cfg(target_os = "linux")]
             Some(Pending::Reload {
                 worker,
                 reply,
@@ -1561,6 +1543,7 @@ impl Dispatcher {
                 warn_observation(self.observe(trail, false).await);
                 let _ = reply.send(error(id, "RESULT_UNKNOWN", "Daemon is stopping"));
             }
+            #[cfg(target_os = "linux")]
             Some(Pending::Artifact {
                 worker,
                 method,
@@ -1575,6 +1558,7 @@ impl Dispatcher {
                 warn_observation(self.observe(trail, false).await);
                 let _ = reply.send(error(id, "RESULT_UNKNOWN", "Daemon is stopping"));
             }
+            #[cfg(target_os = "linux")]
             Some(Pending::Service {
                 method,
                 principal,
@@ -1910,7 +1894,6 @@ impl Dispatcher {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn lookup_result(reply: Option<Reply>) -> Outcome {
     use proto::{operation_result::Kind, request_result::State};
     let state = match reply {
@@ -1968,7 +1951,6 @@ fn lookup_result(reply: Option<Reply>) -> Outcome {
 }
 
 // 表键顺序不影响幂等性，数组顺序必须保留。
-#[cfg(target_os = "linux")]
 fn operation_digest(operation: &mut Operation) -> [u8; 32] {
     fn normalize(value: &mut proto::ConfigValue) {
         use proto::config_value::Value;
@@ -1995,11 +1977,16 @@ fn operation_digest(operation: &mut Operation) -> [u8; 32] {
     operation.encode(&mut bytes);
     Sha256::digest(bytes).into()
 }
-#[cfg(target_os = "linux")]
 fn recorded_matches(record: &request_journal::Record, method: Method, operation: &Operation, digest: [u8; 32]) -> bool {
     if record.protobuf {
         record.digest == digest
     } else {
+        #[cfg(windows)]
+        {
+            let _ = (method, operation);
+            false
+        }
+        #[cfg(target_os = "linux")]
         digest_matches(&record.digest, method, &bee_control_json::params_json(operation))
     }
 }

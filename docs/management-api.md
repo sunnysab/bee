@@ -471,13 +471,15 @@ Guest 网络接入只使用节点级 Guest 地址与精确数据包授权；管�
 
 ## 幂等写入与审计
 
-每个写操作供调用方生成 16–128 个可打印 ASCII 字符作为 key。同网络、主体和方法的同 key 相同参数只回读已确认结果，不再执行；参数差异返回 `IDEMPOTENCY_CONFLICT`。受保护的 `state_dir/management-requests/records.json` 先同步 intent，再执行，已知 outcome 同步后回执。节点能读取旧版记录；新记录使用规范化的 Protobuf 操作摘要和移除敏感字段的 Protobuf 回执，旧版节点不能读取新记录。断开不取消已受理操作；重启不会重放未终结 intent，返回 `RESULT_UNKNOWN`。回读重新认证授权。日志最多 4096 项、10 MiB，终态保留 24 小时，未终结不逐出；同时间只处理一项带 key 的写。容量、暂态与可否复用 key 按 `retryable` 和可观察结果判定。结果未知时先核实资源、声明或监听，不能换 key 盲重试。
+每个写操作供调用方生成 16–128 个可打印 ASCII 字符作为 key。同网络、主体和方法的同 key 相同参数只回读已确认结果，不再执行；参数差异返回 `IDEMPOTENCY_CONFLICT`。受保护的 `state_dir/management-requests/records.json` 先同步 intent，再执行，已知 outcome 同步后回执。Linux 能读取旧版 JSON 回执，Windows 不接受旧版 JSON 回执；新记录使用规范化的 Protobuf 操作摘要和移除敏感字段的 Protobuf 回执，旧版节点不能读取新记录。断开不取消已受理操作；重启不会重放未终结 intent，返回 `RESULT_UNKNOWN`。回读重新认证授权。日志最多 4096 项、10 MiB，终态保留 24 小时，未终结不逐出；同时间只处理一项带 key 的写。容量、暂态与可否复用 key 按 `retryable` 和可观察结果判定。结果未知时先核实资源、声明或监听，不能换 key 盲重试。
 
 重新入网时，若身份文件已发布但目录同步未确认，服务返回 `REJOIN_PUBLISH_UNCERTAIN`。CLI 以退出码 `4` 结束。请按[重新入网说明](member-rejoin.md)在原绝对路径核对现有状态，不要重新初始化。
 
 非治理写命令可用 `--key KEY` 指定原 key；省略时 CLI 生成 32 位十六进制 key。这些写不是治理提案，不使用 `--signer`、`--proof` 或 `--wait`；签名或证明按各 RPC 要求提供。所有只读命令均不产生信封幂等 key。
 
-静态 `admin_audit = true` 启用 keyed 写审计，需要管理 socket。`admin_audit_dir` 缺省 `/var/log/bee/management-audit`，是规范绝对目录，父目录必须预先存在并受保护；审计目录 0700，日志和锁 0600，不能跟随符号链接。`admin_audit_rotate_segments` 可选 2–8（含活动段）；每段 ≤16 MiB，轮转不删除、不覆盖，达到总容量拒绝新的审计写。启动校验网络、节点、段头、序号、结构和尾部；已有目录里的日志缺失或损坏会拒绝启动，不补建、不截断。应和节点状态整套保存。
+静态 `admin_audit = true` 启用 keyed 写审计，需要管理端点。Linux 的 `admin_audit_dir` 默认是 `/var/log/bee/management-audit`，审计目录 0700，日志和锁 0600，不能跟随符号链接。Windows 默认使用 `state_dir/management-audit`，要求本地受保护目录和私有 DACL。显式目录须使用规范绝对路径，父目录必须预先存在并受保护。`admin_audit_rotate_segments` 可选 2–8（含活动段）；每段 ≤16 MiB，轮转不删除、不覆盖，达到总容量拒绝新的审计写。启动校验网络、节点、段头、序号、结构和尾部；已有目录里的日志缺失或损坏会拒绝启动，不补建、不截断。应和节点状态整套保存。
+
+Windows 的管理写入目前支持 `management.submit_op`、`members.add`、`members.remove` 和 `node.disconnect`。可用 `requests.get` 核对原请求，查询时重新检查权限。首次创建请求日志时若中断，已有目录缺失 `records.json` 会报 `REQUEST_JOURNAL_MISSING`。审计轮换期间若中断，缺少活动段 `audit.ndjson` 或段头损坏会报 `MANAGEMENT_AUDIT_MISSING` 或 `MANAGEMENT_AUDIT_CORRUPT`。这些情况都会阻止启动。保留现场，核对同一节点的完整状态和日志，从一致的副本恢复。不要清空目录、把暂存文件当成正式记录或重发结果未知的操作。
 
 记录不含参数、签名和凭证；通过准入的新 keyed 请求先持久化 `attempt`，再记已知 `succeeded`、`failed`、`cancelled` 或 `unknown`，审计终态先于请求日志 outcome。`succeeded` 不等同结果送达或物化，只有 `cancelled` 证明没有交给 owner；缺终态不能断言未执行。`audit.list {cursor?,limit?,after_seq?}` 需全网 `DELEGATE_ADMIN`，只读本机最近持久化的 4096 条内存摘要。`after_seq` 是排他下界的规范十进制字符串；早于窗口返回 `CURSOR_EXPIRED`，关闭审计返回 `UNSUPPORTED`，审计不可读不以空窗口冒充正常。
 

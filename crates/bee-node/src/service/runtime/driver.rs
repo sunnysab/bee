@@ -30,6 +30,7 @@ pub(super) struct Platform<'a> {
 }
 #[cfg(windows)]
 pub(super) struct Platform<'a> {
+    pub(super) rpc: &'a mut crate::service::mgmt_api::Dispatcher,
     pub(super) service_stop: Option<oneshot::Receiver<()>>,
     pub(super) console_stop: Option<oneshot::Receiver<()>>,
     pub(super) service_ready: Option<Box<dyn FnOnce()>>,
@@ -350,9 +351,8 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
         stopped_event,
     } = platform;
     #[cfg(windows)]
-    let mut rpc = crate::service::mgmt_api::Dispatcher::new(statistics_mode)?;
-    #[cfg(windows)]
     let Platform {
+        rpc,
         mut service_stop,
         mut console_stop,
         mut service_ready,
@@ -683,6 +683,10 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
                     host: host.as_ref(),
                 };
                 rpc.tick(node, wall, now, view.route_version(node)).await;
+                let mut context = crate::service::mgmt_api::Context { node, wall, now, view };
+                if let Some(never) = rpc.poll_journal(&mut context).await {
+                    match never {}
+                }
             }
             #[cfg(windows)]
             if let Some(host) = host.as_mut() {
@@ -1042,6 +1046,8 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
         node.withdraw_address_forwarding();
     }
     rpc.cancel_waiters();
+    #[cfg(windows)]
+    rpc.shutdown_journal().await;
     #[cfg(target_os = "linux")]
     let reload_cleanup = {
         inputs.stop_accepting();

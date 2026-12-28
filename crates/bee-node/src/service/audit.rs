@@ -67,22 +67,28 @@ impl<'de> Deserialize<'de> for LogMethod {
         Self::parse(&name).ok_or_else(|| serde::de::Error::custom("unknown audit method"))
     }
 }
+#[cfg(windows)]
+use bee_local_config::ProtectedDir;
 use std::{
     collections::{BTreeMap, VecDeque},
-    ffi::{CString, OsStr},
-    fs::{self, File, OpenOptions},
+    ffi::OsStr,
+    fs::File,
     io::{Read, Seek, SeekFrom, Write},
+    path::Path,
+};
+#[cfg(target_os = "linux")]
+use std::{
+    ffi::CString,
+    fs::{self, OpenOptions},
     os::{
         fd::AsRawFd,
-        unix::{
-            ffi::OsStrExt,
-            fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-        },
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     },
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
 const FILE: &str = "audit.ndjson";
+#[cfg(target_os = "linux")]
 const LOCK: &str = "lock";
 const MAX_FILE: u64 = 16 * 1024 * 1024;
 pub(super) const MAX_SEGMENTS: usize = 8;
@@ -91,6 +97,7 @@ const MAX_LINE: usize = 512;
 const RETAINED: usize = crate::management_rpc::AUDIT_WINDOW_LIMIT;
 
 const UNSAFE: Error = Error::Invalid("UNSAFE_MANAGEMENT_AUDIT");
+#[cfg(target_os = "linux")]
 const LOCKED: Error = Error::Invalid("MANAGEMENT_AUDIT_LOCKED");
 const CORRUPT: Error = Error::Invalid("MANAGEMENT_AUDIT_CORRUPT");
 const INVALID: Error = Error::Invalid("MANAGEMENT_AUDIT_INVALID");
@@ -181,6 +188,9 @@ pub(super) struct Audit {
     file: File,
     /// 保持锁文件描述符存活，实例销毁时内核释放锁。
     _lock: File,
+    #[cfg(windows)]
+    dir: ProtectedDir,
+    #[cfg(target_os = "linux")]
     dir: File,
     network: [u8; 6],
     node: [u8; 32],
@@ -207,81 +217,103 @@ impl Audit {
         node: [u8; 32],
         rotate_segments: Option<usize>,
     ) -> Result<Self> {
-        let name = directory_name.as_bytes();
+        let name = directory_name.as_encoded_bytes();
         if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') || name.contains(&0) {
             return Err(INVALID);
         }
         if rotate_segments.is_some_and(|cap| !(2..=MAX_SEGMENTS).contains(&cap)) {
             return Err(INVALID);
         }
-        let parent = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-            .open(parent)?;
-        let metadata = parent.metadata()?;
-        if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o077 != 0 {
-            return Err(UNSAFE);
-        }
-        let directory = PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd())).join(directory_name);
-        let created_directory = match fs::DirBuilder::new().mode(0o700).create(&directory) {
-            Ok(()) => {
-                parent.sync_all()?;
-                true
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
-            Err(error) => return Err(error.into()),
-        };
-        let dir = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-            .open(&directory)?;
-        if !valid_dir(&dir.metadata()?) {
-            return Err(UNSAFE);
-        }
-        let path = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-            .open(path.join(LOCK))?;
-        if !valid_file(&lock.metadata()?) {
-            return Err(UNSAFE);
-        }
-        lock.try_lock().map_err(|_| LOCKED)?;
-
-        let target = path.join(FILE);
-        let (mut file, created) = if created_directory {
-            match OpenOptions::new()
+        #[cfg(target_os = "linux")]
+        let (dir, path, lock, mut file, created) = {
+            let parent = OpenOptions::new()
                 .read(true)
-                .append(true)
-                .create_new(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+                .open(parent)?;
+            let metadata = parent.metadata()?;
+            if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o077 != 0 {
+                return Err(UNSAFE);
+            }
+            let directory = PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd())).join(directory_name);
+            let created_directory = match fs::DirBuilder::new().mode(0o700).create(&directory) {
+                Ok(()) => {
+                    parent.sync_all()?;
+                    true
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+                Err(error) => return Err(error.into()),
+            };
+            let dir = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+                .open(&directory)?;
+            if !valid_dir(&dir.metadata()?) {
+                return Err(UNSAFE);
+            }
+            let path = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+            let lock = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
                 .mode(0o600)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-                .open(&target)
-            {
-                Ok(file) => (file, true),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    return Err(UNSAFE);
-                }
-                Err(error) => return Err(error.into()),
+                .open(path.join(LOCK))?;
+            if !valid_file(&lock.metadata()?) {
+                return Err(UNSAFE);
             }
-        } else {
-            match OpenOptions::new()
-                .read(true)
-                .append(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-                .open(&target)
-            {
-                Ok(file) => (file, false),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return Err(MISSING);
+            lock.try_lock().map_err(|_| LOCKED)?;
+
+            let target = path.join(FILE);
+            let (file, created) = if created_directory {
+                match OpenOptions::new()
+                    .read(true)
+                    .append(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+                    .open(&target)
+                {
+                    Ok(file) => (file, true),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        return Err(UNSAFE);
+                    }
+                    Err(error) => return Err(error.into()),
                 }
-                Err(error) => return Err(error.into()),
-            }
+            } else {
+                match OpenOptions::new()
+                    .read(true)
+                    .append(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+                    .open(&target)
+                {
+                    Ok(file) => (file, false),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(MISSING);
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            };
+            (dir, path, lock, file, created)
+        };
+        #[cfg(windows)]
+        let (dir, lock, mut file, created) = {
+            let (dir, created) = ProtectedDir::open(parent)?.child(directory_name)?;
+            let lock = super::lock_private(&dir, "MANAGEMENT_AUDIT_LOCKED")?;
+            let file = if created {
+                dir.create_staging_file(FILE.as_ref())?
+            } else {
+                dir.open_for_rename(FILE.as_ref()).map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::NotFound {
+                        MISSING
+                    } else {
+                        error.into()
+                    }
+                })?
+            };
+            (dir, lock, file, created)
         };
         let metadata = file.metadata()?;
+        #[cfg(target_os = "linux")]
         if !valid_file(&metadata) {
             return Err(UNSAFE);
         }
@@ -310,10 +342,21 @@ impl Audit {
         }
         // 所有 audit.* 名称均属于审计日志，拒绝多余、非规范或游离的段。
         let mut found = [false; MAX_SEGMENTS];
-        for entry in fs::read_dir(&path)? {
-            let name = entry?.file_name();
-            let bytes = name.as_bytes();
-            if !bytes.starts_with(b"audit.") || bytes == FILE.as_bytes() {
+        #[cfg(target_os = "linux")]
+        let names = fs::read_dir(&path)?.map(|entry| entry.map(|item| item.file_name()));
+        #[cfg(windows)]
+        let names = dir.entries()?;
+        for name in names {
+            let name = name?;
+
+            let bytes = name.as_encoded_bytes();
+            #[cfg(target_os = "linux")]
+            let reserved = bytes.starts_with(b"audit.");
+            #[cfg(windows)]
+            let reserved = bytes
+                .get(..6)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"audit."));
+            if !reserved || bytes == FILE.as_bytes() {
                 continue;
             }
             let index = (1..segment)
@@ -343,13 +386,17 @@ impl Audit {
         };
         if created {
             audit.write_context()?;
+            #[cfg(target_os = "linux")]
             audit.dir.sync_all()?;
         } else {
             for index in 1..segment {
+                #[cfg(target_os = "linux")]
                 let mut history = OpenOptions::new()
                     .read(true)
                     .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
                     .open(path.join(segment_name(index)))?;
+                #[cfg(windows)]
+                let mut history = audit.dir.open_file(segment_name(index).as_ref(), false)?;
                 audit.load_file(&mut history, index)?;
             }
             let mut active = audit.file.try_clone()?;
@@ -393,6 +440,7 @@ impl Audit {
         if line.len() > MAX_LINE {
             return Err(INVALID);
         }
+        #[cfg(target_os = "linux")]
         let length = match (self.file.metadata(), self.dir.metadata()) {
             (Ok(metadata), Ok(directory)) if valid_file(&metadata) && valid_dir(&directory) => {
                 let path = format!("/proc/self/fd/{}/{}", self.dir.as_raw_fd(), FILE);
@@ -409,6 +457,18 @@ impl Audit {
                 }
             }
             _ => {
+                self.failed = true;
+                return Err(UNAVAILABLE);
+            }
+        };
+        #[cfg(windows)]
+        let length = match self
+            .dir
+            .verify_file(FILE.as_ref(), &self.file)
+            .and_then(|()| self.file.metadata())
+        {
+            Ok(metadata) => metadata.len(),
+            Err(_) => {
                 self.failed = true;
                 return Err(UNAVAILABLE);
             }
@@ -432,6 +492,11 @@ impl Audit {
                 self.failed = true;
                 return Err(error);
             }
+        }
+        #[cfg(windows)]
+        if !matches!(self.file.seek(SeekFrom::End(0)), Ok(position) if position == self.written) {
+            self.failed = true;
+            return Err(UNAVAILABLE);
         }
         let result = self.file.write_all(&line).and_then(|()| self.file.sync_all());
         if let Err(error) = result {
@@ -495,23 +560,33 @@ impl Audit {
 
     fn rotate(&mut self) -> Result<()> {
         self.file.sync_all()?;
-        let source = CString::new(FILE).map_err(|_| CORRUPT)?;
-        let destination = CString::new(segment_name(self.segment)).map_err(|_| CORRUPT)?;
-        bee_platform::fs::rename_noreplace(self.dir.as_raw_fd(), &source, self.dir.as_raw_fd(), &destination)?;
-        self.dir.sync_all()?;
-        let path = PathBuf::from(format!("/proc/self/fd/{}/{}", self.dir.as_raw_fd(), FILE));
-        self.file = OpenOptions::new()
-            .read(true)
-            .append(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-            .open(path)?;
-        if !valid_file(&self.file.metadata()?) {
-            return Err(UNSAFE);
+        #[cfg(target_os = "linux")]
+        {
+            let source = CString::new(FILE).map_err(|_| CORRUPT)?;
+            let destination = CString::new(segment_name(self.segment)).map_err(|_| CORRUPT)?;
+            bee_platform::fs::rename_noreplace(self.dir.as_raw_fd(), &source, self.dir.as_raw_fd(), &destination)?;
+            self.dir.sync_all()?;
+            let path = PathBuf::from(format!("/proc/self/fd/{}/{}", self.dir.as_raw_fd(), FILE));
+            self.file = OpenOptions::new()
+                .read(true)
+                .append(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+                .open(path)?;
+            if !valid_file(&self.file.metadata()?) {
+                return Err(UNSAFE);
+            }
+        }
+        #[cfg(windows)]
+        {
+            self.dir.publish_file(&self.file, segment_name(self.segment).as_ref())?;
+            self.file.sync_all()?;
+            self.file = self.dir.create_staging_file(FILE.as_ref())?;
         }
         self.segment += 1;
         self.write_context()?;
+        #[cfg(target_os = "linux")]
         self.dir.sync_all()?;
         Ok(())
     }
@@ -519,6 +594,7 @@ impl Audit {
     /// 每次只保留一个文件的读取缓冲；关联表和查询窗口跨段共用。
     fn load_file(&mut self, file: &mut File, segment: usize) -> Result<()> {
         let metadata = file.metadata()?;
+        #[cfg(target_os = "linux")]
         if !valid_file(&metadata) {
             return Err(UNSAFE);
         }
@@ -532,7 +608,12 @@ impl Audit {
             return Err(CORRUPT);
         }
         let after = file.metadata()?;
+        #[cfg(target_os = "linux")]
         if !valid_file(&after) || after.len() != metadata.len() {
+            return Err(UNSAFE);
+        }
+        #[cfg(windows)]
+        if after.len() != metadata.len() {
             return Err(UNSAFE);
         }
         self.load(&bytes, segment)
@@ -622,6 +703,7 @@ fn segment_name(segment: usize) -> String {
     format!("audit.{segment:06}.ndjson")
 }
 
+#[cfg(target_os = "linux")]
 fn valid_file(metadata: &fs::Metadata) -> bool {
     metadata.is_file()
         && metadata.uid() == rustix::process::geteuid().as_raw()
@@ -629,6 +711,7 @@ fn valid_file(metadata: &fs::Metadata) -> bool {
         && metadata.nlink() == 1
 }
 
+#[cfg(target_os = "linux")]
 fn valid_dir(metadata: &fs::Metadata) -> bool {
     metadata.is_dir() && metadata.uid() == rustix::process::geteuid().as_raw() && metadata.mode() & 0o7777 == 0o700
 }

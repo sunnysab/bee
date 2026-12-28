@@ -249,7 +249,6 @@ impl Dispatcher {
         )
     }
 
-    #[cfg(target_os = "linux")]
     pub(super) fn audit_list(&self, params: Operation, admin: AdminAccess, _wall: u64, now: u64) -> Outcome {
         let Operation::AuditList(p) = params else {
             return Err(BAD);

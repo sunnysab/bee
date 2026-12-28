@@ -397,6 +397,51 @@ impl ProtectedDir {
         self.pinned.last().expect("root handle remains pinned")
     }
 
+    /// 在已固定的私有目录下打开或新建一个私有子目录，返回是否由本次创建。
+    pub fn child(mut self, name: &OsStr) -> io::Result<(Self, bool)> {
+        let (directory, created) = match open_component(self.parent(), name, true) {
+            Ok(directory) => (directory, false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let descriptor = creation_descriptor(&self.user)?;
+                (
+                    open_component_with(self.parent(), name, true, false, false, Some(&descriptor))?,
+                    true,
+                )
+            }
+            Err(error) => return Err(error),
+        };
+        check_object(&directory, &self.user, true, Scope::Private)?;
+        self.pinned.push(directory);
+        self.path.push(name);
+        Ok((self, created))
+    }
+
+    /// 仅枚举固定物理卷下的名称，读取内容仍须逐文件校验。
+    pub fn entries(&self) -> io::Result<impl Iterator<Item = io::Result<OsString>>> {
+        Ok(std::fs::read_dir(&self.path)?.map(|entry| entry.map(|item| item.file_name())))
+    }
+
+    /// 以独占写入和删除权限打开已有文件，供按句柄轮换或清理暂存文件。
+    pub fn open_for_rename(&self, name: &OsStr) -> io::Result<File> {
+        let file = open_component_with_delete(self.parent(), name, false, true, false, None, true)?;
+        check_object(&file, &self.user, false, Scope::Private)?;
+        Ok(file)
+    }
+
+    /// 追加前复核父目录和活动文件，不能向改名或替换后的对象写入。
+    pub fn verify_file(&self, name: &OsStr, file: &File) -> io::Result<()> {
+        check_object(self.parent(), &self.user, true, Scope::Private)?;
+        let named = open_component_with(self.parent(), name, false, false, true, None)?;
+        check_object(&named, &self.user, false, Scope::Private)?;
+        if file_id(&named)? != file_id(file)? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "protected file changed",
+            ));
+        }
+        Ok(())
+    }
+
     /// 打开目录内的私有常规文件；文件名只允许一个路径组件。
     pub fn open_file(&self, name: &OsStr, writable: bool) -> io::Result<File> {
         let file = open_component_with(self.parent(), name, false, writable, false, None)?;

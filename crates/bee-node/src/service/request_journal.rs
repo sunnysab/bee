@@ -1,5 +1,6 @@
 //! 本地管理请求的有界持久记录。
-use super::{mgmt_api::Unique, runtime};
+use super::mgmt_api::Unique;
+#[cfg(target_os = "linux")]
 use crate::fs::read_protected as protected;
 use crate::management_rpc::Method;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -9,19 +10,20 @@ use bee_control_protocol::{
 };
 use bee_core::RpcFailure;
 use bee_core::{Error, Result};
+#[cfg(windows)]
+use bee_local_config::ProtectedDir;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, fs::File, io::Write, path::Path, sync::Arc};
+#[cfg(target_os = "linux")]
 use std::{
-    collections::BTreeMap,
-    fs::{self, File, OpenOptions},
-    io::Write,
+    fs::{self, OpenOptions},
     os::{
         fd::AsRawFd,
         unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     },
-    path::{Path, PathBuf},
-    sync::Arc,
+    path::PathBuf,
 };
 
 const LIMIT: usize = 4096;
@@ -90,11 +92,14 @@ impl Stored {
                 }
                 Response::decode(bytes.as_slice()).map_err(|_| CORRUPT)?
             }
+            #[cfg(target_os = "linux")]
             Self::Legacy(value) => {
                 let mut value = value.clone();
                 value["id"] = Value::String("journal".into());
                 bee_control_json::response_from_value(Some(meta), &value).map_err(|_| CORRUPT)?
             }
+            #[cfg(windows)]
+            Self::Legacy(_) => return Err(CORRUPT),
         };
         response.outcome.ok_or(CORRUPT)
     }
@@ -212,7 +217,11 @@ fn valid_outcome(outcome: &Stored) -> bool {
 }
 
 pub(super) struct Journal {
+    #[cfg(windows)]
+    dir: ProtectedDir,
+    #[cfg(target_os = "linux")]
     dir: File,
+    #[cfg(target_os = "linux")]
     path: PathBuf,
     _lock: File,
     contents: Contents,
@@ -232,65 +241,109 @@ pub(super) fn identity(network: &[u8; 6], principal: &[u8; 32], method: &str, ke
         hash.update((part.len() as u64).to_be_bytes());
         hash.update(part);
     }
-    runtime::hex(&hash.finalize())
+    crate::management_rpc::hex(&hash.finalize())
 }
 
 impl Journal {
     pub fn open(parent: &Path, network: [u8; 6], owner: [u8; 32]) -> Result<Self> {
-        let parent = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(parent)?;
-        let metadata = parent.metadata()?;
-        if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o077 != 0 {
-            return Err(Error::Invalid("UNSAFE_REQUEST_JOURNAL"));
-        }
-        let directory = PathBuf::from(format!("/proc/self/fd/{}/management-requests", parent.as_raw_fd()));
-        match fs::DirBuilder::new().mode(0o700).create(&directory) {
-            Ok(()) => parent.sync_all()?,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
-        }
-        let dir = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&directory)?;
-        let metadata = dir.metadata()?;
-        if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o077 != 0 {
-            return Err(Error::Invalid("UNSAFE_REQUEST_JOURNAL"));
-        }
-        let path = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-            .open(path.join("lock"))?;
-        let metadata = lock.metadata()?;
-        if !metadata.is_file() || metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o077 != 0
-        {
-            return Err(Error::Invalid("UNSAFE_REQUEST_JOURNAL"));
-        }
-        lock.try_lock().map_err(|_| Error::Invalid("REQUEST_JOURNAL_LOCKED"))?;
-        let tmp = path.join("tmp");
-        match fs::symlink_metadata(&tmp) {
-            Ok(_) => {
-                protected(&tmp, MAX_FILE)?;
-                fs::remove_file(&tmp)?;
-                dir.sync_all()?;
+        #[cfg(target_os = "linux")]
+        let (dir, path, lock, existing) = {
+            let parent = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(parent)?;
+            let metadata = parent.metadata()?;
+            if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o077 != 0 {
+                return Err(Error::Invalid("UNSAFE_REQUEST_JOURNAL"));
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        let target = path.join("records.json");
-        let (contents, created) = match protected(&target, MAX_FILE) {
+            let directory = PathBuf::from(format!("/proc/self/fd/{}/management-requests", parent.as_raw_fd()));
+            match fs::DirBuilder::new().mode(0o700).create(&directory) {
+                Ok(()) => parent.sync_all()?,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.into()),
+            }
+            let dir = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&directory)?;
+            let metadata = dir.metadata()?;
+            if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o077 != 0 {
+                return Err(Error::Invalid("UNSAFE_REQUEST_JOURNAL"));
+            }
+            let path = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+            let lock = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+                .open(path.join("lock"))?;
+            let metadata = lock.metadata()?;
+            if !metadata.is_file()
+                || metadata.uid() != rustix::process::geteuid().as_raw()
+                || metadata.mode() & 0o077 != 0
+            {
+                return Err(Error::Invalid("UNSAFE_REQUEST_JOURNAL"));
+            }
+            lock.try_lock().map_err(|_| Error::Invalid("REQUEST_JOURNAL_LOCKED"))?;
+            let tmp = path.join("tmp");
+            match fs::symlink_metadata(&tmp) {
+                Ok(_) => {
+                    protected(&tmp, MAX_FILE)?;
+                    fs::remove_file(&tmp)?;
+                    dir.sync_all()?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            let target = path.join("records.json");
+            let existing = protected(&target, MAX_FILE);
+            (dir, path, lock, existing)
+        };
+        #[cfg(windows)]
+        let (dir, lock, existing) = {
+            use std::io::Read;
+            let (dir, created) = ProtectedDir::open(parent)?.child("management-requests".as_ref())?;
+            let lock = super::lock_private(&dir, "REQUEST_JOURNAL_LOCKED")?;
+            // 已有目录丢失正式记录时不能从空日志重新开始。临时文件从未发布，不代表已提交的 intent。
+            let existing = if created {
+                Err(Error::Io(std::io::ErrorKind::NotFound.into()))
+            } else {
+                let file = dir.open_file("records.json".as_ref(), false).map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::NotFound {
+                        Error::Invalid("REQUEST_JOURNAL_MISSING")
+                    } else {
+                        error.into()
+                    }
+                })?;
+                let len = file.metadata()?.len();
+                if len > MAX_FILE as u64 {
+                    return Err(CORRUPT);
+                }
+                let mut bytes = Vec::with_capacity(len as usize);
+                file.take(MAX_FILE as u64 + 1).read_to_end(&mut bytes)?;
+                if bytes.len() as u64 != len {
+                    return Err(CORRUPT);
+                }
+                Ok(bytes)
+            };
+            (dir, lock, existing)
+        };
+        let (contents, created) = match existing {
             Ok(bytes) => {
                 let contents: Contents = serde_json::from_slice(&bytes).map_err(|_| CORRUPT)?;
                 if contents.version != 1
                     || contents.network != network
                     || contents.owner != owner
                     || contents.records.len() > LIMIT
+                {
+                    return Err(CORRUPT);
+                }
+                #[cfg(windows)]
+                if contents
+                    .records
+                    .values()
+                    .any(|r| !r.protobuf || matches!(r.outcome, Some(Stored::Legacy(_))))
                 {
                     return Err(CORRUPT);
                 }
@@ -320,12 +373,22 @@ impl Journal {
         };
         let mut journal = Self {
             dir,
+            #[cfg(target_os = "linux")]
             path,
             _lock: lock,
             contents,
             initialized: !created,
             poisoned: false,
         };
+        #[cfg(windows)]
+        if !created {
+            match journal.dir.open_for_rename("tmp".as_ref()) {
+                Ok(file) if file.metadata()?.len() <= MAX_FILE as u64 => ProtectedDir::discard(&file)?,
+                Ok(_) => return Err(CORRUPT),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error.into()),
+            }
+        }
         if created {
             journal.persist()?;
         }
@@ -435,27 +498,40 @@ impl Journal {
         if bytes.len() > MAX_FILE {
             return Err(CORRUPT);
         }
-        let temporary = self.path.join("tmp");
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&temporary)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        match fs::symlink_metadata(self.path.join("records.json")) {
-            Ok(metadata)
-                if self.initialized
-                    && metadata.is_file()
-                    && metadata.uid() == rustix::process::geteuid().as_raw()
-                    && metadata.mode() & 0o077 == 0 => {}
-            Err(error) if !self.initialized && error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-            Ok(_) => return Err(Error::Invalid("UNSAFE_REQUEST_JOURNAL")),
+        #[cfg(target_os = "linux")]
+        {
+            let temporary = self.path.join("tmp");
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&temporary)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            match fs::symlink_metadata(self.path.join("records.json")) {
+                Ok(metadata)
+                    if self.initialized
+                        && metadata.is_file()
+                        && metadata.uid() == rustix::process::geteuid().as_raw()
+                        && metadata.mode() & 0o077 == 0 => {}
+                Err(error) if !self.initialized && error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+                Ok(_) => return Err(Error::Invalid("UNSAFE_REQUEST_JOURNAL")),
+            }
+            fs::rename(&temporary, self.path.join("records.json"))?;
+            self.dir.sync_all()?;
         }
-        fs::rename(&temporary, self.path.join("records.json"))?;
-        self.dir.sync_all()?;
+        #[cfg(windows)]
+        {
+            let mut file = self.dir.create_file("tmp".as_ref())?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            self.dir.verify_file("tmp".as_ref(), &file)?;
+            drop(file);
+            self.dir
+                .publish("tmp".as_ref(), "records.json".as_ref(), self.initialized)?;
+        }
         self.initialized = true;
         self.poisoned = false;
         Ok(())

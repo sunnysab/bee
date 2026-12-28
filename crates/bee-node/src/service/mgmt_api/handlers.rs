@@ -323,7 +323,6 @@ impl Dispatcher {
                 authorized(node)?,
                 principal_id(&admin.ok_or(DENIED)?.public).0,
             ),
-            #[cfg(target_os = "linux")]
             Method::NodeDisconnect => {
                 let peer = target.peer(&params)?;
                 if peer == node.id() {
@@ -451,13 +450,12 @@ impl Dispatcher {
                     expires_at: wall.saturating_add(TOKEN_MS / 1000),
                 })?))
             }
-            #[cfg(target_os = "linux")]
             Method::ManagementSubmitOp | Method::MembersAdd | Method::MembersRemove => {
                 let (op, prepare_token) = parse_submit(method, params)?;
                 let state = authorized(node)?;
                 let id = op.id()?;
                 if state.has_op(&id) {
-                    let status = op_status(node, &id, node.kernel_route_version())?;
+                    let status = op_status(context.node, &id, context.route_version())?;
                     let submission = proto::Submission { kind: Some(proto::submission::Kind::Status(status)) };
                     return Ok(match method {
                         Method::ManagementSubmitOp => Reply::ManagementSubmitOp(submission),
@@ -642,7 +640,6 @@ impl Dispatcher {
             Method::ServicesList | Method::ServicesCandidates => {
                 self.service_list(method, params, admin.ok_or(DENIED)?, context)
             }
-            #[cfg(target_os = "linux")]
             Method::AuditList => self.audit_list(params, admin.ok_or(DENIED)?, wall, now),
             Method::GuestAddressStatus => {
                 self.guest_address_status(params, admin.ok_or(DENIED)?, context)
