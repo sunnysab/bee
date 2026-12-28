@@ -7,6 +7,8 @@ use std::{future::Future, io};
 use tokio::time::{Instant, timeout_at};
 
 pub(super) trait Stream: Sync {
+    #[cfg(unix)]
+    fn reply_closed(&self) -> bool;
     fn readable(&self) -> impl Future<Output = io::Result<()>> + Send;
     fn writable(&self) -> impl Future<Output = io::Result<()>> + Send;
     fn try_read(&self, buffer: &mut [u8]) -> io::Result<usize>;
@@ -14,6 +16,10 @@ pub(super) trait Stream: Sync {
 }
 
 impl<T: Stream> Stream for &T {
+    #[cfg(unix)]
+    fn reply_closed(&self) -> bool {
+        T::reply_closed(*self)
+    }
     fn readable(&self) -> impl Future<Output = io::Result<()>> + Send {
         (*self).readable()
     }
@@ -31,6 +37,16 @@ impl<T: Stream> Stream for &T {
 macro_rules! stream {
     ($ty:ty) => {
         impl Stream for $ty {
+            #[cfg(unix)]
+            fn reply_closed(&self) -> bool {
+                use rustix::event::{PollFd, PollFlags, Timespec, poll};
+                let mut fds = [PollFd::new(self, PollFlags::empty())];
+                let timeout = Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                };
+                poll(&mut fds, Some(&timeout)) == Ok(1) && fds[0].revents().contains(PollFlags::HUP)
+            }
             async fn readable(&self) -> io::Result<()> {
                 <$ty>::readable(self).await
             }

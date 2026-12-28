@@ -604,6 +604,7 @@ pub(super) fn failure(id: String, failure: Error) -> Response {
         } => RpcFailure::RejoinPublishUncertain,
         Error::OutcomeUnknown { .. } => RpcFailure::ResultUnknown,
         Error::Io(source) => {
+            #[cfg(target_os = "linux")]
             if let Some(diagnostic) = source
                 .get_ref()
                 .and_then(|cause| cause.downcast_ref::<super::super::member_config::MemberDiagnostic>())

@@ -1,5 +1,6 @@
 use super::*;
 
+#[cfg(target_os = "linux")]
 fn local_settings(node: &Node, changed: Option<bool>) -> proto::PeeringMaterialAccepted {
     let save_error = node.save_peering_settings();
     proto::PeeringMaterialAccepted {
@@ -28,6 +29,7 @@ fn parse_submit(method: Method, params: Operation) -> Result<(Op, Option<String>
     }
 }
 
+#[cfg(target_os = "linux")]
 fn config_table<const N: usize>(entries: [(&str, ConfigValue); N]) -> ConfigValue {
     ConfigValue::Table(
         entries
@@ -37,12 +39,14 @@ fn config_table<const N: usize>(entries: [(&str, ConfigValue); N]) -> ConfigValu
     )
 }
 
+#[cfg(target_os = "linux")]
 fn config_patch(field: &str, value: ConfigValue) -> ConfigPatch {
     let mut fields = BTreeMap::new();
     fields.insert(field.to_owned(), value);
     ConfigPatch::new(fields)
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn connectivity_patch(method: Method, params: Operation, reload: &Reload) -> Result<(u64, ConfigPatch)> {
     let (field, value, base) = match method {
         Method::ConnectivityMappingSet => {
@@ -135,24 +139,40 @@ impl Dispatcher {
         context: &mut Context<'_>,
     ) -> Outcome {
         let (wall, now) = (context.wall, context.now);
+        #[cfg(target_os = "linux")]
         let running = &context.running;
         let node = &mut *context.node;
         match method {
             Method::NodeStatus => {
                 let Operation::NodeStatus(p) = &params else { return Err(BAD) };
                 let (target,service) = super::super::first_packet::parse_target(p).ok_or(BAD)?;
+                #[cfg(target_os = "linux")]
                 let view = super::super::local_protocol::Context {
                     wall, now, bridge: context.bridge, startup_ready: running.startup_ready,
                     mode: if running.host_io { runtime::Mode::Host } else { runtime::Mode::Userspace },
                 };
+                #[cfg(windows)]
+                let view = &context.view;
                 let mut status = view.node_status(node, target)?;
                 status.target = target.map(|ip| {
                     let source = if ip.is_ipv4() { status.node.ipv4.map(Into::into) } else { status.node.ipv6.map(Into::into) };
-                    context.bridge.target_status(node, ip, service, source, wall, now)
+                    #[cfg(target_os = "linux")]
+                    { context.bridge.target_status(node, ip, service, source, wall, now) }
+                    #[cfg(windows)]
+                    {
+                        let mut result = super::super::first_packet::target_status(
+                            node, ip, service, source, wall, now, |_, addresses, ip| addresses.get(&ip).copied(),
+                        );
+                        if let Some(host) = view.host {
+                            host.target_queues(ip, service, &mut result);
+                        }
+                        result
+                    }
                 });
                 Ok(Reply::NodeStatus(wire(status)?))
             }
             Method::NodeStop => Err(BAD),
+            #[cfg(target_os = "linux")]
             Method::NodeBenchStart => {
                 let Operation::NodeBenchStart(p) = params else { return Err(BAD) };
                 let target = p.target.ok_or(BAD)?;
@@ -178,6 +198,7 @@ impl Dispatcher {
                     state: BenchStartState::Started,
                 })?))
             }
+            #[cfg(target_os = "linux")]
             Method::NodeBenchStatus => {
                 let Operation::NodeBenchStatus(p) = params else { return Err(BAD) };
                 let id = u32::from_be_bytes(wire(p.run_id.ok_or(BAD)?)?);
@@ -187,6 +208,7 @@ impl Dispatcher {
                 let view = node.bench_status(id)?;
                 Ok(Reply::NodeBenchStatus(wire(view.status)?))
             }
+            #[cfg(target_os = "linux")]
             Method::PeeringInstallAccessCredential => {
                 let Operation::PeeringInstallAccessCredential(p) = params else { return Err(BAD) };
                 let bytes = p.credential.ok_or(BAD)?;
@@ -201,6 +223,7 @@ impl Dispatcher {
                     accepted: Some(true), changed: None, ..Default::default()
                 }))
             }
+            #[cfg(target_os = "linux")]
             Method::PeeringInstallIssuerDelegation => {
                 let Operation::PeeringInstallIssuerDelegation(p) = params else { return Err(BAD) };
                 let bytes = p.delegation.ok_or(BAD)?;
@@ -209,6 +232,7 @@ impl Dispatcher {
                     accepted: Some(true), changed: None, ..Default::default()
                 }))
             }
+            #[cfg(target_os = "linux")]
             Method::PeeringSetBootstrapEndpoint => {
                 let Operation::PeeringSetBootstrapEndpoint(p) = params else { return Err(BAD) };
                 let relation = bee_core::peering::authorization::PeeringRelationId::from_bytes(
@@ -219,6 +243,7 @@ impl Dispatcher {
                 node.apply_set_bootstrap_endpoint(relation, socket, endpoint, wall)?;
                 Ok(Reply::PeeringSetBootstrapEndpoint(local_settings(node, None)))
             }
+            #[cfg(target_os = "linux")]
             Method::PeeringSetRendezvousEndpoint => {
                 let Operation::PeeringSetRendezvousEndpoint(p) = params else { return Err(BAD) };
                 let relation = bee_core::peering::authorization::PeeringRelationId::from_bytes(
@@ -232,6 +257,7 @@ impl Dispatcher {
                     accepted: Some(true), changed: None, ..Default::default()
                 }))
             }
+            #[cfg(target_os = "linux")]
             Method::PeeringRemoveBootstrapEndpoint => {
                 let Operation::PeeringRemoveBootstrapEndpoint(p) = params else { return Err(BAD) };
                 let relation = bee_core::peering::authorization::PeeringRelationId::from_bytes(
@@ -242,6 +268,7 @@ impl Dispatcher {
                 let changed = node.apply_remove_bootstrap_endpoint(relation, socket, endpoint, wall)?;
                 Ok(Reply::PeeringRemoveBootstrapEndpoint(local_settings(node, Some(changed))))
             }
+            #[cfg(target_os = "linux")]
             Method::PeeringSetDht => {
                 let Operation::PeeringSetDht(p) = params else { return Err(BAD) };
                 let relation = bee_core::peering::authorization::PeeringRelationId::from_bytes(
@@ -264,6 +291,7 @@ impl Dispatcher {
                 )?;
                 Ok(Reply::PeeringSetDht(local_settings(node, Some(changed))))
             }
+            #[cfg(target_os = "linux")]
             Method::PeeringInstallRevocation => {
                 let Operation::PeeringInstallRevocation(p) = params else { return Err(BAD) };
                 let bytes = p.revocation.ok_or(BAD)?;
@@ -284,14 +312,18 @@ impl Dispatcher {
                     accepted: Some(true), changed: Some(changed), ..Default::default()
                 }))
             }
+            #[cfg(target_os = "linux")]
             Method::TicketsInspect => admin_artifacts::inspect(params, node, wall),
+            #[cfg(target_os = "linux")]
             Method::TicketsAdmit => admin_artifacts::admit(params, node, wall, now),
+            #[cfg(target_os = "linux")]
             Method::RejoinPrepare => self.rejoin.prepare(
                 params,
                 node,
                 authorized(node)?,
                 principal_id(&admin.ok_or(DENIED)?.public).0,
             ),
+            #[cfg(target_os = "linux")]
             Method::NodeDisconnect => {
                 let peer = target.peer(&params)?;
                 if peer == node.id() {
@@ -306,6 +338,7 @@ impl Dispatcher {
             Method::ConnectivityStatus => {
                 Ok(Reply::ConnectivityStatus(wire(connectivity::status(node, now))?))
             }
+            #[cfg(target_os = "linux")]
             Method::ConnectivityStun => {
                 let Operation::ConnectivityStun(p) = params else { return Err(BAD) };
                 let socket = usize::try_from(p.socket.ok_or(BAD)?).map_err(|_| BAD)?;
@@ -317,6 +350,7 @@ impl Dispatcher {
                     server,
                 })?))
             }
+            #[cfg(target_os = "linux")]
             Method::ConnectivityDhtSecretRotate => {
                 let Operation::ConnectivityDhtSecretRotate(p) = params else { return Err(BAD) };
                 let overlap = p.overlap_ms.unwrap_or(0);
@@ -336,11 +370,13 @@ impl Dispatcher {
                     Err(Error::Rpc(RpcFailure::Unsupported))
                 }
             }
+            #[cfg(target_os = "linux")]
             Method::ConfigGet => {
                 let mut snapshot = self.reload.as_ref().ok_or(INTERNAL)?.get();
                 snapshot.head = node.management_state().map(head_ref);
                 Ok(Reply::ConfigGet(wire(snapshot)?))
             }
+            #[cfg(target_os = "linux")]
             Method::ConfigValidate => {
                 let Operation::ConfigValidate(request) = params else { return Err(BAD) };
                 let patch: ConfigPatch = wire(request.patch.ok_or(BAD)?)?;
@@ -348,6 +384,7 @@ impl Dispatcher {
                     .validate(request.base_generation.ok_or(BAD)?, &patch, node, wall, now)?;
                 Ok(Reply::ConfigValidate(wire(result)?))
             }
+            #[cfg(target_os = "linux")]
             Method::ConfigReloadStatus => {
                 let Operation::ConfigReloadStatus(p) = params else { return Err(BAD) };
                 let result = self.reload.as_ref().ok_or(INTERNAL)?.status(&p.reload_id.ok_or(BAD)?)?;
@@ -397,7 +434,7 @@ impl Dispatcher {
             Method::ManagementOpStatus => {
                 let Operation::ManagementOpStatus(p) = params else { return Err(BAD) };
                 let id: OpId = wire(p.op_id.ok_or(BAD)?)?;
-                Ok(Reply::ManagementOpStatus(op_status(node, &id)?))
+                Ok(Reply::ManagementOpStatus(op_status(context.node, &id, context.route_version())?))
             }
             Method::ManagementPrepareOp => {
                 let Operation::ManagementPrepareOp(p) = params else { return Err(BAD) };
@@ -414,12 +451,13 @@ impl Dispatcher {
                     expires_at: wall.saturating_add(TOKEN_MS / 1000),
                 })?))
             }
+            #[cfg(target_os = "linux")]
             Method::ManagementSubmitOp | Method::MembersAdd | Method::MembersRemove => {
                 let (op, prepare_token) = parse_submit(method, params)?;
                 let state = authorized(node)?;
                 let id = op.id()?;
                 if state.has_op(&id) {
-                    let status = op_status(node, &id)?;
+                    let status = op_status(node, &id, node.kernel_route_version())?;
                     let submission = proto::Submission { kind: Some(proto::submission::Kind::Status(status)) };
                     return Ok(match method {
                         Method::ManagementSubmitOp => Reply::ManagementSubmitOp(submission),
@@ -502,6 +540,7 @@ impl Dispatcher {
                 })?))
             }
             // 两个只读运行状态：只读本机当前运行表与既有租约索引。
+            #[cfg(target_os = "linux")]
             Method::ProxyStatus => {
                 let service = target.resource(&params, "service")?;
                 if let Some(view) = running.proxy(&service) {
@@ -524,6 +563,7 @@ impl Dispatcher {
                     backends: None,
                 })?))
             }
+            #[cfg(target_os = "linux")]
             Method::ExposureStatus => {
                 let id = target.resource(&params, "exposure")?;
                 let service = exposure_service(&id, node, running, wall)?;
@@ -542,6 +582,7 @@ impl Dispatcher {
             }
             // Exposure 启停只改本机运行表。启动沿用授权时同一映射：plan、来源、期限和原生
             // permit 都由既有 owner 路径给出，plan 解析出的服务与授权范围不同即拒绝。
+            #[cfg(target_os = "linux")]
             Method::ExposureStart => {
                 let id = target.resource(&params, "exposure")?;
                 let service = exposure_service(&id, node, &context.running, wall)?;
@@ -554,6 +595,7 @@ impl Dispatcher {
                 })?))
             }
             // 已知但不在运行表时原位返回同一结果；未知仍由第一道授权按既有状态语义拒绝。
+            #[cfg(target_os = "linux")]
             Method::ExposureStop => {
                 let id = target.resource(&params, "exposure")?;
                 context.running.stop_exposure(id);
@@ -563,6 +605,7 @@ impl Dispatcher {
                 })?))
             }
             // 本机代理启停只改运行表：监听地址与 backend 全由既有 plan 派生，不接受自报。
+            #[cfg(target_os = "linux")]
             Method::ProxyStart => {
                 let service = target.resource(&params, "service")?;
                 let Operation::ProxyStart(p) = &params else { return Err(BAD) };
@@ -577,6 +620,7 @@ impl Dispatcher {
                 })?))
             }
             // 已授权但当前不在运行表时同样报告 `stopped`：不以未命中运行表拒绝。
+            #[cfg(target_os = "linux")]
             Method::ProxyStop => {
                 let service = target.resource(&params, "service")?;
                 let _ = context.running.stop_proxy(service);
@@ -586,6 +630,7 @@ impl Dispatcher {
                     listen: None,
                 })?))
             }
+            #[cfg(target_os = "linux")]
             Method::ServicesDefinitionTemplate => {
                 Ok(Reply::ServicesDefinitionTemplate(wire(ServiceDefinitionTemplate {
                     network: node.trust.network,
@@ -593,13 +638,16 @@ impl Dispatcher {
                     usage: "service = first 16 bytes of BLAKE3(\"mesh-service-id-v1\\0\" || network || member_public || namespace)".to_owned(),
                 })?))
             }
+            #[cfg(target_os = "linux")]
             Method::ServicesList | Method::ServicesCandidates => {
                 self.service_list(method, params, admin.ok_or(DENIED)?, context)
             }
+            #[cfg(target_os = "linux")]
             Method::AuditList => self.audit_list(params, admin.ok_or(DENIED)?, wall, now),
             Method::GuestAddressStatus => {
                 self.guest_address_status(params, admin.ok_or(DENIED)?, context)
             }
+            #[cfg(target_os = "linux")]
             Method::GuestAllocateAddress => {
                 let Operation::GuestAllocateAddress(p) = params else {
                     return Err(BAD);
@@ -661,9 +709,12 @@ impl Dispatcher {
             | Method::TicketsIssue
             | Method::TicketsRevoke
             | Method::RejoinImport => Err(Error::Rpc(RpcFailure::Unsupported)),
+            #[cfg(windows)]
+            _ => Err(Error::Rpc(RpcFailure::Unsupported)),
         }
     }
 }
+#[cfg(target_os = "linux")]
 fn service_definition(dto: ServiceDefinitionPut, node: &Node) -> Result<(registry::Definition, u64)> {
     let service = registry::service_id(node.trust.network, &node.identity.public(), &dto.definition.namespace.0);
     if dto.definition.service.is_some_and(|provided| provided.0 != service) {
@@ -672,6 +723,7 @@ fn service_definition(dto: ServiceDefinitionPut, node: &Node) -> Result<(registr
     Ok(dto.definition.into_parts(service))
 }
 
+#[cfg(target_os = "linux")]
 fn service_scope(method: Method, params: &Operation, node: &Node, wall: u64, recorded: bool) -> Result<Scope> {
     // 服务存储必须可用；管理账号的授权不替代本机成员的签名权限。
     node.service_store_healthy()?;
@@ -718,6 +770,7 @@ fn service_scope(method: Method, params: &Operation, node: &Node, wall: u64, rec
 ///
 /// 回读已持久结果时仍经过本函数与当前授权；晚期声明不因回读重新变成新请求，也不能因回读
 /// 获得超出当前授权的权限。
+#[cfg(target_os = "linux")]
 fn exposure_lease(params: &Operation, node: &Node, wall: u64, recorded: bool) -> Result<(Lease, u64)> {
     node.service_store_healthy()?;
     let Operation::ExposureLease(p) = params else {
@@ -734,6 +787,7 @@ fn exposure_lease(params: &Operation, node: &Node, wall: u64, recorded: bool) ->
 }
 
 /// 本机代理启动时监听已被占用属于状态冲突；其余已知拒绝在产生点已是强类型错误。
+#[cfg(target_os = "linux")]
 pub(super) fn proxy_failure(err: Error) -> Error {
     match err {
         Error::Io(error) if error.kind() == std::io::ErrorKind::AddrInUse => Error::Rpc(RpcFailure::Conflict),
@@ -746,6 +800,7 @@ pub(super) fn proxy_failure(err: Error) -> Error {
 /// 运行项来自已经通过 `exposure_plan` 校验的 plan；未运行时只读接收或恢复时已验签的索引，
 /// 不重新验签、不推进时钟。缺失、过期和歧义都与无权一致，绝不改写成别的服务；
 /// 只有事实存储本身的读取失败保留为不可用。
+#[cfg(target_os = "linux")]
 fn exposure_service(id: &[u8; 16], node: &Node, running: &runtime::Running<'_>, wall: u64) -> Result<[u8; 16]> {
     match running.exposure_service(id) {
         Some(service) => Ok(service),
@@ -753,6 +808,7 @@ fn exposure_service(id: &[u8; 16], node: &Node, running: &runtime::Running<'_>, 
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn submit_object(method: Method, params: Operation, context: &mut Context<'_>) -> Result<[u8; 32]> {
     let (wall, now) = (context.wall, context.now);
     match method {
@@ -807,7 +863,7 @@ pub(super) fn authorize(
     node: &Node,
     wall: u64,
     recorded: bool,
-    running: Option<&runtime::Running<'_>>,
+    #[cfg(target_os = "linux")] running: Option<&runtime::Running<'_>>,
 ) -> Result<()> {
     let (params, target) = input;
     let Some(admin) = admin else {
@@ -822,11 +878,13 @@ pub(super) fn authorize(
     if admin.network != node.trust.network {
         return Err(DENIED);
     }
+    #[cfg(target_os = "linux")]
     if method == Method::NodeStop && !admin.local_operator {
         return Err(DENIED);
     }
     let state = match authorized(node) {
         Ok(state) => state,
+        #[cfg(target_os = "linux")]
         Err(_) if method == Method::NodeStop && admin.local_operator => return Ok(()),
         // 写盘期间只用已提交的权限判断能否排队，返回状态前由 tick 按新视图重新鉴权。
         Err(_)
@@ -845,9 +903,12 @@ pub(super) fn authorize(
     let principal = principal_id(&admin.public);
     let permits = |permission, scope| state.permits(principal, permission, scope, wall);
     let network = |permission| permits(permission, Scope::Network);
+    #[cfg(target_os = "linux")]
     let local = || {
         if admin.local_operator { Ok(()) } else { Err(DENIED) }
     };
+    #[cfg(windows)]
+    let local = || Err(DENIED);
     let permitted = match method {
         Method::NodeDisconnect => permits(MANAGE_PEERING, Scope::Resource(node_resource(&target.peer(params)?))),
         Method::ConnectivityStatus | Method::ManagementConnectivityPolicies | Method::ManagementFirewallRules => {
@@ -875,6 +936,7 @@ pub(super) fn authorize(
             local()?;
             network(MANAGE_PEERING) && network(MANAGE_ACL)
         }
+        #[cfg(target_os = "linux")]
         Method::ConfigValidate | Method::ConfigReload => {
             local()?;
             if !network(MANAGE_PEERING) {
@@ -988,11 +1050,13 @@ pub(super) fn authorize(
             }
             true
         }
+        #[cfg(target_os = "linux")]
         Method::ServicesDefinitionPut | Method::ServicesInstancePut | Method::ServicesWithdraw => {
             let scope = service_scope(method, params, node, wall, recorded)?;
             let signer = principal_id(&node.identity.public());
             permits(PUBLISH_SERVICES, scope) && state.permits(signer, PUBLISH_SERVICES, scope, wall)
         }
+        #[cfg(target_os = "linux")]
         Method::ServicesPolicyPut => {
             node.service_store_healthy()?;
             let Operation::ServicesPolicyPut(p) = params else {
@@ -1022,6 +1086,7 @@ pub(super) fn authorize(
             PUBLISH_SERVICES,
             Scope::Resource(target.resource(params, "service")?.try_into()?),
         ),
+        #[cfg(target_os = "linux")]
         Method::ExposureStatus => {
             let running = running.ok_or(DENIED)?;
             let id = target.resource(params, "exposure")?;
@@ -1054,6 +1119,7 @@ pub(super) fn authorize(
         }
         // 本机 Exposure 租约声明只保存声明：管理员与本机成员签名者分别需要该租约所声明服务
         // 资源的 `PUBLISH_SERVICES`，与 ExposureID 无关。
+        #[cfg(target_os = "linux")]
         Method::ExposureLease => {
             let (lease, _) = exposure_lease(params, node, wall, recorded)?;
             let scope = Scope::Resource(lease.service.try_into()?);
@@ -1063,6 +1129,7 @@ pub(super) fn authorize(
         // 启动要求管理员和实际本机成员签名者都在该 ExposureID 唯一可证明的服务资源上持有
         // `PUBLISH_SERVICES`。映射与 `exposure.status` 相同：未知、过期和歧义与无权一致，
         // 读取运行表和已验签租约索引都不推进时钟。
+        #[cfg(target_os = "linux")]
         Method::ExposureStart => {
             let running = running.ok_or(DENIED)?;
             let service = exposure_service(&target.resource(params, "exposure")?, node, running, wall)?;
@@ -1072,6 +1139,7 @@ pub(super) fn authorize(
         }
         // 停止只要求管理员在同一映射上持有 `PUBLISH_SERVICES`：不要求本机签名者，也没有
         // `local_operator` 例外；治理视图不可用时整条请求不可用。
+        #[cfg(target_os = "linux")]
         Method::ExposureStop => {
             let running = running.ok_or(DENIED)?;
             let service = exposure_service(&target.resource(params, "exposure")?, node, running, wall)?;
@@ -1099,6 +1167,8 @@ pub(super) fn authorize(
         | Method::ObservabilityRouting
         | Method::ObservabilityStatistics
         | Method::ObservabilityNodes => network(DELEGATE_ADMIN),
+        #[cfg(windows)]
+        _ => return Err(Error::Rpc(RpcFailure::Unsupported)),
     };
     if permitted { Ok(()) } else { Err(DENIED) }
 }

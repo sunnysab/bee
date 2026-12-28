@@ -81,6 +81,7 @@ fn page_limit(limit: Option<u32>, max: usize) -> Result<usize> {
 }
 
 impl Dispatcher {
+    #[cfg(target_os = "linux")]
     pub(super) fn service_list(
         &self,
         method: Method,
@@ -248,6 +249,7 @@ impl Dispatcher {
         )
     }
 
+    #[cfg(target_os = "linux")]
     pub(super) fn audit_list(&self, params: Operation, admin: AdminAccess, _wall: u64, now: u64) -> Outcome {
         let Operation::AuditList(p) = params else {
             return Err(BAD);
@@ -419,7 +421,11 @@ impl Dispatcher {
                 ObservabilityPathsResult
             ),
             Method::ObservabilityNeighbors => emit!(neighbor_values(node, wall, now)?, ObservabilityNeighborsResult),
+            #[cfg(target_os = "linux")]
             Method::ObservabilityTopology => emit!(topology_values(node, wall, now)?, ObservabilityTopologyResult),
+            #[cfg(windows)]
+            Method::ObservabilityRouting | Method::ObservabilityTopology => Err(Error::Rpc(RpcFailure::Unsupported)),
+            #[cfg(target_os = "linux")]
             Method::ObservabilityRouting => emit!(
                 vec![proto::ObservabilityRoutingRecord {
                     routing: node
@@ -444,8 +450,8 @@ impl Dispatcher {
                         digest: Some(state.digest()?),
                         ready: Some(node.management_ready()),
                         address_forwarding_ready: Some(node.managed_business_ready()),
-                        kernel_route_version: node.kernel_route_version(),
-                        business_materialized: Some(node.kernel_route_version().is_some()),
+                        kernel_route_version: context.route_version(),
+                        business_materialized: Some(context.route_version().is_some()),
                         source: ObservabilityNodeSource::Local,
                         member: None,
                     },
@@ -585,9 +591,11 @@ impl Dispatcher {
     }
 }
 // The former JSON objects were sorted lexically; preserve that ordering without JSON records.
+#[cfg(target_os = "linux")]
 fn decimal_order(a: Option<u32>, b: Option<u32>) -> std::cmp::Ordering {
     a.map(|v| format!("{v}}}")).cmp(&b.map(|v| format!("{v}}}")))
 }
+#[cfg(target_os = "linux")]
 fn compare_definitions(a: &proto::ServiceDefinitionRecord, b: &proto::ServiceDefinitionRecord) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     let delegates = if a.delegates.is_empty() || b.delegates.is_empty() {
@@ -698,6 +706,7 @@ fn neighbor_values(node: &Node, wall: u64, now: u64) -> Result<Vec<proto::Observ
         .collect()
 }
 
+#[cfg(target_os = "linux")]
 fn topology_values(node: &Node, wall: u64, now: u64) -> Result<Vec<proto::ObservabilityTopologyRecord>> {
     use proto::observability_topology_record::Kind;
     let crate::member_status::TopologyStatus::Enabled(view) = runtime::topology_view(node, wall, now)? else {

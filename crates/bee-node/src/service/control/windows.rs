@@ -1,6 +1,9 @@
 //! Windows 命名管道控制端点。
 use super::framing::{Stream, hangup};
-use super::{AdminAccess, CONNECTIONS, DEADLINE, Request, invalid, read_request, reap_finished, submit};
+use super::{
+    AdminAccess, CONNECTIONS, DEADLINE, Request, invalid, read_request, reap_finished,
+    streaming::{Limits, dispatch},
+};
 use crate::Result;
 use bee_platform::pipe;
 #[cfg(test)]
@@ -38,7 +41,9 @@ impl Server {
         // 全部名称先固定；任一失败时自动关闭已创建的句柄，不开始处理请求。
         let member_pipes = pipe::create_slots(member, CONNECTIONS)?;
         let admin_pipes = admin
-            .map(|(path, access)| pipe::create_admin_slots(path, CONNECTIONS).map(|pipes| (pipes, access)))
+            .map(|(path, access)| {
+                pipe::create_admin_slots(path, bee_control_protocol::ADMIN_PIPE_SLOTS).map(|pipes| (pipes, access))
+            })
             .transpose()?;
         let (sender, receiver) = mpsc::channel(16);
         let mut server = Self {
@@ -59,8 +64,14 @@ impl Server {
         admin: Option<AdminAccess>,
         sender: mpsc::Sender<Option<Request>>,
     ) {
-        // 每个管道实例同时只处理一个请求，等待客户端关闭后才接受下一条连接。
+        let limits = Limits {
+            waits: Arc::new(tokio::sync::Semaphore::new(super::MAX_WAITERS)),
+            streams: Arc::new(tokio::sync::Semaphore::new(super::MAX_STREAMS)),
+        };
+        let slots = Arc::new(tokio::sync::Semaphore::new(CONNECTIONS));
         for pipe in pipes {
+            let limits = limits.clone();
+            let slots = slots.clone();
             let pipe = Arc::new(pipe);
             let sender = sender.clone();
             let tasks = self.tasks.clone();
@@ -70,6 +81,11 @@ impl Server {
                     reap_finished(&tasks).await?;
                     let connection = pipe.clone();
                     let sender = sender.clone();
+                    let limits = limits.clone();
+                    let Ok(slot) = slots.clone().try_acquire_owned() else {
+                        connection.disconnect()?;
+                        continue;
+                    };
                     let (done, completed) = oneshot::channel();
                     let task = tokio::spawn(async move {
                         let start = Instant::now();
@@ -85,7 +101,7 @@ impl Server {
                             } else {
                                 deadline
                             };
-                            let _ = submit(&peer, sender, admin, decoded, deadline, trusted).await;
+                            let _ = dispatch(&peer, sender, admin, slot, limits, deadline, trusted, decoded).await;
                         }
                         // DisconnectNamedPipe 会丢弃尚未读取的响应。给客户端一个有界窗口，
                         // 让它读完并关闭，然后才复用该实例。

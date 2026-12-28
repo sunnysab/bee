@@ -12,37 +12,45 @@ use bee_control_protocol::{
 };
 use errors::failure;
 
+#[cfg(target_os = "linux")]
+use super::runtime;
+#[cfg(target_os = "linux")]
 use super::{
     admin_artifacts::{self, Authority, Rejoin},
-    audit, connectivity,
-    control::{AdminAccess, MAX_WAITERS},
+    audit,
     reload::{self, Reload},
     request_journal::{self, Journal},
-    runtime,
+};
+use super::{
+    connectivity,
+    control::{AdminAccess, MAX_WAITERS},
 };
 #[cfg(test)]
 pub(super) use crate::status::management_status;
 use crate::{Node, management_rpc::*, status::HeadRef};
-use bee_control_protocol::{
-    codec::DecodedRequest,
-    schema::{FieldKind, MessageStyle, OneofStyle, Schema, schema},
-};
+use bee_control_protocol::codec::DecodedRequest;
+#[cfg(target_os = "linux")]
+use bee_control_protocol::schema::{FieldKind, MessageStyle, OneofStyle, Schema, schema};
+use bee_core::{Error, NodeId, Result, RpcFailure, management::*};
+#[cfg(target_os = "linux")]
 use bee_core::{
-    Error, NodeId, Result, RpcFailure,
-    management::*,
     membership::Ticket,
     service::{exposure::Lease, policy, registry},
 };
+#[cfg(target_os = "linux")]
 use bee_local_config::toml_config::ConfigValue;
 use hmac::{Hmac, KeyInit, Mac};
+#[cfg(target_os = "linux")]
 use serde::{Deserialize, de};
+#[cfg(any(test, target_os = "linux"))]
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
-use tokio::{sync::oneshot::Sender, task::JoinHandle};
+use std::collections::{BTreeMap, BTreeSet};
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
+use tokio::sync::oneshot::Sender;
+#[cfg(target_os = "linux")]
+use tokio::task::JoinHandle;
 
 type HmacSha256 = Hmac<Sha256>;
 pub(super) const BAD: Error = Error::Rpc(RpcFailure::InvalidArgument);
@@ -66,7 +74,9 @@ pub(super) struct Request {
 }
 
 /// Reject ambiguous nested parameters before hashing or decoding any DTO.
+#[cfg(target_os = "linux")]
 pub(super) struct Unique(pub(super) Value);
+#[cfg(target_os = "linux")]
 impl<'de> Deserialize<'de> for Unique {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         struct Visitor;
@@ -132,19 +142,25 @@ pub(super) use super::control::{error, error_with_reason, result};
 
 pub(super) struct Context<'a> {
     pub node: &'a mut Node,
+    #[cfg(target_os = "linux")]
     pub connectivity: &'a mut connectivity::Config,
     pub wall: u64,
     pub now: u64,
     /// 当前 owner 运行表与本地入口事实：状态查询只读实际在跑的项，代理与 Exposure 启停从同一
     /// 处借出运行表、退役队列和业务命名空间身份；不建立连接，也不新建通道。
+    #[cfg(target_os = "linux")]
     pub running: runtime::Running<'a>,
+    #[cfg(target_os = "linux")]
     pub bridge: &'a super::bridge::Bridge,
+    #[cfg(windows)]
+    pub view: super::local_protocol::Context<'a>,
 }
 
 type Outcome = Result<Reply>;
 
 /// 一次 keyed 写的审计关联：attempt 与 journal intent 同批持久化，终态与 journal 结果
 /// 在同一个阻塞 worker 中落盘。审计未启用时全部为空操作。
+#[cfg(target_os = "linux")]
 pub(super) struct Trail {
     audit: Option<audit::Audit>,
     attempt: Option<u64>,
@@ -152,6 +168,7 @@ pub(super) struct Trail {
     method: Method,
 }
 
+#[cfg(target_os = "linux")]
 impl Trail {
     /// 持久一条成功终态；审计已启用但 attempt 未持久化时返回错误，调用方不得报成功。
     pub(super) fn succeeded(&mut self, wall: u64) -> Result<()> {
@@ -223,6 +240,7 @@ impl Trail {
 }
 
 /// 终态原因码只用管理 API 已稳定的错误码。
+#[cfg(target_os = "linux")]
 fn audit_reason(code: &str) -> audit::Reason {
     use audit::Reason;
     match code {
@@ -246,6 +264,7 @@ fn audit_reason(code: &str) -> audit::Reason {
 }
 
 /// intent 持久化失败时关闭已经落盘的 attempt：请求确定没有交付 owner，属于可证未执行。
+#[cfg(target_os = "linux")]
 fn close_attempt(
     log: &mut Option<audit::Audit>,
     principal: [u8; 32],
@@ -276,6 +295,7 @@ fn close_attempt(
 }
 
 /// 关停专用固定告警：只在停机收尾使用，不输出请求参数。
+#[cfg(target_os = "linux")]
 pub(super) fn warn_observation(observed: Result<bool>) {
     match observed {
         Ok(true) => eprintln!("MANAGEMENT_RESULT_UNKNOWN"),
@@ -336,6 +356,7 @@ fn stream_authorize(stream: &Stream, node: &Node, wall: u64) -> std::result::Res
         node,
         wall,
         false,
+        #[cfg(target_os = "linux")]
         None,
     ) {
         let pause = stream.subscribed && node.management_pending();
@@ -437,18 +458,27 @@ struct Waiter {
 
 pub(super) struct Dispatcher {
     secret: [u8; 32],
+    #[cfg(target_os = "linux")]
     journal: Option<Journal>,
+    #[cfg(target_os = "linux")]
     audit: Option<audit::Audit>,
     /// 审计曾启用；worker 丢失后仍能识别停止的安全回退。
+    #[cfg(target_os = "linux")]
     audit_enabled: bool,
+    #[cfg(target_os = "linux")]
     records: Option<Arc<BTreeMap<String, request_journal::Record>>>,
+    #[cfg(target_os = "linux")]
     pending: Option<Pending>,
     waiters: Vec<Waiter>,
     streams: Vec<Stream>,
+    #[cfg(target_os = "linux")]
     reload: Option<Reload>,
+    #[cfg(target_os = "linux")]
     rejoin: Rejoin,
+    #[cfg(target_os = "linux")]
     authority: Option<Authority>,
     /// 本机静态 `exposure_enabled`：启动时读取，不是热更新项。
+    #[cfg(target_os = "linux")]
     exposure_enabled: bool,
     /// 启动配置的统计模式（`off`、`builtin` 或 `otel`）：legacy `statistics` 与本机只读统计
     /// 视图报告同一个值，不由此处启停采集或 exporter。
@@ -518,6 +548,7 @@ impl Authorized {
     }
 }
 
+#[cfg(target_os = "linux")]
 struct PendingRequest {
     method: Method,
     params: Operation,
@@ -528,6 +559,7 @@ struct PendingRequest {
     key: String,
 }
 
+#[cfg(target_os = "linux")]
 enum Pending {
     Intent {
         worker: JoinHandle<(Journal, Option<audit::Audit>, Result<Option<u64>>)>,
@@ -568,8 +600,10 @@ enum Pending {
     },
 }
 
+#[cfg(target_os = "linux")]
 type Stop = (Sender<Response>, String, Option<(Journal, Trail)>, String);
-
+#[cfg(windows)]
+type Stop = std::convert::Infallible;
 struct Wait {
     op_id: OpId,
     timeout_ms: u32,
@@ -589,6 +623,7 @@ impl TryFrom<Operation> for Wait {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn reload_reply(method: Method, status: ConfigReloadStatus) -> Outcome {
     let status = wire(status)?;
     Ok(match method {
@@ -599,6 +634,7 @@ fn reload_reply(method: Method, status: ConfigReloadStatus) -> Outcome {
         _ => return Err(INTERNAL),
     })
 }
+#[cfg(target_os = "linux")]
 fn object_reply(method: Method, object_id: [u8; 32]) -> Outcome {
     let value = wire(ObjectCommit {
         object_id,
@@ -616,34 +652,45 @@ fn object_reply(method: Method, object_id: [u8; 32]) -> Outcome {
 
 impl Dispatcher {
     pub fn new(
-        reload: Option<Reload>,
-        exposure_enabled: bool,
+        #[cfg(target_os = "linux")] reload: Option<Reload>,
+        #[cfg(target_os = "linux")] exposure_enabled: bool,
         statistics_mode: &'static str,
-        directory: std::path::PathBuf,
+        #[cfg(target_os = "linux")] directory: std::path::PathBuf,
     ) -> Result<Self> {
         Ok(Self {
             secret: bee_core::random()?,
+            #[cfg(target_os = "linux")]
             journal: None,
+            #[cfg(target_os = "linux")]
             audit: None,
+            #[cfg(target_os = "linux")]
             audit_enabled: false,
+            #[cfg(target_os = "linux")]
             records: None,
+            #[cfg(target_os = "linux")]
             pending: None,
             waiters: Vec::new(),
             streams: Vec::new(),
+            #[cfg(target_os = "linux")]
             reload,
+            #[cfg(target_os = "linux")]
             rejoin: Rejoin::new(directory),
+            #[cfg(target_os = "linux")]
             authority: None,
+            #[cfg(target_os = "linux")]
             exposure_enabled,
             statistics_mode,
         })
     }
 
+    #[cfg(target_os = "linux")]
     pub fn install_authority(&mut self, authority: Authority) {
         self.authority = Some(authority);
     }
 
     /// Exposure 写入入口是否可用：禁用时租约声明和监听启动在授权、写 intent 之前就得到
     /// UNSUPPORTED，包括历史结果回读。停止只移出运行表，不受这个开关限制。
+    #[cfg(target_os = "linux")]
     fn exposure_available(&self, method: Method) -> Result<()> {
         if method.is_exposure_write() && !self.exposure_enabled {
             return Err(Error::Rpc(RpcFailure::Unsupported));
@@ -651,16 +698,19 @@ impl Dispatcher {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     pub fn install_journal(&mut self, journal: Journal) {
         self.records = Some(journal.view());
         self.journal = Some(journal);
     }
 
+    #[cfg(target_os = "linux")]
     pub fn install_audit(&mut self, audit: audit::Audit) {
         self.audit = Some(audit);
         self.audit_enabled = true;
     }
 
+    #[cfg(target_os = "linux")]
     fn trail(&mut self, method: Method, principal: [u8; 32], attempt: Option<u64>) -> Trail {
         Trail {
             audit: self.audit.take(),
@@ -671,6 +721,7 @@ impl Dispatcher {
     }
 
     /// 写一条观察终态：`Ok(false)` 表示审计未启用，`Ok(true)` 表示已持久。
+    #[cfg(target_os = "linux")]
     async fn observe(&mut self, mut trail: Trail, cancelled: bool) -> Result<bool> {
         if !trail.enabled() {
             return Ok(false);
@@ -698,6 +749,7 @@ impl Dispatcher {
     }
 
     /// 在既有 Outcome 任务中只追加 Unknown 观察终态，不改动 journal intent。
+    #[cfg(target_os = "linux")]
     fn observe_unknown(
         &mut self,
         journal: Option<Journal>,
@@ -716,6 +768,7 @@ impl Dispatcher {
         self.persist_unknown(journal, trail, reply, id, response, wall);
     }
 
+    #[cfg(target_os = "linux")]
     fn persist_unknown(
         &mut self,
         journal: Journal,
@@ -738,6 +791,7 @@ impl Dispatcher {
         });
     }
 
+    #[cfg(target_os = "linux")]
     fn recorded(&self, key: &str, wall: u64) -> Option<&request_journal::Record> {
         match self.journal.as_ref() {
             Some(journal) => journal.get(key, wall),
@@ -764,29 +818,39 @@ impl Dispatcher {
         let Request {
             method,
             id,
-            mut params,
+            params,
             idempotency_key,
             ..
         } = request;
 
         // 禁用发生在检查历史结果之前：已落盘的终态也不能越过本机开关。
+        #[cfg(target_os = "linux")]
         if let Err(err) = self.exposure_available(method) {
             let _ = reply.send(failure(id, err));
             return None;
         }
+        #[cfg(target_os = "linux")]
         let journal_wall = context.wall;
         if admin.is_some() {
             context.wall = management_wall(context.node, context.wall, context.now);
         }
+        #[cfg(target_os = "linux")]
         let identity = idempotency_key.as_ref().and_then(|key| {
             admin.map(|admin| request_journal::identity(&admin.network, &admin.public, method.as_str(), key))
         });
+        #[cfg(target_os = "linux")]
+        let mut params = params;
+        #[cfg(target_os = "linux")]
         let digest = identity.as_ref().map(|_| operation_digest(&mut params));
+        #[cfg(target_os = "linux")]
         let matches = identity.as_ref().zip(digest).and_then(|(key, digest)| {
             self.recorded(key, journal_wall)
                 .map(|record| recorded_matches(record, method, &params, digest))
         });
+        #[cfg(target_os = "linux")]
         let recorded = (method.is_proposal() || method.is_object_write()) && matches == Some(true);
+        #[cfg(windows)]
+        let recorded = false;
         let mut target = Authorized::default();
         if let Err(err) = authorize(
             method,
@@ -795,12 +859,22 @@ impl Dispatcher {
             context.node,
             context.wall,
             recorded,
+            #[cfg(target_os = "linux")]
             Some(&context.running),
         ) {
             let _ = reply.send(failure(id, err));
             return None;
         }
-        let keyed = audit::Method::from_rpc(method).is_some();
+        let keyed = AuditMethod::from_rpc(method).is_some();
+        #[cfg(windows)]
+        if keyed || method == Method::RequestsGet {
+            let _ = reply.send(error(
+                id,
+                "UNSUPPORTED",
+                "Windows management request journal unavailable",
+            ));
+            return None;
+        }
         if keyed != idempotency_key.is_some() {
             let _ = reply.send(error(
                 id,
@@ -814,14 +888,7 @@ impl Dispatcher {
             return None;
         }
         if method == Method::ManagementWaitCommit {
-            self.wait(
-                params,
-                id,
-                reply,
-                admin.expect("授权后等待必须有管理员身份"),
-                context.node,
-                context.now,
-            );
+            self.wait(params, id, reply, admin.expect("授权后等待必须有管理员身份"), context);
             return None;
         }
         if method == Method::EventsSubscribe {
@@ -839,125 +906,133 @@ impl Dispatcher {
             );
             return None;
         }
-        let recorded_entry = identity.as_ref().and_then(|key| self.recorded(key, journal_wall));
-        if let Some(cached) = recorded_entry {
-            let response = if matches != Some(true) {
-                failure(id, Error::Rpc(RpcFailure::IdempotencyConflict))
-            } else if let Some(stored) = &cached.outcome {
-                match stored.reply(method) {
-                    Err(err) => failure(id, err),
-                    Ok(mut outcome) => {
-                        match &mut outcome {
-                            Reply::RejoinPrepare(value) => {
-                                if let Some(admin) = admin
-                                    && let Some(rejoin_id) =
-                                        value.rejoin_id.as_deref().and_then(|bytes| bytes.try_into().ok())
-                                {
-                                    value.request = self.rejoin.request(rejoin_id, principal_id(&admin.public).0);
+        #[cfg(target_os = "linux")]
+        {
+            let recorded_entry = identity.as_ref().and_then(|key| self.recorded(key, journal_wall));
+            if let Some(cached) = recorded_entry {
+                let response = if matches != Some(true) {
+                    failure(id, Error::Rpc(RpcFailure::IdempotencyConflict))
+                } else if let Some(stored) = &cached.outcome {
+                    match stored.reply(method) {
+                        Err(err) => failure(id, err),
+                        Ok(mut outcome) => {
+                            match &mut outcome {
+                                Reply::RejoinPrepare(value) => {
+                                    if let Some(admin) = admin
+                                        && let Some(rejoin_id) =
+                                            value.rejoin_id.as_deref().and_then(|bytes| bytes.try_into().ok())
+                                    {
+                                        value.request = self.rejoin.request(rejoin_id, principal_id(&admin.public).0);
+                                    }
                                 }
-                            }
-                            Reply::TicketsIssue(value) | Reply::TicketsRevoke(value) => {
-                                if let Some(authority) = &self.authority
-                                    && let Some(digest) = value.ticket_sha256.as_deref()
-                                    && let Ok((reference, claims)) = admin_artifacts::issuance(
-                                        params,
-                                        method == Method::TicketsRevoke,
-                                        context.node.trust.network,
-                                    )
-                                {
-                                    value.ticket = authority.recover(reference, &claims, digest, context.wall);
+                                Reply::TicketsIssue(value) | Reply::TicketsRevoke(value) => {
+                                    if let Some(authority) = &self.authority
+                                        && let Some(digest) = value.ticket_sha256.as_deref()
+                                        && let Ok((reference, claims)) = admin_artifacts::issuance(
+                                            params,
+                                            method == Method::TicketsRevoke,
+                                            context.node.trust.network,
+                                        )
+                                    {
+                                        value.ticket = authority.recover(reference, &claims, digest, context.wall);
+                                    }
                                 }
+                                _ => {}
                             }
-                            _ => {}
+                            result(id, outcome)
                         }
-                        result(id, outcome)
                     }
-                }
-            } else {
-                error(id, "RESULT_UNKNOWN", "The previous request outcome is unknown")
-            };
-            let _ = reply.send(response);
-            return None;
-        }
-        if let Some((key, digest)) = identity.zip(digest) {
-            if self.pending.is_some() {
-                let _ = reply.send(failure(id, Error::Rpc(RpcFailure::ResourceExhausted)));
+                } else {
+                    error(id, "RESULT_UNKNOWN", "The previous request outcome is unknown")
+                };
+                let _ = reply.send(response);
                 return None;
             }
-            let Some(mut journal) = self.journal.take() else {
-                if self.audit_enabled && method == Method::NodeStop {
-                    if let Err(err) = authorize(
-                        method,
-                        (&params, &mut target),
-                        admin,
-                        context.node,
-                        context.wall,
-                        false,
-                        Some(&context.running),
-                    ) {
-                        let _ = reply.send(failure(id, err));
-                        return None;
-                    }
-                    return Some((reply, id, None, key));
+            if let Some((key, digest)) = identity.zip(digest) {
+                if self.pending.is_some() {
+                    let _ = reply.send(failure(id, Error::Rpc(RpcFailure::ResourceExhausted)));
+                    return None;
                 }
-                let _ = reply.send(error(id, "INTERNAL", "Request was not sent to the owner"));
-                return None;
-            };
-            let worker_key = key.clone();
-            let principal = principal_id(&admin.expect("keyed write requires an admin").public).0;
-            let audit_method = audit::Method::from_rpc(method).expect("keyed method is in the fixed audit set");
-            let mut audit = self.audit.take();
-            let stopping = method == Method::NodeStop;
-            let worker = tokio::task::spawn_blocking(move || {
-                // attempt 必须先于 journal intent 和副作用持久化。
-                let attempt = match audit.as_mut() {
-                    Some(audit) => audit
-                        .append(audit::Event {
-                            principal,
-                            method: audit_method,
-                            wall: journal_wall,
-                            terminal: None,
-                        })
-                        .map(Some),
-                    None => Ok(None),
-                };
-                // 紧急安全停止不因审计不可用而无法执行；这次停止不以成功终结。
-                let attempt = match (attempt, stopping) {
-                    (Ok(attempt), _) => Ok(attempt),
-                    (Err(_), true) => Ok(None),
-                    (Err(error), false) => Err(error),
-                };
-                let result = match attempt {
-                    Ok(attempt) => match journal.run_write(|journal| journal.begin(worker_key, digest, journal_wall)) {
-                        Ok(()) => Ok(attempt),
-                        Err(error) => {
-                            close_attempt(&mut audit, principal, audit_method, journal_wall, attempt, &error);
-                            Err(error)
+                let Some(mut journal) = self.journal.take() else {
+                    if self.audit_enabled && method == Method::NodeStop {
+                        if let Err(err) = authorize(
+                            method,
+                            (&params, &mut target),
+                            admin,
+                            context.node,
+                            context.wall,
+                            false,
+                            Some(&context.running),
+                        ) {
+                            let _ = reply.send(failure(id, err));
+                            return None;
                         }
-                    },
-                    Err(error) => Err(error),
+                        return Some((reply, id, None, key));
+                    }
+                    let _ = reply.send(error(id, "INTERNAL", "Request was not sent to the owner"));
+                    return None;
                 };
-                (journal, audit, result)
-            });
-            self.pending = Some(Pending::Intent {
-                worker,
-                request: Box::new(PendingRequest {
-                    method,
-                    params,
-                    authorized: target,
-                    id,
-                    reply,
-                    admin,
-                    key,
-                }),
-            });
-            return None;
+                let worker_key = key.clone();
+                let principal = principal_id(&admin.expect("keyed write requires an admin").public).0;
+                let audit_method = audit::Method::from_rpc(method).expect("keyed method is in the fixed audit set");
+                let mut audit = self.audit.take();
+                let stopping = method == Method::NodeStop;
+                let worker = tokio::task::spawn_blocking(move || {
+                    // attempt 必须先于 journal intent 和副作用持久化。
+                    let attempt = match audit.as_mut() {
+                        Some(audit) => audit
+                            .append(audit::Event {
+                                principal,
+                                method: audit_method,
+                                wall: journal_wall,
+                                terminal: None,
+                            })
+                            .map(Some),
+                        None => Ok(None),
+                    };
+                    // 紧急安全停止不因审计不可用而无法执行；这次停止不以成功终结。
+                    let attempt = match (attempt, stopping) {
+                        (Ok(attempt), _) => Ok(attempt),
+                        (Err(_), true) => Ok(None),
+                        (Err(error), false) => Err(error),
+                    };
+                    let result = match attempt {
+                        Ok(attempt) => {
+                            match journal.run_write(|journal| journal.begin(worker_key, digest, journal_wall)) {
+                                Ok(()) => Ok(attempt),
+                                Err(error) => {
+                                    close_attempt(&mut audit, principal, audit_method, journal_wall, attempt, &error);
+                                    Err(error)
+                                }
+                            }
+                        }
+                        Err(error) => Err(error),
+                    };
+                    (journal, audit, result)
+                });
+                self.pending = Some(Pending::Intent {
+                    worker,
+                    request: Box::new(PendingRequest {
+                        method,
+                        params,
+                        authorized: target,
+                        id,
+                        reply,
+                        admin,
+                        key,
+                    }),
+                });
+                return None;
+            }
         }
+        #[cfg(target_os = "linux")]
         let executed = if method == Method::RequestsGet {
             self.request_status(params, admin.expect("lookup requires admin"), journal_wall, context)
         } else {
             self.execute(method, params, &mut target, admin, context)
         };
+        #[cfg(windows)]
+        let executed = self.execute(method, params, &mut target, admin, context);
         let response = match executed {
             Ok(value) => result(id.clone(), value),
             Err(err) => failure(id, err),
@@ -966,6 +1041,7 @@ impl Dispatcher {
         None
     }
 
+    #[cfg(target_os = "linux")]
     fn request_status(
         &self,
         params: Operation,
@@ -1022,6 +1098,7 @@ impl Dispatcher {
         )
     }
 
+    #[cfg(target_os = "linux")]
     fn finish_intent(
         &mut self,
         request: PendingRequest,
@@ -1205,6 +1282,7 @@ impl Dispatcher {
         None
     }
 
+    #[cfg(target_os = "linux")]
     fn finish_execution(
         &mut self,
         mut trail: Trail,
@@ -1277,6 +1355,7 @@ impl Dispatcher {
         });
     }
 
+    #[cfg(target_os = "linux")]
     pub async fn poll_journal(&mut self, context: &mut Context<'_>) -> Option<Stop> {
         let finished = match self.pending.as_ref() {
             Some(Pending::Intent { worker, .. }) => worker.is_finished() && !context.node.service_pending(),
@@ -1441,6 +1520,7 @@ impl Dispatcher {
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub async fn shutdown_journal(&mut self) {
         match self.pending.take() {
             Some(Pending::Intent { worker, request }) => {
@@ -1535,12 +1615,14 @@ impl Dispatcher {
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub(super) fn update_bind_interfaces(&mut self, names: &[Option<String>]) {
         if let Some(reload) = &mut self.reload {
             reload.update_bind_interfaces(names);
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub async fn shutdown_reload(&mut self) -> Result<()> {
         match &mut self.reload {
             Some(reload) => reload.shutdown().await,
@@ -1554,9 +1636,9 @@ impl Dispatcher {
         id: String,
         reply: Sender<Response>,
         admin: AdminAccess,
-        node: &Node,
-        now: u64,
+        context: &Context<'_>,
     ) {
+        let (node, now) = (&*context.node, context.now);
         let params = match Wait::try_from(params) {
             Ok(params) if params.timeout_ms <= 30_000 => params,
             _ => {
@@ -1572,7 +1654,7 @@ impl Dispatcher {
             reply,
             admin,
         };
-        if let Some(response) = wait_result(&waiter, node, now) {
+        if let Some(response) = wait_result(&waiter, node, now, context.route_version()) {
             let _ = waiter.reply.send(response);
         } else {
             self.waiters.retain(|waiter| !waiter.reply.is_closed());
@@ -1737,13 +1819,17 @@ impl Dispatcher {
         }
     }
 
-    pub async fn tick(&mut self, node: &mut Node, wall: u64, now: u64) {
+    pub async fn tick(&mut self, node: &mut Node, wall: u64, now: u64, #[cfg(windows)] route_version: Option<u64>) {
+        #[cfg(target_os = "linux")]
         self.rejoin.expire();
+        #[cfg(target_os = "linux")]
         if let Some(reload) = &mut self.reload {
             reload.tick(node, now).await;
         }
         let wall = management_wall(node, wall, now);
         let mut index = 0;
+        #[cfg(target_os = "linux")]
+        let route_version = node.kernel_route_version();
         while index < self.waiters.len() {
             let waiter = &self.waiters[index];
             if waiter.reply.is_closed() {
@@ -1762,11 +1848,12 @@ impl Dispatcher {
                 node,
                 wall,
                 false,
+                #[cfg(target_os = "linux")]
                 None,
             ) {
                 let waiter = self.waiters.swap_remove(index);
                 let _ = waiter.reply.send(failure(waiter.id, err));
-            } else if let Some(response) = wait_result(waiter, node, now) {
+            } else if let Some(response) = wait_result(waiter, node, now, route_version) {
                 let _ = self.waiters.swap_remove(index).reply.send(response);
             } else {
                 index += 1;
@@ -1823,6 +1910,7 @@ impl Dispatcher {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn lookup_result(reply: Option<Reply>) -> Outcome {
     use proto::{operation_result::Kind, request_result::State};
     let state = match reply {
@@ -1880,6 +1968,7 @@ fn lookup_result(reply: Option<Reply>) -> Outcome {
 }
 
 // 表键顺序不影响幂等性，数组顺序必须保留。
+#[cfg(target_os = "linux")]
 fn operation_digest(operation: &mut Operation) -> [u8; 32] {
     fn normalize(value: &mut proto::ConfigValue) {
         use proto::config_value::Value;
@@ -1906,6 +1995,7 @@ fn operation_digest(operation: &mut Operation) -> [u8; 32] {
     operation.encode(&mut bytes);
     Sha256::digest(bytes).into()
 }
+#[cfg(target_os = "linux")]
 fn recorded_matches(record: &request_journal::Record, method: Method, operation: &Operation, digest: [u8; 32]) -> bool {
     if record.protobuf {
         record.digest == digest
@@ -1917,6 +2007,7 @@ fn recorded_matches(record: &request_journal::Record, method: Method, operation:
 /// 旧版本客户端对省略字段和显式 `null` 使用了不同的摘要输入形状，而 v2 的
 /// Protobuf 存在性表示无法区分二者。幂等查找与 `requests.get` 比较时，把可选字段的
 /// 缺失/null 变体作为等价旧输入处理；新写入直接对规范化的操作消息计算摘要。
+#[cfg(target_os = "linux")]
 fn digest_matches(recorded: &[u8; 32], method: Method, params: &Value) -> bool {
     if digest(params) == *recorded {
         return true;
@@ -1930,8 +2021,10 @@ fn digest_matches(recorded: &[u8; 32], method: Method, params: &Value) -> bool {
         .any(|variant| digest(variant) == *recorded)
 }
 
+#[cfg(target_os = "linux")]
 const MAX_LEGACY_DIGEST_VARIANTS: usize = 1024;
 
+#[cfg(target_os = "linux")]
 fn legacy_param_variants(schema: &Schema, message_name: &str, value: &Value) -> Vec<Value> {
     let Value::Object(object) = value else {
         return Vec::new();
@@ -1942,6 +2035,7 @@ fn legacy_param_variants(schema: &Schema, message_name: &str, value: &Value) -> 
         .collect()
 }
 
+#[cfg(target_os = "linux")]
 fn skip_legacy_expansion(message_name: &str) -> bool {
     matches!(
         message_name,
@@ -1952,6 +2046,7 @@ fn skip_legacy_expansion(message_name: &str) -> bool {
     )
 }
 
+#[cfg(target_os = "linux")]
 fn expand_legacy_map(
     schema: &Schema,
     message_name: &str,
@@ -2081,6 +2176,7 @@ fn expand_legacy_map(
     variants
 }
 
+#[cfg(target_os = "linux")]
 fn digest(value: &Value) -> [u8; 32] {
     // Sort object keys regardless of feature unification in serde_json.
     fn canonical(value: &Value, hash: &mut Sha256) {
@@ -2146,7 +2242,20 @@ fn head(node: &Node, state: &State) -> Result<GovernanceHead> {
         next_author_seq: None,
     })
 }
-fn op_status(node: &Node, id: &OpId) -> Result<proto::OperationStatus> {
+impl Context<'_> {
+    fn route_version(&self) -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        {
+            self.node.kernel_route_version()
+        }
+        #[cfg(windows)]
+        {
+            self.view.route_version(self.node)
+        }
+    }
+}
+
+fn op_status(node: &Node, id: &OpId, route_version: Option<u64>) -> Result<proto::OperationStatus> {
     let state = committed(node)?;
     let seq = state.op_sequence(id);
     let commit = seq.and_then(|seq| state.commit_id(seq).map(|commit_id| OperationCommit { seq, commit_id }));
@@ -2163,11 +2272,11 @@ fn op_status(node: &Node, id: &OpId) -> Result<proto::OperationStatus> {
         committed: seq.is_some(),
         commit,
         materialized: seq.is_some() && node.management_ready(),
-        business_materialized: seq.is_some() && node.kernel_route_version().is_some(),
+        business_materialized: seq.is_some() && route_version.is_some(),
         head: head(node, state)?,
     })
 }
-fn wait_result(waiter: &Waiter, node: &Node, now: u64) -> Option<Response> {
+fn wait_result(waiter: &Waiter, node: &Node, now: u64, route_version: Option<u64>) -> Option<Response> {
     let id = &waiter.params.op_id;
     let state = match committed(node) {
         Ok(state) => state,
@@ -2176,7 +2285,7 @@ fn wait_result(waiter: &Waiter, node: &Node, now: u64) -> Option<Response> {
     // 待提交的操作可能撤销调用者权限，超时也不能从旧视图返回详情。
     let pending = node.management_pending() && !node.management_ready();
     if !pending && state.op_sequence(id).is_some() && (!waiter.params.require_materialized || node.management_ready()) {
-        return Some(match op_status(node, id) {
+        return Some(match op_status(node, id, route_version) {
             Ok(value) => result(waiter.id.clone(), Reply::ManagementWaitCommit(value)),
             Err(err) => failure(waiter.id.clone(), err),
         });
@@ -2190,7 +2299,7 @@ fn wait_result(waiter: &Waiter, node: &Node, now: u64) -> Option<Response> {
         let detail = if pending {
             None
         } else {
-            op_status(node, id).ok().map(Detail::OperationStatus)
+            op_status(node, id, route_version).ok().map(Detail::OperationStatus)
         };
         error.details = Some(proto::RpcErrorDetails {
             detail: Some(detail.unwrap_or(Detail::NullValue(proto::Empty {}))),

@@ -42,9 +42,6 @@ type PlatformStream = NamedPipeClient;
 #[cfg(unix)]
 type PlatformStream = UnixStream;
 
-#[cfg(windows)]
-const CONNECTIONS: usize = 8;
-
 /// 管理挑战签名器。
 pub trait AdminSigner: Send + Sync {
     /// 对挑战和原始 Request 字节计算 64 字节签名。
@@ -120,7 +117,7 @@ impl SocketPath {
 }
 
 #[cfg(unix)]
-async fn connect(path: &Path, deadline: Instant) -> Result<PlatformStream> {
+async fn connect(path: &Path, deadline: Instant, _admin: bool) -> Result<PlatformStream> {
     let path = SocketPath::open(path)?;
     let stat = path.metadata()?;
     let directory = path.directory.metadata()?;
@@ -137,8 +134,13 @@ async fn connect(path: &Path, deadline: Instant) -> Result<PlatformStream> {
 }
 
 #[cfg(windows)]
-async fn connect(path: &Path, _deadline: Instant) -> Result<PlatformStream> {
-    bee_platform::pipe::connect_slots(path, CONNECTIONS).map_err(Error::from)
+async fn connect(path: &Path, _deadline: Instant, admin: bool) -> Result<PlatformStream> {
+    let count = if admin {
+        bee_control_protocol::ADMIN_PIPE_SLOTS
+    } else {
+        bee_control_protocol::ORDINARY_CONNECTIONS
+    };
+    bee_platform::pipe::connect_slots(path, count).map_err(Error::from)
 }
 
 async fn read_exact_until<S: AsyncRead + Unpin>(
@@ -304,7 +306,7 @@ pub async fn exchange(
     let start = Instant::now();
     let handshake_deadline = start + bee_control_protocol::DEADLINE;
     let wait = identity.is_some() && method == WAIT_METHOD;
-    let mut stream = connect(path, handshake_deadline).await?;
+    let mut stream = connect(path, handshake_deadline, identity.is_some()).await?;
     let response_payload = if let Some(identity) = identity {
         let challenge_frame = read_frame_until(&mut stream, handshake_deadline)
             .await

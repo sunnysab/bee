@@ -15,7 +15,9 @@ pub use output::{PublishedEvent, set_event_writer};
 mod connectivity;
 #[path = "local_protocol.rs"]
 mod local_protocol;
+use crate::local_control as control;
 mod member_plan;
+mod mgmt_api;
 mod run;
 pub use runtime::inspect_member_config;
 #[path = "runtime/windows.rs"]

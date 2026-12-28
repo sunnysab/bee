@@ -5,7 +5,7 @@ use super::connectivity;
 use super::host::{self, Host};
 use super::{NodeEvent, PublishedEvent};
 use crate::{Limits, Node, enrollment, local_control as control};
-use bee_control_protocol::codec::DecodedRequest;
+
 use bee_control_protocol::proto::{self, response::Outcome};
 use bee_core::{
     DecodeError, Error, Result, RpcFailure,
@@ -715,57 +715,4 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
 
 pub(super) fn connectivity_status(node: &mut Node, now: u64) -> crate::status::ConnectivitySummary {
     connectivity::status(node, now)
-}
-
-fn command(
-    node: &mut Node,
-    request: &DecodedRequest,
-    context: &super::local_protocol::Context<'_>,
-    statistics_mode: &'static str,
-) -> bee_control_protocol::proto::Response {
-    use bee_control_protocol::proto::{request::Operation as Op, response::Outcome};
-    let (wall, now, host) = (context.wall, context.now, context.host);
-    let id = request.id.clone();
-    let result: Result<Outcome> = if request.idempotency_key.is_none()
-        && let Some(Op::NodeStatus(p)) = request.operation()
-    {
-        (|| {
-            let (target, service) = super::first_packet::parse_target(p).ok_or(Error::Invalid("BAD_REQUEST"))?;
-            let mut status = context.node_status(node, target)?;
-            status.target = target.map(|ip| {
-                let source = if ip.is_ipv4() {
-                    status.node.ipv4.map(Into::into)
-                } else {
-                    status.node.ipv6.map(Into::into)
-                };
-                let mut result =
-                    super::first_packet::target_status(node, ip, service, source, wall, now, |_, addresses, ip| {
-                        addresses.get(&ip).copied()
-                    });
-                if let Some(host) = host {
-                    host.target_queues(ip, service, &mut result);
-                }
-                result
-            });
-            Ok(Outcome::NodeStatus(crate::control_types::wire(status)?))
-        })()
-    } else if request.idempotency_key.is_none() && matches!(request.operation(), Some(Op::ObservabilityStatistics(_))) {
-        crate::management_rpc::observability_statistics(statistics_mode, node.statistics_registry().snapshot(wall, now))
-            .and_then(|v| Ok(Outcome::ObservabilityStatistics(crate::control_types::wire(v)?)))
-    } else if matches!(
-        request.operation(),
-        Some(Op::EventsSubscribe(_) | Op::ManagementWaitCommit(_))
-    ) {
-        return control::error(
-            id,
-            "UNSUPPORTED",
-            "Streaming and commit waits are unavailable on Windows",
-        );
-    } else {
-        return control::error(id, "INVALID_ARGUMENT", "Unsupported member control request");
-    };
-    match result {
-        Ok(outcome) => control::result(id, outcome),
-        Err(error) => control::error_with_reason(id, "INTERNAL", "INTERNAL", &error.to_string()),
-    }
 }

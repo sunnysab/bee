@@ -73,7 +73,7 @@ pub(super) struct Context<'a> {
 }
 
 impl Context<'_> {
-    fn route_version(&self, node: &Node) -> Option<u64> {
+    pub(super) fn route_version(&self, node: &Node) -> Option<u64> {
         #[cfg(target_os = "linux")]
         {
             node.kernel_route_version()

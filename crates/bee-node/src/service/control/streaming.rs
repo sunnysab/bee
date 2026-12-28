@@ -1,7 +1,7 @@
-//! Linux 管理连接的提交等待与事件订阅，独立于普通请求的并发配额。
+//! 管理连接的提交等待与事件订阅。
 use super::{
-    AdminAccess, DEADLINE, Request, Result, Stream, WAIT_DEADLINE, framing::hangup, read_request, result_timeout,
-    submit, write_protocol_frame, write_response_value,
+    AdminAccess, DEADLINE, Request, Result, Stream, WAIT_DEADLINE, framing::hangup, result_timeout, submit,
+    write_protocol_frame, write_response_value,
 };
 use bee_control_protocol::{
     CommitPersistedEvent, ErrorCode,
@@ -23,9 +23,9 @@ use tokio::{
 
 /// 订阅整体上限。等待下一条提交没有单独的阻塞上限，只有这个总期限。
 const SUBSCRIPTION: Duration = Duration::from_secs(60);
-pub(crate) const MAX_WAITERS: usize = 32;
+pub(crate) const MAX_WAITERS: usize = bee_control_protocol::COMMIT_WAITERS;
 /// 已认证流式订阅的连接配额，与 owner 保留的等待 oneshot 数一致；不占普通 8 槽。
-pub(crate) const MAX_STREAMS: usize = 2;
+pub(crate) const MAX_STREAMS: usize = bee_control_protocol::EVENT_STREAMS;
 
 /// 非服务 UID 可读取成员状态和统计；版本化请求继续交给管理 API 的公开读取授权。
 fn member_read_allowed(decoded: &DecodedRequest) -> bool {
@@ -82,6 +82,7 @@ pub enum Subscription {
     },
 }
 
+#[cfg(unix)]
 pub(super) async fn serve_connection(
     stream: &impl Stream,
     sender: mpsc::Sender<Option<Request>>,
@@ -91,7 +92,21 @@ pub(super) async fn serve_connection(
     deadline: Instant,
     trusted: bool,
 ) -> Result<()> {
-    let decoded = read_request(stream, admin, deadline).await?;
+    let decoded = super::read_request(stream, admin, deadline).await?;
+    dispatch(stream, sender, admin, slot, limits, deadline, trusted, decoded).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn dispatch(
+    stream: &impl Stream,
+    sender: mpsc::Sender<Option<Request>>,
+    admin: Option<AdminAccess>,
+    slot: tokio::sync::OwnedSemaphorePermit,
+    limits: Limits,
+    deadline: Instant,
+    trusted: bool,
+    decoded: DecodedRequest,
+) -> Result<()> {
     if admin.is_none() && !trusted && !member_read_allowed(&decoded) {
         let response = bee_control_protocol::error_response(
             Some(&decoded.id),
@@ -158,7 +173,26 @@ pub(super) async fn serve_connection(
         slot
     };
     let deadline = if wait { Instant::now() + WAIT_DEADLINE } else { deadline };
-    submit(stream, sender, admin, decoded, deadline, trusted).await
+    let request = submit(stream, sender, admin, decoded, deadline, trusted);
+    if !wait {
+        return request.await;
+    }
+    // 仅取消只读等待，不能根据断连推断写请求是否已经执行。
+    tokio::select! {
+        biased;
+        _ = wait_disconnect(stream) => Ok(()),
+        result = request => result,
+    }
+}
+
+async fn wait_disconnect(stream: &impl Stream) {
+    hangup(stream).await;
+    // Unix 客户端可在完整请求后关闭写侧，EOF 不代表无法接收响应。
+    // 此后可读事件会一直就绪，只在等待期限内低频检查完整挂断。
+    #[cfg(unix)]
+    while !stream.reply_closed() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// 一帧最多等五秒的写窗口；订阅总期限在此同时生效。

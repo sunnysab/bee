@@ -3,6 +3,12 @@
 //! 协议只做字节与类型的互转，不打开 socket，也不按方法执行业务。生成的 Rust 类型不
 //! 直接作为稳定 SDK 或前端模型；`bee` 客户端与 Apiary 在各自边界转换。
 
+/// 普通请求、提交等待和事件订阅分别计费，客户端与服务端使用相同的管道编号范围。
+pub const ORDINARY_CONNECTIONS: usize = 8;
+pub const COMMIT_WAITERS: usize = 32;
+pub const EVENT_STREAMS: usize = 2;
+pub const ADMIN_PIPE_SLOTS: usize = ORDINARY_CONNECTIONS + COMMIT_WAITERS + EVENT_STREAMS;
+
 pub mod auth;
 pub mod codec;
 pub mod error;

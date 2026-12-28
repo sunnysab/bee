@@ -24,7 +24,9 @@ use std::{
     path::PathBuf,
     sync::Arc,
 };
-use std::{io, path::Path, sync::Mutex, time::Duration};
+#[cfg(any(unix, test))]
+use std::{io, path::Path};
+use std::{sync::Mutex, time::Duration};
 #[path = "control/framing.rs"]
 mod framing;
 #[cfg(windows)]
@@ -32,12 +34,12 @@ mod framing;
 mod windows;
 
 use framing::{Stream, read_frame, write_frame};
-#[cfg(unix)]
+
 #[path = "control/streaming.rs"]
 mod streaming;
 #[cfg(unix)]
 use streaming::{Limits, serve_connection};
-#[cfg(unix)]
+
 pub(crate) use streaming::{MAX_STREAMS, MAX_WAITERS, Subscription};
 #[cfg(unix)]
 use tokio::{
@@ -54,7 +56,7 @@ pub use windows::Server;
 
 pub const MAX_INPUT: usize = frame::MAX_REQUEST;
 
-const CONNECTIONS: usize = 8;
+const CONNECTIONS: usize = bee_control_protocol::ORDINARY_CONNECTIONS;
 const DEADLINE: Duration = bee_control_protocol::DEADLINE;
 const WAIT_DEADLINE: Duration = bee_control_protocol::WAIT_DEADLINE;
 
@@ -337,7 +339,6 @@ pub struct Request {
     pub trusted: bool,
     /// 本机订阅连接的内部动作：只由订阅连接构造，这个分支不从协议请求映射，
     /// 外部请求无法选到它，也没有同名方法可以伪造。
-    #[cfg(unix)]
     pub subscription: Option<Subscription>,
 }
 
@@ -627,7 +628,7 @@ async fn submit(
                 reply,
                 admin,
                 trusted,
-                #[cfg(unix)]
+
                 subscription: None,
             }))
             .await

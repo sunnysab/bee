@@ -350,6 +350,8 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
         stopped_event,
     } = platform;
     #[cfg(windows)]
+    let mut rpc = crate::service::mgmt_api::Dispatcher::new(statistics_mode)?;
+    #[cfg(windows)]
     let Platform {
         mut service_stop,
         mut console_stop,
@@ -672,6 +674,17 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
                 }
             }
             #[cfg(windows)]
+            {
+                let view = local::Context {
+                    wall,
+                    now,
+                    mode,
+                    startup_ready: ready,
+                    host: host.as_ref(),
+                };
+                rpc.tick(node, wall, now, view.route_version(node)).await;
+            }
+            #[cfg(windows)]
             if let Some(host) = host.as_mut() {
                 host.pump(node, wall, now)?;
             }
@@ -744,13 +757,11 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
                     decoded,
                     reply,
                     trusted,
-                    #[cfg(target_os = "linux")]
                     admin,
-                    #[cfg(target_os = "linux")]
                     mut subscription,
                     ..
                 } = input;
-                #[cfg(target_os = "linux")]
+
                 // 订阅连接的内部动作先于请求分派：它只由本机已认证连接构造，
                 // 外部请求没有对应分支。已登记的后续拉取在这里消费；首帧登记继续走
                 // 下面的 typed 分派，由 `handle` 建位置并用同一授权视图回帧。
@@ -762,10 +773,13 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
                     {
                         let mut context = crate::service::mgmt_api::Context {
                             node,
+                            #[cfg(target_os = "linux")]
                             connectivity,
                             wall,
                             now,
+                            #[cfg(target_os = "linux")]
                             bridge: &bridge,
+                            #[cfg(target_os = "linux")]
                             running: Running::new(
                                 &mut proxies,
                                 &mut exposures,
@@ -774,6 +788,14 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
                                 guest.as_ref(),
                             )
                             .with_startup_ready(ready),
+                            #[cfg(windows)]
+                            view: local::Context {
+                                wall,
+                                now,
+                                mode,
+                                startup_ready: ready,
+                                host: host.as_ref(),
+                            },
                         };
                         rpc.subscription(number, next, reply, &mut context);
                     }
@@ -858,12 +880,7 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
                     }
                     continue;
                 }
-                #[cfg(windows)]
-                {
-                    let response = command(node, &decoded, &context, statistics_mode);
-                    let _ = reply.send(response);
-                }
-                #[cfg(target_os = "linux")]
+
                 {
                     if let Some(request) = crate::service::mgmt_api::parse_decoded(&decoded, admin.is_some()) {
                         match request {
@@ -873,10 +890,13 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
                             Ok(request) => {
                                 let mut context = crate::service::mgmt_api::Context {
                                     node,
+                                    #[cfg(target_os = "linux")]
                                     connectivity,
                                     wall,
                                     now,
+                                    #[cfg(target_os = "linux")]
                                     bridge: &bridge,
+                                    #[cfg(target_os = "linux")]
                                     running: Running::new(
                                         &mut proxies,
                                         &mut exposures,
@@ -885,10 +905,16 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
                                         guest.as_ref(),
                                     )
                                     .with_startup_ready(ready),
+                                    #[cfg(windows)]
+                                    view: context,
                                 };
-                                if let Some((reply, id, journal, key)) =
-                                    rpc.handle(request, reply, admin, subscription, &mut context)
-                                {
+                                let stop = rpc.handle(request, reply, admin, subscription, &mut context);
+                                #[cfg(windows)]
+                                if let Some(never) = stop {
+                                    match never {}
+                                }
+                                #[cfg(target_os = "linux")]
+                                if let Some((reply, id, journal, key)) = stop {
                                     *stop_reply = Some(PendingStop::Management(Box::new(ManagementStop {
                                         reply,
                                         id,
@@ -1015,9 +1041,9 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
     if host.is_some() {
         node.withdraw_address_forwarding();
     }
+    rpc.cancel_waiters();
     #[cfg(target_os = "linux")]
     let reload_cleanup = {
-        rpc.cancel_waiters();
         inputs.stop_accepting();
         rpc.shutdown_journal().await;
         rpc.shutdown_reload().await
