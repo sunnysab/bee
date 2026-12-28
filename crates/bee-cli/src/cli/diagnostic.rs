@@ -142,6 +142,7 @@ pub(crate) fn hint(code: &str) -> Option<&'static str> {
         "PEERING_GRANT_SYNC_FAILED" => {
             "跨网授权文件已替换，但目录同步失败，尚不能确认已持久化。请先核对磁盘上的授权版本。"
         }
+        "SERVICE_PROXY_VIP_UNAVAILABLE" => "请先确认宿主已配置该服务对应的 VIP，Bee 不自动分配代理地址。",
         "EXPOSURE_DISABLED" => "当前成员配置未启用 Exposure，请核对 exposure_enabled。",
         "EXPOSURE_REQUIRES_HOST_MODE" | "GUEST_HOST_REQUIRES_HOST_MODE" | "PROXY_REQUIRES_HOST_MODE" => {
             "该功能需要 host 模式，请使用 --mode host 或调整成员配置。"

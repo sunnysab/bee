@@ -1,5 +1,5 @@
 //! 本地节点与配置操作：读取补丁、校验参数后才建立控制连接。
-use super::{Client, bad, read_bounded};
+use super::{Client, bad, directory::id, read_bounded};
 use crate::cli::endpoint::Connection;
 use clap::Subcommand;
 use std::path::PathBuf;
@@ -32,6 +32,68 @@ impl Node {
         }
     }
 }
+#[derive(Subcommand)]
+pub(super) enum Proxy {
+    /// 按已有服务定义启动本机代理。
+    Start {
+        #[arg(long, value_parser = id::<16>)]
+        service: [u8; 16],
+        /// 使用 IPv6 监听，默认使用 IPv4。
+        #[arg(long)]
+        ipv6: bool,
+    },
+    /// 停止本机代理。
+    Stop(ServiceId),
+    /// 查看本机代理运行状态。
+    Status(ServiceId),
+}
+
+#[derive(clap::Args)]
+pub(super) struct ServiceId {
+    #[arg(long, value_parser = id::<16>)]
+    service: [u8; 16],
+}
+
+impl Proxy {
+    pub(super) fn run(self, connection: Connection) -> anyhow::Result<()> {
+        let client = Client::connect(connection)?;
+        let proxy = client.rpc.proxy();
+        match self {
+            Self::Start { service, ipv6 } => client.output_mutation(&Client::value(&proxy.start(&service, ipv6)?)?),
+            Self::Stop(args) => client.output_mutation(&Client::value(&proxy.stop(&args.service)?)?),
+            Self::Status(args) => client.output(&Client::value(&proxy.status(&args.service)?)?),
+        }
+    }
+}
+
+#[derive(Subcommand)]
+pub(super) enum Exposure {
+    /// 按已有租约启动监听。
+    Start(ExposureId),
+    /// 停止本机监听。
+    Stop(ExposureId),
+    /// 查看租约对应的运行和监听状态。
+    Status(ExposureId),
+}
+
+#[derive(clap::Args)]
+pub(super) struct ExposureId {
+    #[arg(long, value_parser = id::<16>)]
+    exposure: [u8; 16],
+}
+
+impl Exposure {
+    pub(super) fn run(self, connection: Connection) -> anyhow::Result<()> {
+        let client = Client::connect(connection)?;
+        let exposure = client.rpc.exposure();
+        match self {
+            Self::Start(args) => client.output_mutation(&Client::value(&exposure.start(&args.exposure)?)?),
+            Self::Stop(args) => client.output_mutation(&Client::value(&exposure.stop(&args.exposure)?)?),
+            Self::Status(args) => client.output(&Client::value(&exposure.status(&args.exposure)?)?),
+        }
+    }
+}
+
 #[derive(clap::Args)]
 pub(super) struct Patch {
     /// 并发条件，默认使用当前运行配置代次。

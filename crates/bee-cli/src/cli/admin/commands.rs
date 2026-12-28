@@ -17,6 +17,12 @@ enum Domain {
     /// 检查和重载节点配置
     #[command(subcommand)]
     Config(super::local::Config),
+    /// 管理本机服务代理
+    #[command(subcommand)]
+    Proxy(super::local::Proxy),
+    /// 按有效租约管理本机端口暴露
+    #[command(subcommand)]
+    Exposure(super::local::Exposure),
     #[cfg_attr(target_os = "linux", doc = "管理治理操作与离线轮换")]
     #[cfg_attr(windows, doc = "管理治理操作")]
     #[command(subcommand)]
@@ -69,6 +75,8 @@ impl Admin {
         match self.domain {
             Domain::Node(op) => op.run(self.connection),
             Domain::Config(op) => op.run(self.connection),
+            Domain::Proxy(op) => op.run(self.connection),
+            Domain::Exposure(op) => op.run(self.connection),
             Domain::Governance(op) => op.run(self.connection),
             Domain::Dns(op) => op.run(self.connection),
             Domain::Member(op) => op.run(self.connection),

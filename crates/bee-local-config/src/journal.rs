@@ -92,7 +92,6 @@ impl Journal {
     }
 
     /// Opens an existing journal without initializing a missing store.
-    #[cfg(any(test, target_os = "linux", target_os = "android"))]
     pub fn open_existing(path: &Path, network: NetworkId, owner: NodeId) -> Result<Self> {
         Self::open_inner(path, network, owner, false, None)
     }

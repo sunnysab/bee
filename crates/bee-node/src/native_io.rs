@@ -328,6 +328,26 @@ impl NativeIo {
         }
     }
 
+    /// 暴露监听必须沿用当前传输策略、已核验的物理网卡和当前 UDP 绑定代次。
+    #[cfg(windows)]
+    pub(crate) fn exposure_permit(&self, socket: &runtime::Io<UdpSocket>) -> Result<HostPermit> {
+        if let Some(permit) = &self.native {
+            permit.check_socket(socket)?;
+            return Ok(permit.clone());
+        }
+        self.check_direct_socket(socket, false)?;
+        let (interface, generation) = self
+            .direct_interfaces
+            .iter()
+            .flatten()
+            .find(|(_, generation)| *generation == socket.generation())
+            .ok_or(Error::Rpc(RpcFailure::WindowsSocketUnauthorized))?;
+        let interface = interface
+            .clone()
+            .ok_or(Error::Rpc(RpcFailure::WindowsInterfaceDenied))?;
+        Ok(HostPermit::new(self.policy.clone())?.with_interfaces(vec![(interface, *generation)]))
+    }
+
     #[cfg(target_os = "windows")]
     pub(crate) fn direct_interface_tracked(&self, socket: &runtime::Io<UdpSocket>) -> bool {
         self.direct_interfaces

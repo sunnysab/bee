@@ -81,7 +81,6 @@ fn page_limit(limit: Option<u32>, max: usize) -> Result<usize> {
 }
 
 impl Dispatcher {
-    #[cfg(target_os = "linux")]
     pub(super) fn service_list(
         &self,
         method: Method,
@@ -590,11 +589,9 @@ impl Dispatcher {
     }
 }
 // The former JSON objects were sorted lexically; preserve that ordering without JSON records.
-#[cfg(target_os = "linux")]
 fn decimal_order(a: Option<u32>, b: Option<u32>) -> std::cmp::Ordering {
     a.map(|v| format!("{v}}}")).cmp(&b.map(|v| format!("{v}}}")))
 }
-#[cfg(target_os = "linux")]
 fn compare_definitions(a: &proto::ServiceDefinitionRecord, b: &proto::ServiceDefinitionRecord) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     let delegates = if a.delegates.is_empty() || b.delegates.is_empty() {

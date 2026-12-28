@@ -17,6 +17,8 @@ use self::running::{
     ManagedExposure, ManagedProxy, RetiringProxies, maintain_exposures, maintain_proxies, pause_proxies,
     retire_exposure,
 };
+#[cfg(test)]
+use super::guest::commands::keys;
 use super::local_protocol as local;
 use super::{bridge::Bridge, member_config, *};
 #[cfg(test)]
@@ -33,9 +35,6 @@ use crate::member_status::{
 #[cfg(test)]
 use crate::status::{PeerStatus, bound_device, diagnostics, peer_status};
 use crate::status::{mesh_status, path_metrics, scheduler_status};
-pub(super) type Id = String;
-#[cfg(test)]
-use super::guest::commands::keys;
 use bee_core::NodeId;
 #[cfg(test)]
 use serde_json::Value;

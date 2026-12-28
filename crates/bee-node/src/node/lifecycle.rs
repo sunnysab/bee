@@ -171,16 +171,15 @@ impl Node {
         self.path_runtime.source_paths.clear();
         self.path_runtime.policy.live_neighbors.clear();
         self.path_runtime.policy.allow_relay = false;
-        // Enrollment 与管理面在 Linux 和 Windows 都存在；授权关闭后必须一并释放。
-        // service plane 只在 Linux 上存在，Android 没有对应物。
+        // 授权关闭后同时释放成员、治理与服务面。
         #[cfg(any(target_os = "linux", windows))]
         {
             self.enrollment = None;
             self.management_plane = None;
+            self.service_plane = None;
         }
         #[cfg(target_os = "linux")]
         {
-            self.service_plane = None;
             self.clear_guest_gateway();
         }
         #[cfg(all(any(target_os = "linux", windows), feature = "connectivity-dht"))]

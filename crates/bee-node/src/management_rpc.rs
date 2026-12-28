@@ -1095,8 +1095,6 @@ pub enum PolicyPut {
 }
 
 impl PolicyPut {
-    /// 作用域拆分只在 Linux 管理 API 的写路径上使用。
-    #[cfg(target_os = "linux")]
     pub(crate) fn into_scoped_parts(self) -> Result<(policy::Event, u64, Scope)> {
         let (expected, dto) = match self {
             Self::Service(dto) => (1, dto),

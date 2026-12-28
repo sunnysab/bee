@@ -135,7 +135,6 @@ impl Dispatcher {
         context: &mut Context<'_>,
     ) -> Outcome {
         let (wall, now) = (context.wall, context.now);
-        #[cfg(target_os = "linux")]
         let running = &context.running;
         let node = &mut *context.node;
         match method {
@@ -462,6 +461,7 @@ impl Dispatcher {
                         }
                     }
                     op.verify(network, epoch, wall)?;
+                    running.pause_forwarding();
                     node.submit_config(op, wall, now)
                 })();
                 if let Err(error) = &submitted {
@@ -523,7 +523,6 @@ impl Dispatcher {
                 })?))
             }
             // 两个只读运行状态：只读本机当前运行表与既有租约索引。
-            #[cfg(target_os = "linux")]
             Method::ProxyStatus => {
                 let service = target.resource(&params, "service")?;
                 if let Some(view) = running.proxy(&service) {
@@ -546,7 +545,6 @@ impl Dispatcher {
                     backends: None,
                 })?))
             }
-            #[cfg(target_os = "linux")]
             Method::ExposureStatus => {
                 let id = target.resource(&params, "exposure")?;
                 let service = exposure_service(&id, node, running, wall)?;
@@ -565,7 +563,6 @@ impl Dispatcher {
             }
             // Exposure 启停只改本机运行表。启动沿用授权时同一映射：plan、来源、期限和原生
             // permit 都由既有 owner 路径给出，plan 解析出的服务与授权范围不同即拒绝。
-            #[cfg(target_os = "linux")]
             Method::ExposureStart => {
                 let id = target.resource(&params, "exposure")?;
                 let service = exposure_service(&id, node, &context.running, wall)?;
@@ -578,7 +575,6 @@ impl Dispatcher {
                 })?))
             }
             // 已知但不在运行表时原位返回同一结果；未知仍由第一道授权按既有状态语义拒绝。
-            #[cfg(target_os = "linux")]
             Method::ExposureStop => {
                 let id = target.resource(&params, "exposure")?;
                 context.running.stop_exposure(id);
@@ -588,7 +584,6 @@ impl Dispatcher {
                 })?))
             }
             // 本机代理启停只改运行表：监听地址与 backend 全由既有 plan 派生，不接受自报。
-            #[cfg(target_os = "linux")]
             Method::ProxyStart => {
                 let service = target.resource(&params, "service")?;
                 let Operation::ProxyStart(p) = &params else { return Err(BAD) };
@@ -603,7 +598,6 @@ impl Dispatcher {
                 })?))
             }
             // 已授权但当前不在运行表时同样报告 `stopped`：不以未命中运行表拒绝。
-            #[cfg(target_os = "linux")]
             Method::ProxyStop => {
                 let service = target.resource(&params, "service")?;
                 let _ = context.running.stop_proxy(service);
@@ -613,7 +607,6 @@ impl Dispatcher {
                     listen: None,
                 })?))
             }
-            #[cfg(target_os = "linux")]
             Method::ServicesDefinitionTemplate => {
                 Ok(Reply::ServicesDefinitionTemplate(wire(ServiceDefinitionTemplate {
                     network: node.trust.network,
@@ -621,7 +614,6 @@ impl Dispatcher {
                     usage: "service = first 16 bytes of BLAKE3(\"mesh-service-id-v1\\0\" || network || member_public || namespace)".to_owned(),
                 })?))
             }
-            #[cfg(target_os = "linux")]
             Method::ServicesList | Method::ServicesCandidates => {
                 self.service_list(method, params, admin.ok_or(DENIED)?, context)
             }
@@ -696,7 +688,6 @@ impl Dispatcher {
         }
     }
 }
-#[cfg(target_os = "linux")]
 fn service_definition(dto: ServiceDefinitionPut, node: &Node) -> Result<(registry::Definition, u64)> {
     let service = registry::service_id(node.trust.network, &node.identity.public(), &dto.definition.namespace.0);
     if dto.definition.service.is_some_and(|provided| provided.0 != service) {
@@ -705,7 +696,6 @@ fn service_definition(dto: ServiceDefinitionPut, node: &Node) -> Result<(registr
     Ok(dto.definition.into_parts(service))
 }
 
-#[cfg(target_os = "linux")]
 fn service_scope(method: Method, params: &Operation, node: &Node, wall: u64, recorded: bool) -> Result<Scope> {
     // 服务存储必须可用；管理账号的授权不替代本机成员的签名权限。
     node.service_store_healthy()?;
@@ -752,7 +742,6 @@ fn service_scope(method: Method, params: &Operation, node: &Node, wall: u64, rec
 ///
 /// 回读已持久结果时仍经过本函数与当前授权；晚期声明不因回读重新变成新请求，也不能因回读
 /// 获得超出当前授权的权限。
-#[cfg(target_os = "linux")]
 fn exposure_lease(params: &Operation, node: &Node, wall: u64, recorded: bool) -> Result<(Lease, u64)> {
     node.service_store_healthy()?;
     let Operation::ExposureLease(p) = params else {
@@ -769,7 +758,6 @@ fn exposure_lease(params: &Operation, node: &Node, wall: u64, recorded: bool) ->
 }
 
 /// 本机代理启动时监听已被占用属于状态冲突；其余已知拒绝在产生点已是强类型错误。
-#[cfg(target_os = "linux")]
 pub(super) fn proxy_failure(err: Error) -> Error {
     match err {
         Error::Io(error) if error.kind() == std::io::ErrorKind::AddrInUse => Error::Rpc(RpcFailure::Conflict),
@@ -782,7 +770,6 @@ pub(super) fn proxy_failure(err: Error) -> Error {
 /// 运行项来自已经通过 `exposure_plan` 校验的 plan；未运行时只读接收或恢复时已验签的索引，
 /// 不重新验签、不推进时钟。缺失、过期和歧义都与无权一致，绝不改写成别的服务；
 /// 只有事实存储本身的读取失败保留为不可用。
-#[cfg(target_os = "linux")]
 fn exposure_service(id: &[u8; 16], node: &Node, running: &runtime::Running<'_>, wall: u64) -> Result<[u8; 16]> {
     match running.exposure_service(id) {
         Some(service) => Ok(service),
@@ -790,7 +777,6 @@ fn exposure_service(id: &[u8; 16], node: &Node, running: &runtime::Running<'_>, 
     }
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn submit_object(method: Method, params: Operation, context: &mut Context<'_>) -> Result<[u8; 32]> {
     let (wall, now) = (context.wall, context.now);
     match method {
@@ -845,7 +831,7 @@ pub(super) fn authorize(
     node: &Node,
     wall: u64,
     recorded: bool,
-    #[cfg(target_os = "linux")] running: Option<&runtime::Running<'_>>,
+    running: Option<&runtime::Running<'_>>,
 ) -> Result<()> {
     let (params, target) = input;
     let Some(admin) = admin else {
@@ -1028,13 +1014,11 @@ pub(super) fn authorize(
             }
             true
         }
-        #[cfg(target_os = "linux")]
         Method::ServicesDefinitionPut | Method::ServicesInstancePut | Method::ServicesWithdraw => {
             let scope = service_scope(method, params, node, wall, recorded)?;
             let signer = principal_id(&node.identity.public());
             permits(PUBLISH_SERVICES, scope) && state.permits(signer, PUBLISH_SERVICES, scope, wall)
         }
-        #[cfg(target_os = "linux")]
         Method::ServicesPolicyPut => {
             node.service_store_healthy()?;
             let Operation::ServicesPolicyPut(p) = params else {
@@ -1064,7 +1048,6 @@ pub(super) fn authorize(
             PUBLISH_SERVICES,
             Scope::Resource(target.resource(params, "service")?.try_into()?),
         ),
-        #[cfg(target_os = "linux")]
         Method::ExposureStatus => {
             let running = running.ok_or(DENIED)?;
             let id = target.resource(params, "exposure")?;
@@ -1097,7 +1080,6 @@ pub(super) fn authorize(
         }
         // 本机 Exposure 租约声明只保存声明：管理员与本机成员签名者分别需要该租约所声明服务
         // 资源的 `PUBLISH_SERVICES`，与 ExposureID 无关。
-        #[cfg(target_os = "linux")]
         Method::ExposureLease => {
             let (lease, _) = exposure_lease(params, node, wall, recorded)?;
             let scope = Scope::Resource(lease.service.try_into()?);
@@ -1107,7 +1089,6 @@ pub(super) fn authorize(
         // 启动要求管理员和实际本机成员签名者都在该 ExposureID 唯一可证明的服务资源上持有
         // `PUBLISH_SERVICES`。映射与 `exposure.status` 相同：未知、过期和歧义与无权一致，
         // 读取运行表和已验签租约索引都不推进时钟。
-        #[cfg(target_os = "linux")]
         Method::ExposureStart => {
             let running = running.ok_or(DENIED)?;
             let service = exposure_service(&target.resource(params, "exposure")?, node, running, wall)?;
@@ -1117,7 +1098,6 @@ pub(super) fn authorize(
         }
         // 停止只要求管理员在同一映射上持有 `PUBLISH_SERVICES`：不要求本机签名者，也没有
         // `local_operator` 例外；治理视图不可用时整条请求不可用。
-        #[cfg(target_os = "linux")]
         Method::ExposureStop => {
             let running = running.ok_or(DENIED)?;
             let service = exposure_service(&target.resource(params, "exposure")?, node, running, wall)?;
@@ -1145,8 +1125,6 @@ pub(super) fn authorize(
         | Method::ObservabilityRouting
         | Method::ObservabilityStatistics
         | Method::ObservabilityNodes => network(DELEGATE_ADMIN),
-        #[cfg(windows)]
-        _ => return Err(Error::Rpc(RpcFailure::Unsupported)),
     };
     if permitted { Ok(()) } else { Err(DENIED) }
 }

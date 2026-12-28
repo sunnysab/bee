@@ -30,6 +30,7 @@ pub(super) struct Platform<'a> {
 }
 #[cfg(windows)]
 pub(super) struct Platform<'a> {
+    pub(super) exposure_enabled: bool,
     pub(super) rpc: &'a mut crate::service::mgmt_api::Dispatcher,
     pub(super) service_stop: Option<oneshot::Receiver<()>>,
     pub(super) console_stop: Option<oneshot::Receiver<()>>,
@@ -75,11 +76,11 @@ enum LocalOutcome {
     Deferred(Result<bee_control_protocol::proto::Response>),
 }
 
-#[cfg(target_os = "linux")]
 struct Services<'a> {
     proxies: &'a mut std::collections::BTreeMap<[u8; 16], ManagedProxy>,
     exposures: &'a mut std::collections::BTreeMap<[u8; 16], ManagedExposure>,
     retiring: &'a mut RetiringProxies,
+    #[cfg(target_os = "linux")]
     guest: Option<&'a crate::service::guest::member::Member>,
     exposure_enabled: bool,
 }
@@ -89,17 +90,16 @@ fn dispatch(
     id: &String,
     context: &local::Context<'_>,
     statistics_mode: &'static str,
-    #[cfg(target_os = "linux")] services: Services<'_>,
+    services: Services<'_>,
 ) -> LocalOutcome {
-    #[cfg(target_os = "linux")]
     let Services {
         proxies,
         exposures,
         retiring,
+        #[cfg(target_os = "linux")]
         guest,
         exposure_enabled,
     } = services;
-    #[cfg(target_os = "linux")]
     let (wall, now, host_mode) = (context.wall, context.now, context.mode == Mode::Host);
     match command {
         #[cfg(feature = "connectivity-dht")]
@@ -115,37 +115,39 @@ fn dispatch(
             bee_control_protocol::proto::response::Outcome::LocalDhtSecretRotate,
         )),
 
-        #[cfg(target_os = "linux")]
         Command::Definition(params) => LocalOutcome::Deferred(local_success(
             id,
             local::definition(node, &params, wall, now),
             bee_control_protocol::proto::response::Outcome::LocalDefinition,
         )),
 
-        #[cfg(target_os = "linux")]
         Command::Instance(params) => LocalOutcome::Deferred(local_success(
             id,
             local::instance(node, &params, wall, now),
             bee_control_protocol::proto::response::Outcome::LocalInstance,
         )),
 
-        #[cfg(target_os = "linux")]
         Command::Policy(params) => LocalOutcome::Deferred(local_success(
             id,
             local::policy(node, &params, wall, now),
             bee_control_protocol::proto::response::Outcome::LocalPolicy,
         )),
 
-        #[cfg(target_os = "linux")]
         Command::Candidates(params) => LocalOutcome::Deferred(local_success(
             id,
             local::candidates(node, &params, wall, now),
             bee_control_protocol::proto::response::Outcome::LocalCandidates,
         )),
 
-        #[cfg(target_os = "linux")]
         Command::Proxy(params) => {
-            let mut running = Running::new(proxies, exposures, retiring, host_mode, guest);
+            let mut running = Running::new(
+                proxies,
+                exposures,
+                retiring,
+                host_mode,
+                #[cfg(target_os = "linux")]
+                guest,
+            );
             let result = running
                 .bind_proxy(node, params.service.0, params.ipv6, wall, now)
                 .map(|listen| LocalProxyStarted {
@@ -159,9 +161,15 @@ fn dispatch(
             ))
         }
 
-        #[cfg(target_os = "linux")]
         Command::StopProxy(params) => {
-            let mut running = Running::new(proxies, exposures, retiring, host_mode, guest);
+            let mut running = Running::new(
+                proxies,
+                exposures,
+                retiring,
+                host_mode,
+                #[cfg(target_os = "linux")]
+                guest,
+            );
             let result = if running.stop_proxy(params.service.0) {
                 Ok(LocalProxyStopped {
                     service: params.service,
@@ -176,7 +184,6 @@ fn dispatch(
             ))
         }
 
-        #[cfg(target_os = "linux")]
         Command::ProxyStatus(params) => {
             let result = proxies
                 .get(&params.service.0)
@@ -208,19 +215,24 @@ fn dispatch(
             ))
         }
 
-        #[cfg(target_os = "linux")]
         Command::ExposureLease(params) => LocalOutcome::Deferred(local_success(
             id,
             local::exposure_lease(node, &params, wall, now),
             bee_control_protocol::proto::response::Outcome::LocalExposureLease,
         )),
 
-        #[cfg(target_os = "linux")]
         Command::Expose(params) => {
             let result = if !exposure_enabled {
                 Err(Error::Service(bee_core::ServiceError::ExposureDisabled))
             } else {
-                let mut running = Running::new(proxies, exposures, retiring, host_mode, guest);
+                let mut running = Running::new(
+                    proxies,
+                    exposures,
+                    retiring,
+                    host_mode,
+                    #[cfg(target_os = "linux")]
+                    guest,
+                );
                 running
                     .bind_exposure(node, params.exposure.0, None, wall, now)
                     .map(|listen| LocalExposed {
@@ -235,7 +247,6 @@ fn dispatch(
             ))
         }
 
-        #[cfg(target_os = "linux")]
         Command::ExposureStatus(params) => {
             let status = exposures.get(&params.exposure.0).map_or(
                 LocalExposureStatus::Stopped {
@@ -261,7 +272,6 @@ fn dispatch(
             ))
         }
 
-        #[cfg(target_os = "linux")]
         Command::StopExposure(params) => {
             let result = if retire_exposure(exposures, retiring, params.exposure.0) {
                 Ok(LocalExposureStopped {})
@@ -275,14 +285,12 @@ fn dispatch(
             ))
         }
 
-        #[cfg(target_os = "linux")]
         Command::Withdraw(params) => LocalOutcome::Deferred(local_success(
             id,
             local::withdraw(node, &params, wall, now),
             bee_control_protocol::proto::response::Outcome::LocalWithdraw,
         )),
 
-        #[cfg(target_os = "linux")]
         Command::Revoke(params) => LocalOutcome::Deferred(local_success(
             id,
             local::revoke(node, &params, wall, now),
@@ -350,6 +358,7 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
     } = platform;
     #[cfg(windows)]
     let Platform {
+        exposure_enabled,
         rpc,
         mut service_stop,
         mut console_stop,
@@ -359,26 +368,20 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
         host,
         mut bindings,
     } = platform;
-    #[cfg(target_os = "linux")]
     let host_mode = mode == Mode::Host;
     let mut queued_command = None;
-    #[cfg(target_os = "linux")]
     let mut deferred_response: Option<(
         Result<bee_control_protocol::proto::Response>,
-        Id,
+        String,
         oneshot::Sender<bee_control_protocol::proto::Response>,
     )> = None;
-    #[cfg(target_os = "linux")]
     let mut proxies = std::collections::BTreeMap::<[u8; 16], ManagedProxy>::new();
-    #[cfg(target_os = "linux")]
     let mut exposures = std::collections::BTreeMap::<[u8; 16], ManagedExposure>::new();
-    #[cfg(target_os = "linux")]
     let mut retiring = RetiringProxies::default();
     #[cfg(target_os = "linux")]
     let mut establishing = EstablishState::default();
     #[cfg(target_os = "linux")]
     let mut udp_buffer = vec![[0; 65536]; crate::native::UDP_BATCH];
-    #[cfg(target_os = "linux")]
     let mut next_proxy_refresh = 0;
     #[cfg(target_os = "linux")]
     let mut next_bind_refresh = 0;
@@ -462,7 +465,6 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
                 _ = wait_stop(&mut service_stop, &mut console_stop) => break,
                 _ = std::future::ready(()) => {}
             }
-            #[cfg(target_os = "linux")]
             retiring.reap(false).await?;
             let now = start.elapsed().as_millis() as u64;
             let wall = wall()?;
@@ -575,11 +577,12 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
                     }
                 }
             }
+            if node.management_pending() || node.service_pending() {
+                pause_proxies(&proxies, &exposures);
+                next_proxy_refresh = now;
+            }
             if let Some(server) = dns.as_ref() {
-                #[cfg(target_os = "linux")]
                 let listeners = running::dns_listeners(node, &proxies);
-                #[cfg(windows)]
-                let listeners = [];
                 dns_published.publish(node, server, listeners);
             }
             #[cfg(target_os = "linux")]
@@ -595,10 +598,6 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
                     return Err(Error::ServiceRuntime(
                         bee_core::ServiceRuntimeError::NativeCapabilityClosed,
                     ));
-                }
-                if node.management_pending() || node.service_pending() {
-                    pause_proxies(&proxies, &exposures);
-                    next_proxy_refresh = now;
                 }
                 if !node.transports.tcp_only && bridge.tun_name().is_some() {
                     let overhead = node.peering_tun_overhead(wall);
@@ -681,12 +680,19 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
                     connectivity,
                     wall,
                     now,
+                    running: Running::new(&mut proxies, &mut exposures, &mut retiring, host_mode)
+                        .with_startup_ready(ready),
                     view,
                 };
                 if let Some(stop) = rpc.poll_journal(&mut context).await {
                     *stop_reply = Some(PendingStop::Management(Box::new(stop)));
                     break;
                 }
+            }
+            // 管理日志完成后可能刚提交新的治理或服务对象，不能等下一轮轮询才发现。
+            if node.management_pending() || node.service_pending() {
+                pause_proxies(&proxies, &exposures);
+                next_proxy_refresh = now;
             }
             #[cfg(windows)]
             if let Some(host) = host.as_mut() {
@@ -703,8 +709,8 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
                     }
                 }
             }
-            #[cfg(target_os = "linux")]
             {
+                #[cfg(target_os = "linux")]
                 if let Some(active) = &mut guest
                     && let Err(error) = active.pump(node, wall, now)
                 {
@@ -744,7 +750,6 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
                     _ = wait_stop(&mut service_stop, &mut console_stop) => break 'round,
                     _ = std::future::ready(()) => {}
                 }
-                #[cfg(target_os = "linux")]
                 if node.service_pending() || deferred_response.is_some() {
                     break;
                 }
@@ -782,12 +787,12 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
                             now,
                             #[cfg(target_os = "linux")]
                             bridge: &bridge,
-                            #[cfg(target_os = "linux")]
                             running: Running::new(
                                 &mut proxies,
                                 &mut exposures,
                                 &mut retiring,
                                 host_mode,
+                                #[cfg(target_os = "linux")]
                                 guest.as_ref(),
                             )
                             .with_startup_ready(ready),
@@ -837,11 +842,11 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
                                 &id,
                                 &context,
                                 statistics_mode,
-                                #[cfg(target_os = "linux")]
                                 Services {
                                     proxies: &mut proxies,
                                     exposures: &mut exposures,
                                     retiring: &mut retiring,
+                                    #[cfg(target_os = "linux")]
                                     guest: guest.as_ref(),
                                     exposure_enabled,
                                 },
@@ -851,7 +856,6 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
                                     let _ = reply.send(response);
                                 }
                                 LocalOutcome::Deferred(result) => {
-                                    #[cfg(target_os = "linux")]
                                     {
                                         if node.management_pending() || node.service_pending() {
                                             pause_proxies(&proxies, &exposures);
@@ -894,12 +898,12 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
                                     now,
                                     #[cfg(target_os = "linux")]
                                     bridge: &bridge,
-                                    #[cfg(target_os = "linux")]
                                     running: Running::new(
                                         &mut proxies,
                                         &mut exposures,
                                         &mut retiring,
                                         host_mode,
+                                        #[cfg(target_os = "linux")]
                                         guest.as_ref(),
                                     )
                                     .with_startup_ready(ready),
@@ -922,7 +926,6 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
                     ));
                 }
             }
-            #[cfg(target_os = "linux")]
             let commands_enabled = queued_command.is_none() && deferred_response.is_none() && !node.service_pending();
             #[cfg(target_os = "linux")]
             let delay = {
@@ -942,8 +945,6 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
                 }
                 delay
             };
-            #[cfg(windows)]
-            let commands_enabled = true;
             #[cfg(windows)]
             let delay = Duration::from_millis(if node.bench.running() { 10 } else { 50 });
             #[cfg(target_os = "linux")]
@@ -1002,6 +1003,12 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
         Ok(())
     };
     let result: Result<()> = work.await;
+    for entry in exposures.values() {
+        entry.proxy.cancel();
+    }
+    for entry in proxies.values() {
+        entry.proxy.cancel();
+    }
     #[cfg(windows)]
     if stop_reply.is_some()
         && let Some(stopping) = stopping
@@ -1044,10 +1051,39 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
     let connectivity_cleanup = connectivity::shutdown(node).await;
     #[cfg(all(windows, feature = "connectivity-mapping"))]
     let connectivity_cleanup = connectivity_cleanup.and(connectivity.finish_rebind().await);
+    let mut proxy_cleanup = Ok(());
+    for entry in exposures.values() {
+        proxy_cleanup = proxy_cleanup.and(entry.proxy.close_async().await.map_err(Error::from));
+    }
+    for entry in proxies.values() {
+        proxy_cleanup = proxy_cleanup.and(entry.proxy.close_async().await.map_err(Error::from));
+    }
+    drop(exposures);
+    drop(proxies);
+    proxy_cleanup = proxy_cleanup.and(retiring.reap(true).await);
+    let service_cleanup = node.shutdown_service().await;
+    #[cfg(target_os = "linux")]
+    {
+        *service_closed = true;
+    }
+    if let Some((response, id, reply)) = deferred_response {
+        let response = match &service_cleanup {
+            Ok(()) => response,
+            Err(_) => Err(Error::Rpc(RpcFailure::ServicePersistenceFailed)),
+        };
+        let _ = reply.send(local_response(&id, response));
+    }
     #[cfg(windows)]
-    return [control_cleanup, dns_cleanup, reload_cleanup, connectivity_cleanup]
-        .into_iter()
-        .fold(result, combine);
+    return [
+        control_cleanup,
+        dns_cleanup,
+        reload_cleanup,
+        connectivity_cleanup,
+        proxy_cleanup,
+        service_cleanup,
+    ]
+    .into_iter()
+    .fold(result, combine);
     #[cfg(target_os = "linux")]
     {
         *connectivity_closed = true;
@@ -1059,31 +1095,6 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
             transport.close_async().await;
             // Retire native Node state only after every owned connect result and task is gone.
             let _ = node.poll(wall().unwrap_or(initial), start.elapsed().as_millis() as u64);
-        }
-        for entry in exposures.values() {
-            entry.proxy.cancel();
-        }
-        for entry in proxies.values() {
-            entry.proxy.cancel();
-        }
-        let mut proxy_cleanup = Ok(());
-        for entry in exposures.values() {
-            proxy_cleanup = proxy_cleanup.and(entry.proxy.close_async().await.map_err(Error::from));
-        }
-        for entry in proxies.values() {
-            proxy_cleanup = proxy_cleanup.and(entry.proxy.close_async().await.map_err(Error::from));
-        }
-        drop(exposures);
-        drop(proxies);
-        proxy_cleanup = proxy_cleanup.and(retiring.reap(true).await);
-        let service_cleanup = node.shutdown_service().await;
-        *service_closed = true;
-        if let Some((response, id, reply)) = deferred_response {
-            let response = match &service_cleanup {
-                Ok(()) => response,
-                Err(_) => Err(Error::Rpc(RpcFailure::ServicePersistenceFailed)),
-            };
-            let _ = reply.send(local_response(&id, response));
         }
         result.and(dns_cleanup)?;
         relay_cleanup?;

@@ -96,7 +96,7 @@ impl NativeTcpIo {
         lease.ensure_fresh().map_err(denied)?;
         Ok(lease)
     }
-    fn check(&mut self) -> io::Result<()> {
+    pub(crate) fn check(&mut self) -> io::Result<()> {
         self.check_snapshot().map(|_| ())
     }
     fn finish_io(&mut self, lease: &SnapshotLease, result: io::Result<usize>) -> io::Result<usize> {
@@ -110,6 +110,25 @@ impl NativeTcpIo {
             }
             other => other,
         }
+    }
+    pub(crate) fn peer_addr(&mut self) -> io::Result<SocketAddr> {
+        self.check()?;
+        Ok(self.remote)
+    }
+    pub(crate) fn shutdown_write(&mut self) -> io::Result<()> {
+        self.check()?;
+        self.socket
+            .as_ref()
+            .expect("checked socket")
+            .shutdown(std::net::Shutdown::Write)
+    }
+    pub(crate) fn poll_read_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.check()?;
+        self.socket.as_mut().expect("checked socket").poll_read_ready(cx)
+    }
+    pub(crate) fn poll_write_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.check()?;
+        self.socket.as_mut().expect("checked socket").poll_write_ready(cx)
     }
 }
 impl StreamIo for NativeTcpIo {
@@ -347,6 +366,9 @@ impl NativeTcpListener {
         Ok(self.local)
     }
     pub fn accept(&mut self, now: u64) -> io::Result<NativeTcpFrames> {
+        Ok(Framed::new(self.accept_io()?, now))
+    }
+    pub(crate) fn accept_io(&mut self) -> io::Result<NativeTcpIo> {
         let lease = self.check_snapshot()?;
         check_udp_lifetime(&self.udp_lifetime)?;
         lease.ensure_fresh().map_err(denied)?;
@@ -402,7 +424,7 @@ impl NativeTcpListener {
                 error
             }
         })?;
-        Ok(Framed::new(io, now))
+        Ok(io)
     }
 }
 

@@ -183,6 +183,8 @@ fn help_lists_only_immediate_commands() {
             &[
                 "node",
                 "config",
+                "proxy",
+                "exposure",
                 "governance",
                 "dns",
                 "member",

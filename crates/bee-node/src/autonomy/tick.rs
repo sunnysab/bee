@@ -13,7 +13,7 @@ impl Node {
         } else {
             0
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let features = if self.service_plane.is_some() {
             features | crate::service::FEATURE
         } else {

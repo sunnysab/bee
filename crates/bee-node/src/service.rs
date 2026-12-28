@@ -1,7 +1,9 @@
 //! Opt-in service control plane. Durable admission precedes publication or a positive ACL answer.
 use bee_core::RpcFailure;
+#[cfg(target_os = "linux")]
 mod admin_artifacts;
 mod audit;
+#[cfg(target_os = "linux")]
 pub mod bridge;
 mod connectivity;
 pub(crate) mod first_packet;
@@ -10,20 +12,24 @@ pub mod dns;
 mod event;
 pub use event::{NodeEvent, StoppedDetails};
 pub mod exposure;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod fixture;
 pub(crate) mod guest;
+#[cfg(target_os = "linux")]
 mod host_guard;
 mod local_protocol;
 mod mgmt_api;
 mod reload;
 mod request_journal;
+#[cfg(target_os = "linux")]
 pub use guest::runtime::{
     run as run_guest, run_async as run_guest_async, run_native as run_native_guest,
     run_native_async as run_native_guest_async,
 };
+#[cfg(target_os = "linux")]
 pub(crate) mod member_config;
 mod member_plan;
+#[cfg(target_os = "linux")]
 pub use member_config::inspect_member_config;
 pub(crate) mod output;
 pub use output::{PublishedEvent, set_event_writer};
@@ -31,8 +37,10 @@ mod persistence;
 pub mod proxy;
 mod registry;
 mod run;
+#[cfg_attr(windows, path = "service/runtime/windows.rs")]
 pub mod runtime;
 pub mod tcp;
+#[cfg(target_os = "linux")]
 mod transport;
 use crate::{Bucket, Node};
 use bee_core::{
@@ -54,16 +62,34 @@ use bee_local_config::service_store::{self as store, SERVICE_SEQUENCE, SERVICE_S
 use std::sync::atomic::AtomicU64;
 use std::{
     collections::VecDeque,
-    fs::{self, DirBuilder},
     ops::Range,
-    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
-
+#[cfg(target_os = "linux")]
+use std::{
+    fs::{self, DirBuilder},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+};
+#[cfg(windows)]
+#[path = "service/bridge/flow.rs"]
+mod flow;
+#[cfg(windows)]
+#[path = "service/host/windows.rs"]
+mod host;
+#[cfg(windows)]
+pub mod windows_service;
+#[cfg(windows)]
+pub use guest::runtime::{run as run_guest, run_async as run_guest_async};
+#[cfg(windows)]
+pub use runtime::inspect_member_config;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::lock_private;
 impl crate::access_gate::AccessGate {
     /// 服务只接受精确资源授权。正在持久化的 ACL 变更可以提前收紧，不能提前放行。
     fn service_resource_allowed(
@@ -73,8 +99,12 @@ impl crate::access_gate::AccessGate {
         resource: management::ResourceId,
         wall: u64,
     ) -> bool {
-        self.pending_acl != Some((subject, resource))
-            && view.state.acl(&subject, &resource, wall) == management::Access::Allow
+        // Windows 在 ACL 提交期间暂停整个治理视图；Linux 还允许按资源提前收紧。
+        #[cfg(target_os = "linux")]
+        if self.pending_acl == Some((subject, resource)) {
+            return false;
+        }
+        view.state.acl(&subject, &resource, wall) == management::Access::Allow
     }
 }
 
@@ -84,6 +114,7 @@ const EXPIRY_LOOKAHEAD_MS: u64 = 250;
 
 /// Read-only startup check: a restore must find both required files. It creates
 /// nothing and does not prove freshness or validate content.
+#[cfg(target_os = "linux")]
 pub(crate) fn check_state(path: &Path, initialize: bool) -> Result<()> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -211,9 +242,17 @@ impl Plane {
         now: u64,
     ) -> Result<Self> {
         let network = members.get(&owner, wall, now)?.network;
+        #[cfg(windows)]
+        let _directory = if initialize {
+            bee_local_config::ProtectedDir::create(path)?
+        } else {
+            bee_local_config::ProtectedDir::open(path)?
+        };
+        #[cfg(target_os = "linux")]
         if initialize && !path.exists() {
             DirBuilder::new().mode(0o700).create(path)?;
         }
+        #[cfg(target_os = "linux")]
         check_state(path, initialize)?;
         let seq = path.join(SERVICE_SEQUENCE);
         let state = path.join(SERVICE_STATE);
@@ -1162,5 +1201,5 @@ impl Node {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests;

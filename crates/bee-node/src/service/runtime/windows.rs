@@ -1,10 +1,22 @@
 //! Windows 的成员配置、前台启动和命名管道入口。
 #[path = "driver.rs"]
 mod driver;
+#[path = "running.rs"]
+mod running;
+use self::running::{
+    ManagedExposure, ManagedProxy, RetiringProxies, maintain_exposures, maintain_proxies, pause_proxies,
+    retire_exposure,
+};
 use super::connectivity;
 use super::host::{self, Host};
+use super::local_protocol::local_success;
 use super::{NodeEvent, PublishedEvent};
+use crate::member_control::{
+    LocalExposed, LocalExposureStatus, LocalExposureStopped, LocalProxyBackend, LocalProxyStarted, LocalProxyStatus,
+    LocalProxyStopped,
+};
 use crate::{Limits, Node, enrollment, local_control as control};
+pub(super) use running::Running;
 
 #[path = "shutdown.rs"]
 mod shutdown;
@@ -45,6 +57,7 @@ struct Config {
     admin_public: Option<[u8; 32]>,
     admin_local_operator: bool,
     audit: Option<(PathBuf, Option<usize>)>,
+    exposure_enabled: bool,
     initialize: bool,
     management: Governance,
     bootstraps: Vec<Bootstrap>,
@@ -81,6 +94,7 @@ fn declarations(cfg: &Field<'_>) -> Result<Config> {
         "admin_audit",
         "admin_audit_rotate_segments",
         "admin_audit_dir",
+        "exposure_enabled",
         "initialize",
         "management",
         "bootstraps",
@@ -156,6 +170,11 @@ fn declarations(cfg: &Field<'_>) -> Result<Config> {
         admin_socket: cfg.optional("admin_socket").map(decode_field).transpose()?,
         admin_public,
         admin_local_operator,
+        exposure_enabled: cfg
+            .optional("exposure_enabled")
+            .map(decode_field)
+            .transpose()?
+            .unwrap_or(false),
         initialize,
         management,
         bootstraps,
@@ -505,6 +524,40 @@ fn load_config(path: &Path) -> Result<(WindowsPlan, Source)> {
     member_plan::with_source(path, &bytes, |source| Ok((parse_config(&source.value)?, source)))
 }
 
+/// 仅用于明确确认从未启用过服务面的旧 Windows 成员。不得用来修复遗失的历史。
+pub fn initialize_service_state(path: &Path) -> Result<()> {
+    let (plan, _) = load_config(path)?;
+    let config = plan.config;
+    let device = identity::load(&config.identity_file)?;
+    let own = ticket(&config.ticket_file)?;
+    let network = own.claims.network;
+    let authorities: Vec<_> = config.roots.into_iter().map(Into::into).collect();
+    own.verify(network, &authorities, wall()?)?;
+    if own.claims.revoked || own.claims.subject != device.public() {
+        return Err(Error::Rpc(RpcFailure::SelfTicketMismatch));
+    }
+    let management = bee_local_config::management_store::Config {
+        state_file: config.management.state_file,
+        governance_public: config.management.root.into(),
+        epoch: config.management.epoch,
+        realm: config.management.realm.into(),
+        initialize: false,
+    };
+    let _member = bee_local_config::journal::Journal::open_member(
+        &config.state_dir.join("member.sequence"),
+        network,
+        device.id(),
+        false,
+        &management,
+    )?;
+    bee_local_config::service_store::initialize_rejoin(
+        &config.state_dir.join("service"),
+        network,
+        device.id(),
+        &authorities,
+    )
+}
+
 pub(super) fn wall() -> Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -604,6 +657,9 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
         },
         source,
     ) = load_config(config_path)?;
+    if config.exposure_enabled && mode != Mode::Host {
+        return Err(Error::Invalid("EXPOSURE_REQUIRES_HOST_MODE"));
+    }
     super::output::set_log_level(level);
     if mode == Mode::Host
         && config
@@ -711,7 +767,12 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
     for (ticket, addresses) in bootstraps {
         node.add_bootstrap(ticket, addresses, initial, 0)?;
     }
-    let mut rpc = super::mgmt_api::Dispatcher::new(Some(super::reload::Reload::new(source)?), statistics.mode())?;
+    let service_directory = config.state_dir.join("service");
+    let mut rpc = super::mgmt_api::Dispatcher::new(
+        Some(super::reload::Reload::new(source)?),
+        config.exposure_enabled,
+        statistics.mode(),
+    )?;
     if admin.is_some() {
         let owner = node.id();
         let (journal, audit) = tokio::task::spawn_blocking(move || -> Result<_> {
@@ -737,6 +798,7 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
             rpc.install_audit(audit);
         }
     }
+    node.enable_service_plane(&service_directory, false, wall()?, 0)?;
     let mut server = control::Server::bind_pair(&config.control_socket, config.admin_socket.as_deref().zip(admin))?;
     node.set_statistics_enabled(statistics.mode() != "off");
     #[cfg(feature = "otel")]
@@ -766,6 +828,7 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
         mode,
         statistics_mode: statistics.mode(),
         platform: driver::Platform {
+            exposure_enabled: config.exposure_enabled,
             rpc: &mut rpc,
             service_stop,
             console_stop,

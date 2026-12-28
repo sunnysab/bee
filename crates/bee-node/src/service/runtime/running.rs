@@ -109,7 +109,7 @@ impl<'a> Running<'a> {
         exposures: &'a mut BTreeMap<[u8; 16], ManagedExposure>,
         retiring: &'a mut RetiringProxies,
         host_io: bool,
-        _guest: Option<&'a crate::service::guest::member::Member>,
+        #[cfg(target_os = "linux")] _guest: Option<&'a crate::service::guest::member::Member>,
     ) -> Self {
         Self {
             proxies,
@@ -118,6 +118,11 @@ impl<'a> Running<'a> {
             host_io,
             startup_ready: false,
         }
+    }
+
+    /// 提交可能改变授权的写入前先暂停，只有重新核验后才能恢复转发。
+    pub(in crate::service) fn pause_forwarding(&self) {
+        pause_proxies(self.proxies, self.exposures);
     }
 
     pub(super) fn with_startup_ready(mut self, ready: bool) -> Self {
@@ -152,8 +157,12 @@ impl<'a> Running<'a> {
             return Err(Error::Rpc(RpcFailure::VipConflict));
         }
         let listen = plan.listen;
-        let proxy =
-            crate::service::tcp::Proxy::start(TcpListener::bind(listen)?, crate::service::tcp::Limits::default())?;
+        let listener = TcpListener::bind(listen).map_err(|error| match error.kind() {
+            std::io::ErrorKind::AddrNotAvailable => Error::Rpc(RpcFailure::ServiceProxyVipUnavailable),
+            std::io::ErrorKind::AddrInUse => Error::Rpc(RpcFailure::ServiceProxyAddressConflict),
+            _ => Error::from(error),
+        })?;
+        let proxy = crate::service::tcp::Proxy::start(listener, crate::service::tcp::Limits::default())?;
         if !plan.backends.is_empty()
             && let Err(error) = proxy.authorize(plan.backends.clone(), Instant::now() + Duration::from_secs(2))
         {
@@ -348,6 +357,24 @@ pub(super) fn exposure_proxy(node: &Node, plan: &crate::service::exposure::Plan)
         sources: plan.lease.sources.clone(),
         ..crate::service::tcp::Limits::default()
     };
+    #[cfg(windows)]
+    if !plan.lease.listen.ip().is_loopback() {
+        let index = node
+            .transports
+            .sockets
+            .iter()
+            .position(|socket| {
+                socket
+                    .local_addr()
+                    .is_ok_and(|local| local.ip() == plan.lease.listen.ip())
+            })
+            .ok_or(Error::Service(bee_core::ServiceError::ExposureNativeContextMismatch))?;
+        let udp = &node.transports.sockets[index];
+        let permit = node.native_io.exposure_permit(udp)?;
+        let listener = crate::stream::native_listener(&permit, udp, plan.lease.listen)?;
+        return Ok(crate::service::tcp::Proxy::start_native_host(listener, limits)?);
+    }
+    #[cfg(target_os = "linux")]
     if let Some(permit) = &node.native_io.native {
         if permit.network_id() != node.trust.network || permit.local_node_id() != node.id() {
             return Err(Error::Service(bee_core::ServiceError::ExposureNativeContextMismatch));

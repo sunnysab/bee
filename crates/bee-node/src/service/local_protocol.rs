@@ -469,7 +469,6 @@ pub(super) fn disconnect(
     Ok(mc::LocalDisconnected { peer: params.peer })
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn definition(
     node: &mut Node,
     params: &mc::DefinitionParams,
@@ -482,7 +481,6 @@ pub(super) fn definition(
     Ok(mc::LocalObject { id: Hex(id) })
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn instance(node: &mut Node, params: &mc::InstanceParams, wall: u64, now: u64) -> Result<mc::LocalObject> {
     let body = params.body.decode(625)?;
     let instance = bee_core::service::registry::Instance::decode_body(&body)?;
@@ -490,7 +488,6 @@ pub(super) fn instance(node: &mut Node, params: &mc::InstanceParams, wall: u64, 
     Ok(mc::LocalObject { id: Hex(id) })
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn policy(node: &mut Node, params: &mc::PolicyParams, wall: u64, now: u64) -> Result<mc::LocalObject> {
     let body = params.body.decode(625)?;
     let event = bee_core::service::policy::Event::decode_body(&body)?;
@@ -498,7 +495,6 @@ pub(super) fn policy(node: &mut Node, params: &mc::PolicyParams, wall: u64, now:
     Ok(mc::LocalObject { id: Hex(id) })
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn candidates(
     node: &mut Node,
     params: &mc::CandidatesParams,
@@ -518,7 +514,6 @@ pub(super) fn candidates(
     Ok(mc::LocalCandidates { items })
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn exposure_lease(
     node: &mut Node,
     params: &mc::ExposureLeaseParams,
@@ -531,13 +526,11 @@ pub(super) fn exposure_lease(
     Ok(mc::LocalObject { id: Hex(id) })
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn withdraw(node: &mut Node, params: &mc::WithdrawParams, wall: u64, now: u64) -> Result<mc::LocalObject> {
     let id = node.submit_service_withdrawal(params.kind, params.target.0, wall, now)?;
     Ok(mc::LocalObject { id: Hex(id) })
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn revoke(node: &mut Node, params: &mc::RevokeParams, wall: u64, now: u64) -> Result<mc::LocalObject> {
     let id = node.submit_guest_revocation(
         bee_core::service::grant::Revocation {

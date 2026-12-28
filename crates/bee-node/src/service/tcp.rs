@@ -16,7 +16,11 @@
 //! down and abandons its tasks instead of joining them; the slot, the global
 //! permit and the live entry are released by drop guards on every exit path.
 
+#[cfg(target_os = "linux")]
+use crate::native::tcp::{GuardedListener, GuardedTcp};
 use crate::runtime::Io;
+#[cfg(windows)]
+use crate::stream::{NativeTcpIo as GuardedTcp, NativeTcpListener as GuardedListener, StreamIo};
 use std::{
     collections::HashMap,
     future::{Future, poll_fn},
@@ -210,8 +214,7 @@ impl Rate {
 /// duplicates the descriptor and never mints a second permit or lease.
 enum End {
     Std(Io<TcpStream>),
-    #[cfg(target_os = "linux")]
-    Native(Arc<Mutex<crate::native::tcp::GuardedTcp>>),
+    Native(Arc<Mutex<GuardedTcp>>),
 }
 
 impl End {
@@ -226,7 +229,6 @@ impl End {
     fn try_clone(&self) -> io::Result<Self> {
         Ok(match self {
             Self::Std(stream) => Self::Std(Io::new(stream.try_clone()?)),
-            #[cfg(target_os = "linux")]
             Self::Native(socket) => Self::Native(socket.clone()),
         })
     }
@@ -235,7 +237,6 @@ impl End {
     fn shutdown_write(&self) -> io::Result<()> {
         match self {
             Self::Std(stream) => stream.shutdown(Shutdown::Write),
-            #[cfg(target_os = "linux")]
             Self::Native(socket) => lock(socket).shutdown_write(),
         }
     }
@@ -246,7 +247,6 @@ impl End {
     fn checker(&self) -> Arc<dyn Fn() -> io::Result<()> + Send + Sync> {
         match self {
             Self::Std(_) => Arc::new(|| Ok(())),
-            #[cfg(target_os = "linux")]
             Self::Native(socket) => {
                 let socket = socket.clone();
                 Arc::new(move || lock(&socket).check())
@@ -261,7 +261,6 @@ impl End {
             Self::Std(stream) => {
                 stream.shutdown(Shutdown::Both).ok();
             }
-            #[cfg(target_os = "linux")]
             Self::Native(socket) => lock(socket).close(),
         }
     }
@@ -278,7 +277,6 @@ impl End {
                     stream.poll_read_ready(cx)
                 }
             }
-            #[cfg(target_os = "linux")]
             Self::Native(socket) => {
                 let mut guard = lock(socket);
                 if write {
@@ -304,6 +302,8 @@ impl Read for End {
             // A peer FIN keeps the shared socket so the reverse direction can still answer.
             #[cfg(target_os = "linux")]
             Self::Native(socket) => lock(socket).read_half_closed(bytes),
+            #[cfg(windows)]
+            Self::Native(socket) => lock(socket).read(bytes),
         }
     }
 }
@@ -312,14 +312,12 @@ impl Write for End {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         match self {
             Self::Std(stream) => stream.write(bytes),
-            #[cfg(target_os = "linux")]
             Self::Native(socket) => lock(socket).write(bytes),
         }
     }
     fn flush(&mut self) -> io::Result<()> {
         match self {
             Self::Std(stream) => stream.flush(),
-            #[cfg(target_os = "linux")]
             Self::Native(socket) => lock(socket).flush(),
         }
     }
@@ -655,11 +653,7 @@ impl Proxy {
         Ok(start_monitors(&inner))
     }
 
-    #[cfg(target_os = "linux")]
-    pub(crate) fn start_native_host(
-        mut listener: crate::native::tcp::GuardedListener,
-        limits: Limits,
-    ) -> io::Result<Self> {
+    pub(crate) fn start_native_host(mut listener: GuardedListener, limits: Limits) -> io::Result<Self> {
         limits.validate()?;
         let listener_addr = listener.local_addr()?;
         let inner = Inner::new(limits, listener_addr);
@@ -921,7 +915,6 @@ async fn accept_loop(inner: Arc<Inner>, listener: TcpListener) {
 
 /// Keep accepting only for connection-local faults and a full permit budget; a revoked
 /// permit or any other listener fault stops admission instead of retrying forever.
-#[cfg(target_os = "linux")]
 fn native_accept_fault(inner: &Inner, error: &io::Error) -> bool {
     match error.kind() {
         // A full connection budget or a cleared readiness simply pauses admission.
@@ -938,10 +931,13 @@ fn native_accept_fault(inner: &Inner, error: &io::Error) -> bool {
     }
 }
 
-#[cfg(target_os = "linux")]
-async fn accept_native_loop(inner: Arc<Inner>, mut listener: crate::native::tcp::GuardedListener) {
+async fn accept_native_loop(inner: Arc<Inner>, mut listener: GuardedListener) {
     while !inner.stop.load(Ordering::SeqCst) {
-        match poll_fn(|cx| listener.poll_read_ready(cx)).await {
+        #[cfg(windows)]
+        let ready = poll_fn(|cx| listener.poll_ready(cx)).await;
+        #[cfg(target_os = "linux")]
+        let ready = poll_fn(|cx| listener.poll_read_ready(cx)).await;
+        match ready {
             Ok(()) => {}
             Err(_) => {
                 inner.cancel();
@@ -950,7 +946,11 @@ async fn accept_native_loop(inner: Arc<Inner>, mut listener: crate::native::tcp:
         }
         loop {
             tokio::task::yield_now().await;
-            let mut stream = match listener.accept() {
+            #[cfg(windows)]
+            let accepted = listener.accept_io();
+            #[cfg(target_os = "linux")]
+            let accepted = listener.accept();
+            let mut stream = match accepted {
                 Ok(stream) => stream,
                 Err(error) if error.kind() == ErrorKind::WouldBlock => break,
                 Err(error) => {

@@ -482,6 +482,8 @@ mod tests {
         let mut restored = Table::restore(net, table.snapshot(), &m, WALL, 0).unwrap();
         assert!(restored.resolve(l.id, &m, WALL, 0).is_err());
     }
+    // 该用例依赖 Linux 的 autonomy::tests::Lab。
+    #[cfg(target_os = "linux")]
     #[test]
     fn exposure_uses_managed_proxy_backends_without_bypassing_receive_policy() {
         use bee_core::management::{

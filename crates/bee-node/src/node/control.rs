@@ -98,7 +98,7 @@ impl Node {
                 self.receive_route_record(ingress, record, wall, now)?;
                 Ok(Vec::new())
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             Payload::ServiceObject {
                 record,
                 historical_ticket,

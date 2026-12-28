@@ -292,7 +292,7 @@ impl Node {
             management_plane: None,
             #[cfg(any(target_os = "linux", windows))]
             enrollment: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             service_plane: None,
             #[cfg(target_os = "linux")]
             guest_gateway: None,

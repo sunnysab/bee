@@ -200,7 +200,7 @@ pub struct Node {
     pub(crate) management_plane: Option<management::Plane>,
     #[cfg(any(target_os = "linux", windows))]
     pub(crate) enrollment: Option<enrollment::Enrollment>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) service_plane: Option<service::Plane>,
     /// Member 侧 Guest 数据包网关；读取由 Node 的唯一 Member socket 循环统一分发。
     #[cfg(target_os = "linux")]

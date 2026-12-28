@@ -440,6 +440,10 @@ Guest 网络接入只使用节点级 Guest 地址与精确数据包授权；管�
 | `exposure.start`、`exposure.stop` | `{exposure}`；按现有租约选择并启停本机运行项，回复 `{exposure,state}`；已知却未运行的项可返回 `stopped` |
 | `exposure.status` | `{exposure}`；只读运行表与验签的有效租约索引，返回对应 `service,running,listening`，运行项另给监听地址和计数 |
 
+在已配置管理端点和管理员身份的实例上，使用 `bee admin proxy start --service ID [--ipv6]` 启动代理，使用 `bee admin proxy status --service ID` 查询，使用 `bee admin proxy stop --service ID` 停止。已有有效租约时，使用 `bee admin exposure start --exposure ID` 启动监听，查询和停止分别把 `start` 换成 `status` 和 `stop`。两类 ID 均输入 32 位十六进制字符串。启动命令不会创建服务定义或签发租约。
+
+代理要求 `host` 模式，且宿主管理员已在本机配置服务 VIP。IPv4 将服务 ID 的最后两个字节作为 `198.18.0.0/16` 的主机部分，IPv6 将最后四个字节作为 `fd6e:6d36::/96` 的主机部分。启动前用 Linux `ip address show` 或 Windows `Get-NetIPAddress` 核对该地址，确认没有其他服务使用相同地址和端口。Bee 只绑定派生的地址，不安装或删除 VIP、路由，也不会回退到通配监听。系统拒绝绑定未分配地址时返回 `SERVICE_PROXY_VIP_UNAVAILABLE`，地址端口已占用时返回 `SERVICE_PROXY_ADDRESS_CONFLICT`。
+
 服务和 Exposure ID 为 16 字节，policy_head 是 32 字节；expires 为 Unix 秒字符串。要求目标服务的精确 `PUBLISH_SERVICES`，Exposure 从已验证租约确定唯一服务，不按 ExposureID 授权；未知、过期、撤销或歧义返回 `PERMISSION_DENIED`。`exposure.lease` / `start` 另外检查本机成员签名者的对应权限，且要求静态 `exposure_enabled = true`；停止不受该开关限制。所有启停和保存租约均需幂等 key。启停只改本机运行表，不生成签名对象或服务序号。`started`、`running`、`listening` 不是端到端可用承诺，`stopped` 不证明端口已释放。代理监听地址随计划变化时须显式停止再启动；回读旧成功不重开监听。
 
 ## 热重载

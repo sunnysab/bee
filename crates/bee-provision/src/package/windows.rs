@@ -103,6 +103,7 @@ pub(super) fn publish(
             certificate,
             wall()?,
         )?;
+        bee_local_config::service_store::initialize_rejoin(&state_path.join("service"), network, device.id(), &[root])?;
         let temporary = format!("bee-member-{}.staging", hex(&bee_core::random::<16>()?));
         let mut file = config_dir.create_staging_file(temporary.as_ref())?;
         staging = Some(config_path.with_file_name(temporary));

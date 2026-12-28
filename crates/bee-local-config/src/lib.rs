@@ -21,7 +21,7 @@ pub mod management_store;
 pub mod network_registry;
 #[cfg(any(target_os = "linux", windows))]
 mod protected;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod service_store;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use protected::open_readonly;

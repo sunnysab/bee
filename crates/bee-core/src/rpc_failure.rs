@@ -171,6 +171,7 @@ rpc_failures! {
     ServiceNotEnabled => ("SIGNER_UNAVAILABLE", "SERVICE_NOT_ENABLED", "No signer or signing authority is available"),
     ServicePersistenceFailed => ("INTERNAL", "SERVICE_PERSISTENCE_FAILED", "The service state could not be persisted"),
     ServiceProxyAddressConflict => ("CONFLICT", "SERVICE_PROXY_ADDRESS_CONFLICT", "The request conflicts with the current state"),
+    ServiceProxyVipUnavailable => ("UNAVAILABLE", "SERVICE_PROXY_VIP_UNAVAILABLE", "The service VIP must be assigned to a local interface before binding"),
     ServiceProxyCapacity => ("RESOURCE_EXHAUSTED", "SERVICE_PROXY_CAPACITY", "A capacity or queue limit was reached"),
     ServiceProxyResourceOrDuplicate => ("CONFLICT", "SERVICE_PROXY_RESOURCE_OR_DUPLICATE", "The request conflicts with the current state"),
     ServiceRequiresEnrollment => ("SIGNER_UNAVAILABLE", "SERVICE_REQUIRES_ENROLLMENT", "No signer or signing authority is available"),

@@ -3,6 +3,8 @@
 //! The store persists already accepted public signed objects plus restore hints
 //! (observed expiry / historical parent). Typed service handling must still restore members,
 //! Policy/Grant/Consent state and verify any current lease before authorizing.
+#[cfg(windows)]
+use crate::ProtectedDir;
 use crate::{journal::Journal, slot_checksum};
 use bee_core::RpcFailure;
 use bee_core::{
@@ -16,10 +18,14 @@ use bee_core::{
 use bee_wire::control::{SERVICE_OBJECT_MAX, SERVICE_OBJECT_MIN};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{DirBuilder, File, OpenOptions},
+    fs::File,
     io::{Read, Seek, SeekFrom, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
+};
+#[cfg(unix)]
+use std::{
+    fs::{DirBuilder, OpenOptions},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
 };
 
 const PREFIX: usize = 42;
@@ -41,8 +47,14 @@ pub const SERVICE_STATE: &str = "service.state";
 
 /// A rejoined identity starts with an empty service history and a fresh sequence space.
 pub fn initialize_rejoin(directory: &Path, network: NetworkId, owner: NodeId, authorities: &[[u8; 32]]) -> Result<()> {
+    #[cfg(unix)]
     DirBuilder::new().mode(0o700).create(directory)?;
-    let _journal = Journal::open(&directory.join(SERVICE_SEQUENCE), network, owner)?;
+    #[cfg(windows)]
+    let _directory = ProtectedDir::create(directory)?;
+    let journal = Journal::open(&directory.join(SERVICE_SEQUENCE), network, owner)?;
+    if !journal.was_created() {
+        return Err(Error::Invalid("SERVICE_STATE_PAIR_MISMATCH"));
+    }
     let _store = Store::open(
         &directory.join(SERVICE_STATE),
         network,
@@ -50,6 +62,7 @@ pub fn initialize_rejoin(directory: &Path, network: NetworkId, owner: NodeId, au
         authorities.to_vec(),
         true,
     )?;
+    #[cfg(unix)]
     File::open(directory)?.sync_all()?;
     Ok(())
 }
@@ -65,6 +78,8 @@ pub struct Row {
 
 pub struct Store {
     file: File,
+    #[cfg(windows)]
+    _directory: ProtectedDir,
     prefix: [u8; PREFIX],
     network: NetworkId,
     authorities: Vec<[u8; 32]>,
@@ -224,6 +239,105 @@ fn encode_slot(prefix: &[u8; PREFIX], generation: u64, rows: &[Row], unavailable
     Ok(bytes)
 }
 
+fn write_initial(file: &mut File, prefix: &[u8; PREFIX]) -> Result<()> {
+    file.write_all(prefix)?;
+    file.write_all(&encode_slot(prefix, 1, &[], false)?)?;
+    file.write_all(&encode_slot(prefix, 0, &[], false)?)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn unix_open(path: &Path, initialize: bool, prefix: &[u8; PREFIX]) -> Result<File> {
+    let options = || {
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+        options
+    };
+    let mut file = if initialize {
+        match options().create_new(true).open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(Error::Store(StoreError::ServiceStateExists));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    } else {
+        match options().open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::Store(StoreError::ServiceStateRequired));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
+    file.try_lock()
+        .map_err(|_| Error::Store(StoreError::ServiceStateLocked))?;
+    let metadata = file.metadata()?;
+    let uid = rustix::process::geteuid().as_raw();
+    if !metadata.is_file() || metadata.uid() != uid || metadata.permissions().mode() & 0o077 != 0 {
+        return Err(Error::Store(StoreError::UnsafeServiceState));
+    }
+    if initialize {
+        write_initial(&mut file, prefix)?;
+        File::open(
+            path.parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+        )?
+        .sync_all()?;
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn windows_open(path: &Path, initialize: bool, prefix: &[u8; PREFIX]) -> Result<(File, ProtectedDir)> {
+    use std::{ffi::OsStr, io};
+
+    let parent = path.parent().ok_or(Error::Store(StoreError::UnsafeServiceState))?;
+    let name = path.file_name().ok_or(Error::Store(StoreError::UnsafeServiceState))?;
+    let directory = ProtectedDir::open(parent)?;
+    if initialize {
+        let nonce: [u8; 16] = bee_core::random()?;
+        let staging = format!("bee-service-{:032x}.staging", u128::from_be_bytes(nonce));
+        let mut file = directory.create_staging_file(OsStr::new(&staging))?;
+        let result = (|| {
+            file.try_lock()
+                .map_err(|_| Error::Store(StoreError::ServiceStateLocked))?;
+            write_initial(&mut file, prefix)?;
+            directory.publish_file(&file, name).map_err(|error| {
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    Error::Store(StoreError::ServiceStateExists)
+                } else {
+                    error.into()
+                }
+            })
+        })();
+        if let Err(error) = result {
+            ProtectedDir::discard(&file)?;
+            return Err(error);
+        }
+        Ok((file, directory))
+    } else {
+        let file = directory.open_file(name, true).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                Error::Store(StoreError::ServiceStateRequired)
+            } else if error.raw_os_error() == Some(windows::Win32::Foundation::ERROR_SHARING_VIOLATION.0 as i32) {
+                Error::Store(StoreError::ServiceStateLocked)
+            } else {
+                error.into()
+            }
+        })?;
+        file.try_lock()
+            .map_err(|_| Error::Store(StoreError::ServiceStateLocked))?;
+        Ok((file, directory))
+    }
+}
+
 impl Store {
     /// The caller supplies an owned, trusted directory. `initialize` requires a new file;
     /// otherwise a missing file is `SERVICE_STATE_REQUIRED` and an existing one is loaded.
@@ -238,55 +352,14 @@ impl Store {
             return Err(Error::Invalid("BAD_SERVICE_STATE_CONTEXT"));
         }
         validate_authorities(&authorities)?;
-        let options = || {
-            let mut options = OpenOptions::new();
-            options
-                .read(true)
-                .write(true)
-                .mode(0o600)
-                .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
-            options
-        };
-        let mut file = if initialize {
-            match options().create_new(true).open(path) {
-                Ok(file) => file,
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    return Err(Error::Store(StoreError::ServiceStateExists));
-                }
-                Err(error) => return Err(error.into()),
-            }
-        } else {
-            match options().open(path) {
-                Ok(file) => file,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return Err(Error::Store(StoreError::ServiceStateRequired));
-                }
-                Err(error) => return Err(error.into()),
-            }
-        };
-        file.try_lock()
-            .map_err(|_| Error::Store(StoreError::ServiceStateLocked))?;
-        let metadata = file.metadata()?;
-        let uid = rustix::process::geteuid().as_raw();
-        if !metadata.is_file() || metadata.uid() != uid || metadata.permissions().mode() & 0o077 != 0 {
-            return Err(Error::Store(StoreError::UnsafeServiceState));
-        }
         let mut prefix = [0; PREFIX];
         prefix[..4].copy_from_slice(&MAGIC);
         prefix[4..10].copy_from_slice(&network);
         prefix[10..].copy_from_slice(&owner);
-        if initialize {
-            file.write_all(&prefix)?;
-            file.write_all(&encode_slot(&prefix, 1, &[], false)?)?;
-            file.write_all(&encode_slot(&prefix, 0, &[], false)?)?;
-            file.sync_all()?;
-            File::open(
-                path.parent()
-                    .filter(|parent| !parent.as_os_str().is_empty())
-                    .unwrap_or(Path::new(".")),
-            )?
-            .sync_all()?;
-        }
+        #[cfg(unix)]
+        let mut file = unix_open(path, initialize, &prefix)?;
+        #[cfg(windows)]
+        let (mut file, directory) = windows_open(path, initialize, &prefix)?;
         if file.metadata()?.len() != LENGTH as u64 {
             return Err(Error::Store(StoreError::ServiceStateCorrupt));
         }
@@ -315,6 +388,8 @@ impl Store {
         Self::check_retention(&older.2, &newer.2).map_err(|_| Error::Store(StoreError::ServiceStateCorrupt))?;
         Ok(Self {
             file,
+            #[cfg(windows)]
+            _directory: directory,
             prefix,
             network,
             authorities,
@@ -475,7 +550,7 @@ impl Store {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::test_support::TempDir;

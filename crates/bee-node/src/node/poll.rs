@@ -1,7 +1,7 @@
 use super::Node;
 use crate::native_io::UdpMessage;
 use crate::*;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use bee_core::RpcFailure;
 
 impl Node {
@@ -125,7 +125,7 @@ impl Node {
         if let Some(plane) = &mut self.management_plane {
             readiness.add(plane.poll_ready(cx));
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if let Some(plane) = &mut self.service_plane {
             readiness.add(plane.poll_ready(cx));
         }
@@ -245,7 +245,7 @@ impl Node {
         }
         #[cfg(any(target_os = "linux", windows))]
         enrollment?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if let Err(error) = self.service_advance(wall, now)
             && !matches!(error, Error::Rpc(RpcFailure::ServiceCommitBusy))
         {
@@ -506,7 +506,7 @@ impl Node {
         }
         self.maintain(wall, now)?;
         self.poll_pmtud(now)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if let Err(error) = self.service_tick(wall, now)
             && !matches!(error, Error::Rpc(RpcFailure::ServiceCommitBusy))
         {

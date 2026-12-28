@@ -173,10 +173,7 @@ mod jni;
 mod runtime;
 #[cfg(test)]
 mod runtime_tests;
-#[cfg(target_os = "linux")]
-pub mod service;
-#[cfg(windows)]
-#[path = "service/windows.rs"]
+#[cfg(any(target_os = "linux", windows))]
 pub mod service;
 #[cfg(test)]
 mod stabilization_tests;

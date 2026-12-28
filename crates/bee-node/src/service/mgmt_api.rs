@@ -30,12 +30,10 @@ use crate::{Node, management_rpc::*, status::HeadRef};
 use bee_control_protocol::codec::DecodedRequest;
 #[cfg(target_os = "linux")]
 use bee_control_protocol::schema::{FieldKind, MessageStyle, OneofStyle, Schema, schema};
-use bee_core::{Error, NodeId, Result, RpcFailure, management::*};
 #[cfg(target_os = "linux")]
-use bee_core::{
-    membership::Ticket,
-    service::{exposure::Lease, policy, registry},
-};
+use bee_core::membership::Ticket;
+use bee_core::service::{exposure::Lease, policy, registry};
+use bee_core::{Error, NodeId, Result, RpcFailure, management::*};
 use bee_local_config::toml_config::ConfigValue;
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, de};
@@ -139,7 +137,6 @@ pub(super) struct Context<'a> {
     pub now: u64,
     /// 当前 owner 运行表与本地入口事实：状态查询只读实际在跑的项，代理与 Exposure 启停从同一
     /// 处借出运行表、退役队列和业务命名空间身份；不建立连接，也不新建通道。
-    #[cfg(target_os = "linux")]
     pub running: runtime::Running<'a>,
     #[cfg(target_os = "linux")]
     pub bridge: &'a super::bridge::Bridge,
@@ -342,7 +339,6 @@ fn stream_authorize(stream: &Stream, node: &Node, wall: u64) -> std::result::Res
         node,
         wall,
         false,
-        #[cfg(target_os = "linux")]
         None,
     ) {
         let pause = stream.subscribed && node.management_pending();
@@ -458,7 +454,6 @@ pub(super) struct Dispatcher {
     #[cfg(target_os = "linux")]
     authority: Option<Authority>,
     /// 本机静态 `exposure_enabled`：启动时读取，不是热更新项。
-    #[cfg(target_os = "linux")]
     exposure_enabled: bool,
     /// 启动配置的统计模式（`off`、`builtin` 或 `otel`）：legacy `statistics` 与本机只读统计
     /// 视图报告同一个值，不由此处启停采集或 exporter。
@@ -552,7 +547,6 @@ enum Pending {
         principal: [u8; 32],
         attempt: Option<u64>,
     },
-    #[cfg(target_os = "linux")]
     Service {
         object_id: [u8; 32],
         method: Method,
@@ -610,7 +604,6 @@ fn reload_reply(method: Method, status: ConfigReloadStatus) -> Outcome {
         _ => return Err(INTERNAL),
     })
 }
-#[cfg(target_os = "linux")]
 fn object_reply(method: Method, object_id: [u8; 32]) -> Outcome {
     let value = wire(ObjectCommit {
         object_id,
@@ -629,7 +622,7 @@ fn object_reply(method: Method, object_id: [u8; 32]) -> Outcome {
 impl Dispatcher {
     pub fn new(
         reload: Option<Reload>,
-        #[cfg(target_os = "linux")] exposure_enabled: bool,
+        exposure_enabled: bool,
         statistics_mode: &'static str,
         #[cfg(target_os = "linux")] directory: std::path::PathBuf,
     ) -> Result<Self> {
@@ -647,7 +640,6 @@ impl Dispatcher {
             rejoin: Rejoin::new(directory),
             #[cfg(target_os = "linux")]
             authority: None,
-            #[cfg(target_os = "linux")]
             exposure_enabled,
             statistics_mode,
         })
@@ -667,6 +659,15 @@ impl Dispatcher {
             && !matches!(
                 method,
                 Method::ManagementSubmitOp
+                    | Method::ProxyStart
+                    | Method::ProxyStop
+                    | Method::ExposureLease
+                    | Method::ExposureStart
+                    | Method::ExposureStop
+                    | Method::ServicesDefinitionPut
+                    | Method::ServicesInstancePut
+                    | Method::ServicesPolicyPut
+                    | Method::ServicesWithdraw
                     | Method::MembersAdd
                     | Method::MembersRemove
                     | Method::NodeDisconnect
@@ -685,7 +686,6 @@ impl Dispatcher {
         {
             return Err(Error::Rpc(RpcFailure::Unsupported));
         }
-        #[cfg(target_os = "linux")]
         if method.is_exposure_write() && !self.exposure_enabled {
             return Err(Error::Rpc(RpcFailure::Unsupported));
         }
@@ -837,7 +837,6 @@ impl Dispatcher {
             context.node,
             context.wall,
             recorded,
-            #[cfg(target_os = "linux")]
             Some(&context.running),
         ) {
             let _ = reply.send(failure(id, err));
@@ -933,7 +932,6 @@ impl Dispatcher {
                             context.node,
                             context.wall,
                             false,
-                            #[cfg(target_os = "linux")]
                             Some(&context.running),
                         ) {
                             let _ = reply.send(failure(id, err));
@@ -1040,7 +1038,6 @@ impl Dispatcher {
             context.node,
             context.wall,
             matches,
-            #[cfg(target_os = "linux")]
             Some(&context.running),
         )?;
         let Some(entry) = entry else {
@@ -1091,7 +1088,6 @@ impl Dispatcher {
             context.node,
             context.wall,
             false,
-            #[cfg(target_os = "linux")]
             Some(&context.running),
         )
         .and_then(|()| self.method_available(method));
@@ -1104,7 +1100,6 @@ impl Dispatcher {
                 key,
             ));
         }
-        #[cfg(target_os = "linux")]
         if method.is_object_write() {
             if let Err(err) = authorization {
                 let trail = self.trail(method, principal, attempt);
@@ -1132,6 +1127,7 @@ impl Dispatcher {
                     return None;
                 }
             }
+            context.running.pause_forwarding();
             let submitted = submit_object(method, params, context);
             match submitted {
                 Ok(object_id) => {
@@ -1280,7 +1276,6 @@ impl Dispatcher {
                     || (trail.method.is_proposal()
                         && matches!(&err, Error::Rpc(RpcFailure::ManagementProposalQueueFull)))
                     || (trail.method.is_object_write() && matches!(&err, Error::Rpc(RpcFailure::ServiceCommitBusy)));
-                #[cfg(target_os = "linux")]
                 let err = if trail.method == Method::ProxyStart {
                     proxy_failure(err)
                 } else {
@@ -1328,14 +1323,10 @@ impl Dispatcher {
 
     pub async fn poll_journal(&mut self, context: &mut Context<'_>) -> Option<Stop> {
         let finished = match self.pending.as_ref() {
-            #[cfg(windows)]
-            Some(Pending::Intent { worker, .. }) => worker.is_finished(),
-            #[cfg(target_os = "linux")]
             Some(Pending::Intent { worker, .. }) => worker.is_finished() && !context.node.service_pending(),
             Some(Pending::Reload { worker, .. }) => worker.is_finished(),
             #[cfg(target_os = "linux")]
             Some(Pending::Artifact { worker, .. }) => worker.is_finished(),
-            #[cfg(target_os = "linux")]
             Some(Pending::Service { .. }) => !context.node.service_pending(),
             Some(Pending::Outcome { worker, .. }) => worker.is_finished(),
             None => false,
@@ -1437,7 +1428,6 @@ impl Dispatcher {
                 self.finish_execution(trail, executed, reply, id, key, context.wall);
                 None
             }
-            #[cfg(target_os = "linux")]
             Pending::Service {
                 object_id,
                 method,
@@ -1552,7 +1542,6 @@ impl Dispatcher {
                 warn_observation(self.observe(trail, false).await);
                 let _ = reply.send(error(id, "RESULT_UNKNOWN", "Daemon is stopping"));
             }
-            #[cfg(target_os = "linux")]
             Some(Pending::Service {
                 method,
                 principal,
@@ -1838,7 +1827,6 @@ impl Dispatcher {
                 node,
                 wall,
                 false,
-                #[cfg(target_os = "linux")]
                 None,
             ) {
                 let waiter = self.waiters.swap_remove(index);

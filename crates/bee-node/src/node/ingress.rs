@@ -657,9 +657,9 @@ impl Node {
                     None
                 };
                 // Registering the codec must not activate service handling or transit by itself.
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows))]
                 let service_enabled = self.service_plane.is_some();
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(target_os = "linux", windows)))]
                 let service_enabled = false;
                 if matches!(envelope.payload, Payload::Management { .. }) && self.access_gate.management_view.is_none()
                 {

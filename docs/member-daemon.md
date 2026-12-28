@@ -258,7 +258,9 @@ Windows 上可用 `bee doctor --config C:\path\to\member.toml` 读取受保护�
 
 Windows 成员与 Linux 使用相同的 `[statistics]` 配置和本地 `local.statistics` 控制结果，公共客户端 `observability().statistics()` 与本地控制协议可读取固定形状的计数快照。`mode = "off"`、`"builtin"` 和 `"otel"` 与其他平台一致；本地采集需要构建时启用 `telemetry` feature（默认启用），关闭后配置仍可解析但所有计数为零；`otel` 还要求启用 `otel` feature，并配置经过校验的 `http://` Collector 基地址。`bee member show`、`bee member stats` 及 `bee.stats.v1` 文档在 Windows 同样可用；Windows 状态暂不报告 `bridge` 明细、`mesh.udp_sockets` 和 PMTU 明细，相关字段保持为空或省略。
 
-Windows `host` 模式支持本网成员互通和已授权跨网关系的用户态交付，并按当前关系和目录安装跨网宿主路由；IPv4 使用成员私有地址，IPv6 使用 ULA，MTU 为 1280。`tun.applied` 显示已回读确认的配置版本和设备代次，初次配置或撤路时可为空；发送环满时丢弃整包并累加 `tun.ring_full_drops`。可用本地命名管道或 Ctrl+C、Ctrl+Break 正常停止。Windows 不支持 Linux `--policy`、`host_config`、LAN 转发、NAT、Guest、Service 代理、raw socket 或内核快速路径；可在操作系统防火墙中按应用、接口、端口配置访问范围。
+Windows `host` 模式支持本网成员互通和已授权跨网关系的用户态交付，并按当前关系和目录安装跨网宿主路由；IPv4 使用成员私有地址，IPv6 使用 ULA，MTU 为 1280。`tun.applied` 显示已回读确认的配置版本和设备代次，初次配置或撤路时可为空；发送环满时丢弃整包并累加 `tun.ring_full_drops`。可用本地命名管道或 Ctrl+C、Ctrl+Break 正常停止。Windows 不支持 Linux `--policy`、`host_config`、LAN 转发、NAT、raw socket 或内核快速路径；可在操作系统防火墙中按应用、接口、端口配置访问范围。
+
+Windows 通过成员包新入网时会创建 `state_dir/service`。升级从未启用过服务面的旧 Windows 成员时，先停止实例并核实该身份从未产生过服务历史，使用服务账户执行 `bee member init-service-state --config PATH --confirm-no-history`。该命令验证身份、票据和已有成员日志，要求目标目录不存在。普通启动只恢复已有的 `service.sequence` 和 `service.state`。若历史遗失、目录不完整或初始化中断，保留现场并核对一致的原始状态，不要删除目录后重新初始化。
 
 在 Windows `host` 模式下，本机 TUN 发往本网成员或跨网关系的非聚合流量遇到会话或路径尚未就绪时，最多等待 5 秒。所有目标共用一个队列，最多暂存 32 个包，包缓冲区总容量不超过 32 KiB。超限时丢弃新包。`bee member status` 的 `tun.waiting_packets` 和 `tun.waiting_bytes` 分别显示当前等待的包数和缓冲区总容量。
 
@@ -335,7 +337,7 @@ dig @127.0.0.1 -p 15359 laptop.office.bee AAAA +tcp
 
 成员地址以已确认的治理视图为准。改名、移除成员或失去有效地址后，客户端仍可能缓存原记录至 TTL 到期。用 `remove-node --node-id` 撤销别名后，节点 ID 前缀仍可解析。域外查询返回拒绝，Bee 不提供递归和转发；监听配置本身不改变系统解析器。
 
-服务用 `bee admin dns set-service --service ID --name NAME` 命名，使用相同签名选项。Linux 只发布本机已启动、有有效授权和健康后端的 TCP 代理，按实际监听地址族回答 `NAME.<域>` 和 `NAME.svc.<域>`，SRV 使用代理虚拟端口。设置名称不会启动代理或授予访问权限。Windows 成员不提供服务代理。
+服务用 `bee admin dns set-service --service ID --name NAME` 命名，使用相同签名选项。Linux 和 Windows 只发布本机已启动、有有效授权和健康后端的 TCP 代理，按实际监听地址族回答 `NAME.<域>` 和 `NAME.svc.<域>`，SRV 使用代理虚拟端口。设置名称不会启动代理或授予访问权限。代理要求 `host` 模式并由管理员预先在本机分配服务 VIP；仅加入网络不会安装 VIP。地址计算、检查和启停请参阅[管理 API](management-api.md)。Windows 的 `exposure_enabled` 默认关闭，启用时要求 `host` 模式。
 
 治理根身份还可为同一个节点或服务设置多个区内 CNAME。发布这些操作前，所有同步治理记录的成员都必须升级到支持 CNAME 治理的版本。先用 `dns list` 核实以下示例名称尚未被占用，必要时换成空闲名称：
 

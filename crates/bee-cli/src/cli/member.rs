@@ -51,6 +51,17 @@ fn inspection_result(command: &str, result: Result<(), inspect::Failure>) -> Exi
 pub(super) enum Command {
     /// 在前台运行成员，默认 userspace，不启动服务；通过本地控制入口或终止信号停止
     Run(run::Options),
+    /// 仅为从未启用服务面的旧 Windows 成员离线创建服务状态，不用于恢复丢失的历史
+    #[cfg(windows)]
+    InitServiceState {
+        #[arg(long)]
+        config: PathBuf,
+        /// 确认该成员从未有过服务历史
+        #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
+        confirm_no_history: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// 查看节点状态
     Status(Connection),
     /// 通过本地控制入口停止成员
@@ -141,6 +152,21 @@ fn load_profile(path: &std::path::Path) -> bee_core::Result<member::Profile> {
 pub(super) fn run(command: Command) -> ExitCode {
     match command {
         Command::Run(options) => options.execute(),
+        #[cfg(windows)]
+        Command::InitServiceState {
+            config,
+            confirm_no_history,
+            json,
+        } => report(
+            "SERVICE_STATE_INIT_FAILED",
+            json,
+            if confirm_no_history {
+                bee_node::service::runtime::initialize_service_state(&config)
+                    .map(|()| serde_json::json!({"event":"service_state_initialized"}))
+            } else {
+                Err(bee_core::Error::Invalid("SERVICE_HISTORY_CONFIRMATION_REQUIRED"))
+            },
+        ),
         Command::Status(options) => options.status(),
         #[cfg(target_os = "linux")]
         Command::Connectivity(options) => options.connectivity(),
