@@ -336,8 +336,16 @@ fn expected_binds(config: &Value) -> Result<Vec<(Option<usize>, ExpectedBind)>> 
                     name,
                     port.parse::<u16>().ok().filter(|p| *p != 0).context("bind 端口无效")?,
                 ),
+                #[cfg(target_os = "linux")]
                 None => (text, default),
+                #[cfg(windows)]
+                None => bail!("Windows bind 接口名缺少端口"),
             };
+            #[cfg(windows)]
+            if name.trim().is_empty() || name.contains(':') || name.parse::<std::net::IpAddr>().is_ok() {
+                bail!("bind 接口名无效");
+            }
+            #[cfg(target_os = "linux")]
             if name.is_empty()
                 || name.len() > 15
                 || !name
@@ -1256,42 +1264,21 @@ fn inspect(options: &Options) -> Report {
             Ok(Status { response }) => {
                 let summary = response.connectivity_summary.as_ref();
                 let dht = summary.map(|summary| &summary.dht);
-                match dht {
-                    Some(bee::DhtStatus::Available(dht)) if dht.enabled => {
-                        let describe = |family: &Option<bee::DhtFamilyStatus>| {
-                            family.as_ref().map_or_else(
-                                || "未报告".to_owned(),
-                                |f| {
-                                    format!(
-                                        "{} 查询错误={} 公告错误={}",
-                                        f.state,
-                                        f.error.as_deref().unwrap_or("-"),
-                                        f.announce_error.as_deref().unwrap_or("-")
-                                    )
-                                },
-                            )
-                        };
-                        report.add(
-                            "dht",
-                            Level::Warning,
-                            format!(
-                                "{}，IPv4={}，IPv6={}，最近错误 {}；运行状态不报告 bootstrap 是否成功",
-                                if dht.partial { "部分可用" } else { "已启用" },
-                                describe(&dht.ipv4),
-                                describe(&dht.ipv6),
-                                dht.last_error.as_deref().unwrap_or("null")
-                            ),
-                        );
-                    }
-                    Some(_) => report.add("dht", Level::Warning, "未启用或状态不可用；无法验证 DHT bootstrap"),
-                    None => report.add("dht", Level::Warning, "运行状态未报告 DHT 状态；无法验证 DHT bootstrap"),
-                }
+                report.add(
+                    "dht",
+                    Level::Warning,
+                    format!("{}；未验证 DHT bootstrap", super::status::describe_dht(dht)),
+                );
                 let empty_bootstraps = config
                     .get("bootstraps")
                     .and_then(Value::as_array)
                     .is_some_and(Vec::is_empty);
-                let dht_enabled = matches!(dht, Some(bee::DhtStatus::Available(dht)) if dht.enabled);
-                if empty_bootstraps && !dht_enabled {
+                let dht_disabled = match dht {
+                    Some(bee::DhtStatus::Available(dht)) => !dht.enabled,
+                    Some(bee::DhtStatus::Unsupported(_)) => true,
+                    None => false,
+                };
+                if empty_bootstraps && dht_disabled {
                     report.add(
                         "bootstrap",
                         Level::Warning,
@@ -1314,7 +1301,7 @@ fn inspect(options: &Options) -> Report {
                             .filter(|peer| peer.active_paths == 0)
                             .map(|peer| hex_bytes(&peer.peer))
                             .collect::<Vec<_>>();
-                        let level = if unavailable.is_empty() {
+                        let level = if !peers.is_empty() && unavailable.is_empty() {
                             Level::Ok
                         } else {
                             Level::Warning
@@ -1323,7 +1310,7 @@ fn inspect(options: &Options) -> Report {
                             "peers",
                             level,
                             format!(
-                                "本机已有活动路径 {reachable}/{}；无活动路径 {unavailable:?}；状态未知 0",
+                                "已报告的对端中有活动路径 {reachable}/{}；无活动路径 {unavailable:?}；未报告的对端状态未知",
                                 peers.len()
                             ),
                         );
@@ -1426,7 +1413,10 @@ mod tests {
         assert!(check(&ephemeral, &["127.0.0.2:47822"], None).is_err());
         assert!(check(&ephemeral, &["127.0.0.1:0"], None).is_err());
         assert!(check(&ephemeral, &["127.0.0.1:47822", "127.0.0.1:47823"], None,).is_err());
+        #[cfg(target_os = "linux")]
         let interface = json!({"bind":["eth0"],"listen_port":47822});
+        #[cfg(windows)]
+        let interface = json!({"bind":["以太网 适配器 2:47822"]});
         assert!(check(&interface, &["192.0.2.1:47822"], None).unwrap().1);
     }
     #[test]

@@ -31,6 +31,45 @@ pub(super) fn run(options: Status) -> ExitCode {
     }
 }
 
+pub(super) fn describe_dht(dht: Option<&bee::DhtStatus>) -> String {
+    let dht = match dht {
+        None => return "未知（节点未报告）".into(),
+        Some(bee::DhtStatus::Unsupported(_)) => return "节点未编译 DHT 支持".into(),
+        Some(bee::DhtStatus::Available(dht)) if !dht.enabled => return "已禁用".into(),
+        Some(bee::DhtStatus::Available(dht)) => dht,
+    };
+    let family = |value: &Option<bee::DhtFamilyStatus>| {
+        value.as_ref().map_or_else(
+            || "未报告".to_owned(),
+            |f| {
+                format!(
+                    "{} 候选={} 查询错误={} 公告错误={}",
+                    f.state,
+                    f.hints_count,
+                    f.error.as_deref().unwrap_or("-"),
+                    f.announce_error.as_deref().unwrap_or("-")
+                )
+            },
+        )
+    };
+    format!(
+        "{}，IPv4={}，IPv6={}，最近查询错误={}，最近公告错误={}",
+        if dht.partial { "部分可用" } else { "已启用" },
+        family(&dht.ipv4),
+        family(&dht.ipv6),
+        dht.last_error.as_deref().unwrap_or("-"),
+        dht.last_announce_error.as_deref().unwrap_or("-")
+    )
+}
+
+fn readiness(value: Option<bool>) -> &'static str {
+    match value {
+        Some(true) => "就绪",
+        Some(false) => "未就绪",
+        None => "未知",
+    }
+}
+
 fn show(options: Status) -> Result<()> {
     let (instance, socket) = match options.socket {
         Some(socket) => (None, socket),
@@ -49,6 +88,8 @@ fn show(options: Status) -> Result<()> {
     let node = &status.node;
     let scheduler = &view.scheduler;
     let resources = &view.diagnostics.resources;
+    let run_mode = status.mode.as_deref().or(view.mode.as_deref());
+    // v1 的 mode 在节点未报告运行模式时表示数据面，不能用来推断是否接管宿主网络。
     let mode = status.mode.as_deref().unwrap_or_else(|| {
         match (
             view.kernel_endpoint.as_ref().is_some_and(|k| k.active),
@@ -60,7 +101,20 @@ fn show(options: Status) -> Result<()> {
             _ => "userspace",
         }
     });
+    let dht = status
+        .connectivity_summary
+        .as_ref()
+        .or(view.connectivity.as_ref())
+        .or(view.connectivity_summary.as_ref())
+        .map(|summary| &summary.dht);
+    let peers = &view.diagnostics.reachable;
     let mut issues = Vec::new();
+    if status.ready == Some(false) {
+        issues.push("节点未就绪".to_owned());
+    }
+    if status.platform.business_materialized == Some(false) {
+        issues.push("业务未物化".to_owned());
+    }
     if !node.management_ready {
         issues.push("治理未就绪".to_owned());
     }
@@ -94,6 +148,10 @@ fn show(options: Status) -> Result<()> {
             "network_id": bee_core::encoding::hex(&node.network_id),
             "ipv4": node.ipv4, "ipv6": node.ipv6, "mode": mode, "policy": view.policy,
             "connections": {"sessions": resources.sessions, "paths": scheduler.paths_total, "flows": scheduler.flows_total},
+            "run_mode": run_mode, "ready": status.ready, "management_ready": node.management_ready,
+            "address_forwarding_ready": node.address_forwarding_ready,
+            "business_materialized": status.platform.business_materialized,
+            "management": status.management, "dht": dht, "peers": peers,
             "issues": issues,
         });
         if options.verbose {
@@ -114,27 +172,57 @@ fn show(options: Status) -> Result<()> {
         node.ipv4.map_or_else(|| "无".into(), |ip| ip.to_string()),
         node.ipv6.map_or_else(|| "无".into(), |ip| ip.to_string())
     );
-    println!("运行模式  {mode}  传输策略 {}", view.policy);
+    println!(
+        "运行模式  {}  传输策略 {}",
+        run_mode.unwrap_or("未知（节点未报告）"),
+        view.policy
+    );
+    if status.mode.is_none() {
+        println!("数据面  {mode}");
+    }
+    println!(
+        "节点  {}  治理 {}  地址转发 {}  业务物化 {}",
+        readiness(status.ready),
+        readiness(Some(node.management_ready)),
+        readiness(Some(node.address_forwarding_ready)),
+        readiness(status.platform.business_materialized)
+    );
+    if let Some(management) = &status.management {
+        println!(
+            "管理面  {}  状态 {:?}",
+            readiness(Some(management.ready)),
+            management.condition
+        );
+    }
+    println!("DHT  {}", describe_dht(dht));
     println!(
         "当前连接  会话 {}  路径 {}  流 {}",
         resources.sessions, scheduler.paths_total, scheduler.flows_total
     );
-    println!(
-        "异常  {}",
-        if issues.is_empty() {
-            "未见异常".into()
-        } else {
-            issues.join("；")
-        }
-    );
+    if peers.is_empty() {
+        println!("对端  未报告对端路径，原因未知");
+    }
+    for peer in peers {
+        println!(
+            "对端 {}  活动路径 {}  {}",
+            bee_core::encoding::hex(&peer.peer),
+            peer.active_paths,
+            crate::inspect::member_diagnostic(peer)
+        );
+    }
+    if !issues.is_empty() {
+        println!("异常  {}", issues.join("；"));
+    }
     if options.verbose {
         for path in &scheduler.paths {
             println!(
-                "路径 {}  {}  经 {} 至 {}",
+                "路径 {}  {}  经 {} 至 {}  {} → {}",
                 bee_core::encoding::hex(&path.path),
                 path.kind,
                 bee_core::encoding::hex(&path.next_hop),
-                bee_core::encoding::hex(&path.peer)
+                bee_core::encoding::hex(&path.peer),
+                path.local,
+                path.remote
             );
         }
         if scheduler.paths.len() < scheduler.paths_total {
