@@ -294,7 +294,7 @@ impl TunnelIdentity {
             if let Some(current) = records.iter().find(|record| record.guid == guid) {
                 selected = parse_adapter_number(&current.alias, ADAPTER_NAME_PREFIX).or(selected);
                 if Instant::now() >= deadline {
-                    return Err(occupied());
+                    return Err(occupied("WINDOWS_HOST_GUID_RELEASE_TIMEOUT"));
                 }
                 sleep_until((Instant::now() + delay).min(deadline)).await;
                 delay = (delay * 2).min(Duration::from_secs(2));
@@ -337,14 +337,14 @@ impl TunnelIdentity {
             .iter()
             .any(|record| record.alias.eq_ignore_ascii_case(&self.name))
         {
-            return Err(occupied());
+            return Err(occupied("WINDOWS_HOST_ALIAS_IN_USE"));
         }
         Ok(false)
     }
 }
 
-fn occupied() -> io::Error {
-    io::Error::new(io::ErrorKind::AlreadyExists, "Bee adapter alias or GUID in use")
+fn occupied(reason: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::AlreadyExists, reason)
 }
 /// NLA 给新适配器的连接配置文件名是 `Bee-<GUID 十六进制>`；改写为网络名，
 /// 让控制面板显示网络而不是散列。配置文件尚未出现时返回 false，由调用方重试。
@@ -472,13 +472,13 @@ impl Adapter {
             let records = interface_records()?;
             let Some(row) = records.iter().find(|row| row.luid == luid) else {
                 return if records.iter().any(|row| row.guid == guid) {
-                    Err(occupied())
+                    Err(occupied("WINDOWS_HOST_GUID_REAPPEARED"))
                 } else {
                     Ok(())
                 };
             };
             if index.is_some_and(|index| row.guid != guid || row.index != index) {
-                return Err(occupied());
+                return Err(occupied("WINDOWS_HOST_LUID_IDENTITY_CHANGED"));
             }
             if start.elapsed() >= Duration::from_secs(20) {
                 return Err(io::Error::new(
@@ -498,7 +498,7 @@ impl Device {
     pub async fn create(identity: TunnelIdentity) -> io::Result<Self> {
         let api = Api::load()?;
         if identity.present()? {
-            return Err(occupied());
+            return Err(occupied("WINDOWS_HOST_GUID_IN_USE"));
         }
         let TunnelIdentity {
             guid: requested,
