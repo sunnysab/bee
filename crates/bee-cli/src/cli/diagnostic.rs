@@ -120,6 +120,8 @@ pub(crate) fn hint(code: &str) -> Option<&'static str> {
 
         // 成员运行配置与持久状态。
         "BAD_SERVICE_CONFIG_OR_COMMAND" => "请核对成员配置文件 node.toml 的字段、类型和取值范围。",
+        "DISCOVERY_POLICY_DENIED" => "请核对成员资格、治理就绪状态和当前节点的 DHT 授权；本机配置不能替代网络授权。",
+        "DHT_BOOTSTRAP_NOT_PERMITTED" => "请检查 DHT 引导端点是否为允许的单播地址和非零端口。",
         "BAD_CONNECTIVITY_CONFIG" => "请核对成员配置中的连通性、端口映射和 DHT 设置。",
         "BAD_AGGREGATE_CONFIG" => "path_mode 为 aggregate 时必须提供合法的 aggregate 配置，其他模式不应配置该项。",
         "BAD_RESOURCE_LIMITS" => "请核对成员配置中的资源限制、队列和容量取值。",
@@ -128,7 +130,7 @@ pub(crate) fn hint(code: &str) -> Option<&'static str> {
         "NO_SOCKET_FAMILY" => "本机缺少所需地址族的监听套接字，请核对 bind 配置和平台支持。",
         "SELF_TICKET_MISMATCH" => "成员票据主体与本机身份不一致，请重新申请匹配的成员票据。",
         "STATE_PAIR_MISMATCH" | "SERVICE_STATE_PAIR_MISMATCH" => {
-            "状态目录中的序号日志与状态文件不配对，请核对目录内容或重新初始化。"
+            "序号日志与状态文件不配对。请保留现场并从同一份完整副本恢复，不要重新初始化。"
         }
         "SEQUENCE_EXHAUSTED" => "成员序号已耗尽，请重新入网以建立新的序号空间。",
         "AUTHORIZATION_STORE_REQUIRED" | "MANAGEMENT_STATE_REQUIRED" | "SERVICE_STATE_REQUIRED" => {

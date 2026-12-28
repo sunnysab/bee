@@ -549,8 +549,10 @@ fn initialize_and_run(instance: &str) -> io::Result<()> {
             starting: |checkpoint| set_status(SERVICE_START_PENDING, 0, checkpoint, 30_000),
             stopping,
         };
-        runtime::run_service(&network.member_config, service)
-            .map_err(|error: Error| io::Error::other(error.to_string()))
+        runtime::run_service(&network.member_config, service).map_err(|error| match error {
+            Error::Rpc(failure) => io::Error::other(failure.reason()),
+            other => io::Error::other(other.to_string()),
+        })
     })();
     if let Ok(mut stop) = STOP.lock() {
         let _ = stop.take();
