@@ -5,7 +5,7 @@ use crate::service::{
     connectivity, dns,
     local_protocol::{self as local, Command, LocalRequest, local_response},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 #[cfg(target_os = "linux")]
 pub(super) struct Platform<'a> {
     pub(super) signals: Signals,
@@ -663,13 +663,8 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
                     running: Running::new(&mut proxies, &mut exposures, &mut retiring, host_mode, guest.as_ref())
                         .with_startup_ready(ready),
                 };
-                if let Some((reply, id, journal, key)) = rpc.poll_journal(&mut context).await {
-                    *stop_reply = Some(PendingStop::Management(Box::new(ManagementStop {
-                        reply,
-                        id,
-                        journal,
-                        key,
-                    })));
+                if let Some(stop) = rpc.poll_journal(&mut context).await {
+                    *stop_reply = Some(PendingStop::Management(Box::new(stop)));
                     break;
                 }
             }
@@ -684,8 +679,9 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
                 };
                 rpc.tick(node, wall, now, view.route_version(node)).await;
                 let mut context = crate::service::mgmt_api::Context { node, wall, now, view };
-                if let Some(never) = rpc.poll_journal(&mut context).await {
-                    match never {}
+                if let Some(stop) = rpc.poll_journal(&mut context).await {
+                    *stop_reply = Some(PendingStop::Management(Box::new(stop)));
+                    break;
                 }
             }
             #[cfg(windows)]
@@ -829,10 +825,6 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
                         }
                         Ok(LocalRequest { id, command }) => {
                             if matches!(command, Command::Stop) {
-                                #[cfg(windows)]
-                                if let Some(stopping) = stopping {
-                                    stopping();
-                                }
                                 *stop_reply = Some(PendingStop::Local { reply, id });
                                 break 'round;
                             }
@@ -913,19 +905,8 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
                                     view: context,
                                 };
                                 let stop = rpc.handle(request, reply, admin, subscription, &mut context);
-                                #[cfg(windows)]
-                                if let Some(never) = stop {
-                                    match never {}
-                                }
-                                #[cfg(target_os = "linux")]
-                                if let Some((reply, id, journal, key)) = stop {
-                                    *stop_reply = Some(PendingStop::Management(Box::new(ManagementStop {
-                                        reply,
-                                        id,
-                                        journal,
-                                        key,
-                                    })));
-
+                                if let Some(stop) = stop {
+                                    *stop_reply = Some(PendingStop::Management(Box::new(stop)));
                                     break 'round;
                                 }
                             }
@@ -1019,6 +1000,12 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
         Ok(())
     };
     let result: Result<()> = work.await;
+    #[cfg(windows)]
+    if stop_reply.is_some()
+        && let Some(stopping) = stopping
+    {
+        stopping();
+    }
 
     // 预取的请求已离开接收队列，停止入口时不会再被队列清理逻辑看见。
     #[cfg(windows)]

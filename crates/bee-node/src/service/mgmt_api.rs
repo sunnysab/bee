@@ -286,7 +286,6 @@ fn close_attempt(
 }
 
 /// 关停专用固定告警：只在停机收尾使用，不输出请求参数。
-#[cfg(target_os = "linux")]
 pub(super) fn warn_observation(observed: Result<bool>) {
     match observed {
         Ok(true) => eprintln!("MANAGEMENT_RESULT_UNKNOWN"),
@@ -587,10 +586,7 @@ enum Pending {
     },
 }
 
-#[cfg(target_os = "linux")]
-type Stop = (Sender<Response>, String, Option<(Journal, Trail)>, String);
-#[cfg(windows)]
-type Stop = std::convert::Infallible;
+pub(super) type Stop = (Sender<Response>, String, Option<(Journal, Trail)>, String);
 struct Wait {
     op_id: OpId,
     timeout_ms: u32,
@@ -681,6 +677,7 @@ impl Dispatcher {
                     | Method::MembersAdd
                     | Method::MembersRemove
                     | Method::NodeDisconnect
+                    | Method::NodeStop
                     | Method::NodeBenchStart
                     | Method::ConnectivityStun
                     | Method::PeeringInstallAccessCredential
@@ -934,7 +931,6 @@ impl Dispatcher {
                     return None;
                 }
                 let Some(mut journal) = self.journal.take() else {
-                    #[cfg(target_os = "linux")]
                     if self.audit_enabled && method == Method::NodeStop {
                         if let Err(err) = authorize(
                             method,
@@ -943,6 +939,7 @@ impl Dispatcher {
                             context.node,
                             context.wall,
                             false,
+                            #[cfg(target_os = "linux")]
                             Some(&context.running),
                         ) {
                             let _ = reply.send(failure(id, err));
@@ -1104,7 +1101,6 @@ impl Dispatcher {
             Some(&context.running),
         )
         .and_then(|()| self.method_available(method));
-        #[cfg(target_os = "linux")]
         if authorization.is_ok() && method == Method::NodeStop {
             let trail = self.trail(method, principal, attempt);
             return Some((

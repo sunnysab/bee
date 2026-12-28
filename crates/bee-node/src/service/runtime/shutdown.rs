@@ -1,10 +1,21 @@
 //! 停机完成后持久化审计与请求结果，再答复控制连接。
 use super::super::{local_protocol, mgmt_api};
-use super::{PendingStop, StopReply, wall};
+use super::wall;
+use tokio::sync::oneshot;
+
 use crate::management_rpc::{NodeStopState, NodeStopped};
 use crate::member_control::LocalStopped;
 use bee_control_protocol::proto::response::Outcome;
 use bee_core::{Error, Result};
+
+pub(super) enum PendingStop {
+    Local {
+        reply: oneshot::Sender<bee_control_protocol::proto::Response>,
+        id: String,
+    },
+    Management(Box<mgmt_api::Stop>),
+}
+pub(super) type StopReply = Option<PendingStop>;
 
 pub(super) async fn reply(stop_reply: StopReply, result: &Result<()>) -> Result<()> {
     if let Some(pending) = stop_reply {
@@ -19,12 +30,7 @@ pub(super) async fn reply(stop_reply: StopReply, result: &Result<()>) -> Result<
                 (reply, value)
             }
             PendingStop::Management(stop) => {
-                let super::ManagementStop {
-                    reply,
-                    id,
-                    journal,
-                    key,
-                } = *stop;
+                let (reply, id, journal, key) = *stop;
                 let value = match (journal, result) {
                     (Some((mut journal, mut trail)), Ok(())) => {
                         let stopped = crate::control_types::wire(NodeStopped {

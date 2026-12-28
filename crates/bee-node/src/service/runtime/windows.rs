@@ -6,7 +6,8 @@ use super::host::{self, Host};
 use super::{NodeEvent, PublishedEvent};
 use crate::{Limits, Node, enrollment, local_control as control};
 
-use bee_control_protocol::proto::{self, response::Outcome};
+#[path = "shutdown.rs"]
+mod shutdown;
 use bee_core::{
     DecodeError, Error, Result, RpcFailure,
     membership::{TICKET_LEN, Ticket},
@@ -16,6 +17,7 @@ use bee_local_config::identity;
 use bee_local_config::network_registry;
 use bee_local_config::toml_config::ConfigValue;
 use serde::Deserialize;
+use shutdown::{PendingStop, StopReply};
 use std::{
     collections::BTreeSet,
     net::SocketAddr,
@@ -541,13 +543,6 @@ async fn wait_signal(receiver: &mut Option<oneshot::Receiver<()>>) {
     }
 }
 
-enum PendingStop {
-    Local {
-        reply: oneshot::Sender<proto::Response>,
-        id: String,
-    },
-}
-type StopReply = Option<PendingStop>;
 fn combine(result: Result<()>, cleanup: Result<()>) -> Result<()> {
     match (result, cleanup) {
         (Err(error), Err(close)) => Err(Error::Io(std::io::Error::other(format!("{error}; cleanup: {close}")))),
@@ -767,22 +762,8 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
         None => Ok(()),
     };
     let result = combine(combine(result, management_result), host_result);
-    if let Some(pending) = stop_reply {
-        match pending {
-            PendingStop::Local { reply, id } => {
-                let value = match &result {
-                    Ok(()) => {
-                        super::local_protocol::success(&id, Outcome::LocalStop(proto::Empty {})).unwrap_or_else(|_| {
-                            super::local_protocol::failure(id.clone(), &Error::Rpc(RpcFailure::Internal))
-                        })
-                    }
-                    Err(error) => super::local_protocol::failure(id, error),
-                };
-                let _ = reply.send(value);
-            }
-        }
-    }
-    combine(result, server.close().await)?;
+    let receipt = shutdown::reply(stop_reply, &result).await;
+    combine(combine(result, receipt), server.close().await)?;
     let _ = super::output::flush().await;
     emit(NodeEvent::Stopped)
 }

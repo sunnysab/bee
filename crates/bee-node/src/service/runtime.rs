@@ -41,13 +41,13 @@ use bee_core::NodeId;
 use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
+use shutdown::{PendingStop, StopReply};
 #[cfg(test)]
 use std::net::TcpListener;
 use std::{
     path::Path,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::oneshot;
 pub(super) fn decode<const N: usize>(v: &str) -> Result<[u8; N]> {
     crate::management_rpc::decode(v).map_err(|_| Error::Rpc(RpcFailure::InvalidArgument))
 }
@@ -247,22 +247,6 @@ async fn serve(config_path: &Path, permit_path: Option<&Path>, signals: Signals,
     let closed = inputs.close().await;
     result.and(closed)
 }
-
-pub(super) struct ManagementStop {
-    pub reply: oneshot::Sender<bee_control_protocol::proto::Response>,
-    pub id: String,
-    pub journal: Option<(super::request_journal::Journal, super::mgmt_api::Trail)>,
-    pub key: String,
-}
-
-pub(super) enum PendingStop {
-    Local {
-        reply: oneshot::Sender<bee_control_protocol::proto::Response>,
-        id: Id,
-    },
-    Management(Box<ManagementStop>),
-}
-type StopReply = Option<PendingStop>;
 
 fn host_tun_mtu(raw: Option<usize>, ipv6: bool) -> usize {
     let mtu = raw.unwrap_or(bee_core::packetizer::DEFAULT_INNER_MTU);

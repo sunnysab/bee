@@ -481,7 +481,14 @@ Guest 网络接入只使用节点级 Guest 地址与精确数据包授权；管�
 
 Linux 和 Windows 都用 `admin_socket` 和 `admin_public_key` 配置管理端点，两项必须同时提供。Windows 旧配置中的 `admin_public` 须改名为 `admin_public_key`。`admin_local_operator` 默认关闭；显式设为 `true` 也不能替代签名验证和治理授权。
 
-Windows 支持 `management.submit_op`、`members.add`、`members.remove` 和 `node.disconnect`。显式授予本机操作员权限且具有全网 `MANAGE_PEERING` 的管理员还可发起测速和 STUN 探测、安装跨网访问凭据、签发者委派及撤销证明、增删固定引导端点和设置会合端点。可用 `requests.get` 核对原请求，查询时重新检查权限。首次创建请求日志时若中断，已有目录缺失 `records.json` 会报 `REQUEST_JOURNAL_MISSING`。审计轮换期间若中断，缺少活动段 `audit.ndjson` 或段头损坏会报 `MANAGEMENT_AUDIT_MISSING` 或 `MANAGEMENT_AUDIT_CORRUPT`。这些情况都会阻止启动。保留现场，核对同一节点的完整状态和日志，从一致的副本恢复。不要清空目录、把暂存文件当成正式记录或重发结果未知的操作。
+Windows 支持 `management.submit_op`、`members.add`、`members.remove` 和 `node.disconnect`。
+
+Windows 上，`node.stop` 同时要求本机操作员权限和全网 `MANAGE_PEERING`。治理状态不可用时，Windows 不适用 Linux 的紧急停机例外。
+
+- 写入请求意图失败时，服务返回 `INTERNAL` 或 `RESOURCE_EXHAUSTED`，该请求尚未交给运行时执行。
+- 运行时接手后，只有关闭节点、释放宿主设备（如有）并持久化审计和请求终态后，才能确认停机成功。关闭失败或无法确认终态落盘时，服务返回 `RESULT_UNKNOWN`。若管道连接先超时，客户端可能收不到回执，不能据此断定停机未执行。
+
+显式授予本机操作员权限且具有全网 `MANAGE_PEERING` 的管理员还可发起测速和 STUN 探测、安装跨网访问凭据、签发者委派及撤销证明、增删固定引导端点和设置会合端点。可用 `requests.get` 核对原请求，查询时重新检查权限。首次创建请求日志时若中断，已有目录缺失 `records.json` 会报 `REQUEST_JOURNAL_MISSING`。审计轮换期间若中断，缺少活动段 `audit.ndjson` 或段头损坏会报 `MANAGEMENT_AUDIT_MISSING` 或 `MANAGEMENT_AUDIT_CORRUPT`。这些情况都会阻止启动。保留现场，核对同一节点的完整状态和日志，从一致的副本恢复。不要清空目录、把暂存文件当成正式记录或重发结果未知的操作。
 
 记录不含参数、签名和凭证；通过准入的新 keyed 请求先持久化 `attempt`，再记已知 `succeeded`、`failed`、`cancelled` 或 `unknown`，审计终态先于请求日志 outcome。`succeeded` 不等同结果送达或物化，只有 `cancelled` 证明没有交给 owner；缺终态不能断言未执行。`audit.list {cursor?,limit?,after_seq?}` 需全网 `DELEGATE_ADMIN`，只读本机最近持久化的 4096 条内存摘要。`after_seq` 是排他下界的规范十进制字符串；早于窗口返回 `CURSOR_EXPIRED`，关闭审计返回 `UNSUPPORTED`，审计不可读不以空窗口冒充正常。
 
