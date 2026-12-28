@@ -213,28 +213,7 @@ fn check_file(path: &Path, owner: Option<Owner>) -> Result<()> {
 }
 fn load_config(path: &Path) -> Result<(Value, Owner)> {
     let (bytes, owner) = read_file(path, None, 64 * 1024)?;
-    let text = std::str::from_utf8(&bytes).context("配置不是 UTF-8")?;
-    let value: Value = toml_edit::de::from_str(text).context("配置不是有效 TOML")?;
-    if !value.is_object() {
-        bail!("配置顶层不是表");
-    }
-    #[cfg(target_os = "linux")]
-    let value = {
-        let defaults = bee_local_config::network_registry::MemberPaths::for_config(path)?;
-        let mut value = value;
-        let table = value.as_object_mut().context("配置顶层不是表")?;
-        for (key, path) in [
-            ("identity_file", defaults.identity_file),
-            ("ticket_file", defaults.ticket_file),
-            ("state_dir", defaults.state_dir),
-            ("control_socket", defaults.control_socket),
-        ] {
-            if !table.contains_key(key) {
-                table.insert(key.to_owned(), serde_json::to_value(path)?);
-            }
-        }
-        value
-    };
+    let value = serde_json::to_value(bee_node::service::inspect_member_config(path, &bytes)?)?;
     Ok((value, owner))
 }
 fn path_field<'a>(value: &'a Value, key: &str) -> Result<&'a Path> {

@@ -15,7 +15,6 @@ use bee_local_config::toml_config::ConfigValue;
 use serde::Deserialize;
 use std::{
     collections::BTreeSet,
-    io,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
@@ -23,15 +22,13 @@ use std::{
 };
 use tokio::sync::oneshot;
 
+use super::member_plan::{self, BAD_STUN, Field, MemberPlan, Source, StunSource};
 use crate::management_rpc::{Hex, Identifier, hex};
-
 const BAD_CONFIG: Error = Error::Decode(DecodeError::InvalidValue {
     field: "member configuration",
     reason: "invalid or unsupported configuration",
 });
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Config {
     identity_file: PathBuf,
     ticket_file: PathBuf,
@@ -39,26 +36,12 @@ struct Config {
     state_dir: PathBuf,
     bind: Vec<WindowsBind>,
     control_socket: PathBuf,
-    log_level: Option<String>,
-    statistics: Option<ConfigValue>,
-    dns: Option<DnsConfig>,
     admin_socket: Option<PathBuf>,
     admin_public: Option<Hex<32>>,
     initialize: bool,
     management: Governance,
     bootstraps: Vec<Bootstrap>,
-    #[serde(default)]
-    connectivity: Connectivity,
 }
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DnsConfig {
-    listen: SocketAddr,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Governance {
     state_file: PathBuf,
     root: Hex<32>,
@@ -67,25 +50,65 @@ struct Governance {
     initialize: bool,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Bootstrap {
     ticket_file: PathBuf,
     endpoints: Vec<SocketAddr>,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Connectivity {
-    #[serde(default)]
-    stun: Vec<StunTarget>,
+// 反序列化错误可能携带原值。仅向上层返回字段位置和固定错误码。
+fn decode_field<T: serde::de::DeserializeOwned>(field: Field<'_>) -> Result<T> {
+    bee_local_config::toml_config::deserialize_value(field.value).map_err(|_| field.error("BAD_MEMBER_CONFIG"))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StunTarget {
-    socket: usize,
-    server: SocketAddr,
+fn declarations(cfg: &Field<'_>) -> Result<Config> {
+    cfg.keys(&[
+        "identity_file",
+        "ticket_file",
+        "roots",
+        "state_dir",
+        "bind",
+        "control_socket",
+        "admin_socket",
+        "admin_public",
+        "initialize",
+        "management",
+        "bootstraps",
+        "log_level",
+        "statistics",
+        "dns",
+        "connectivity",
+    ])?;
+    let initialize = decode_field(cfg.child("initialize"))?;
+    let management = cfg.child("management");
+    management.keys(&["state_file", "root", "epoch", "realm", "initialize"])?;
+    let management = Governance {
+        state_file: decode_field(management.child("state_file"))?,
+        root: decode_field(management.child("root"))?,
+        epoch: decode_field(management.child("epoch"))?,
+        realm: decode_field(management.child("realm"))?,
+        initialize: decode_field(management.child("initialize"))?,
+    };
+    let mut bootstraps = Vec::new();
+    for bootstrap in cfg.child("bootstraps").array(0..=4)? {
+        bootstrap.keys(&["ticket_file", "endpoints"])?;
+        bootstraps.push(Bootstrap {
+            ticket_file: decode_field(bootstrap.child("ticket_file"))?,
+            endpoints: decode_field(bootstrap.child("endpoints"))?,
+        });
+    }
+    Ok(Config {
+        identity_file: decode_field(cfg.child("identity_file"))?,
+        ticket_file: decode_field(cfg.child("ticket_file"))?,
+        roots: decode_field(cfg.child("roots"))?,
+        state_dir: decode_field(cfg.child("state_dir"))?,
+        bind: decode_field(cfg.child("bind"))?,
+        control_socket: decode_field(cfg.child("control_socket"))?,
+        admin_socket: cfg.optional("admin_socket").map(decode_field).transpose()?,
+        admin_public: cfg.optional("admin_public").map(decode_field).transpose()?,
+        initialize,
+        management,
+        bootstraps,
+    })
 }
 
 fn protected(path: &Path, max: usize) -> Result<Vec<u8>> {
@@ -291,22 +314,24 @@ impl WindowsBindings {
     }
 }
 
-fn load_config(path: &Path) -> Result<Config> {
-    let bytes = protected(path, 64 * 1024)?;
-    let document = bee_local_config::toml_config::document(&bytes).map_err(|_| BAD_CONFIG)?;
-    let config: Config = toml_edit::de::from_document(document)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("BAD_MEMBER_CONFIG: {error}")))?;
-    if config
-        .dns
-        .as_ref()
-        .is_some_and(|dns| !dns.listen.ip().is_loopback() || dns.listen.port() == 0)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "BAD_DNS_LISTEN: dns.listen 必须使用回环地址和非零端口",
-        )
-        .into());
+struct WindowsPlan {
+    config: Config,
+    level: u8,
+    statistics: crate::telemetry::config::Config,
+    dns: Option<SocketAddr>,
+    targets: Vec<(usize, SocketAddr)>,
+}
+
+fn parse_config(source: &Source) -> Result<WindowsPlan> {
+    let cfg = Field {
+        value: &source.value,
+        path: "$".into(),
+    };
+    let config = declarations(&cfg)?;
+    if let Some(connectivity) = cfg.optional("connectivity") {
+        connectivity.keys(&["stun"])?;
     }
+    let dns = member_plan::dns_config(cfg.optional("dns"))?;
     if config.initialize || config.management.initialize {
         return Err(Error::Invalid("WINDOWS_MEMBER_JOIN_REQUIRED"));
     }
@@ -315,12 +340,85 @@ fn load_config(path: &Path) -> Result<Config> {
         || config.admin_socket.is_some() != config.admin_public.is_some()
         || config.bind.is_empty()
         || config.bind.len() > crate::MAX_BIND_ADDRESSES
-        || config.bootstraps.len() > 4
-        || config.connectivity.stun.len() > 8
     {
         return Err(BAD_CONFIG);
     }
-    Ok(config)
+    let mut bootstrap_endpoints = BTreeSet::new();
+    for bootstrap in &config.bootstraps {
+        if !(1..=crate::MAX_NEIGHBOR_ENDPOINTS).contains(&bootstrap.endpoints.len())
+            || bootstrap.endpoints.iter().any(|address| {
+                !bee_core::transport::is_unicast_target(*address)
+                    || config.bind.contains(&WindowsBind::Address(*address))
+                    || !bootstrap_endpoints.insert(*address)
+            })
+        {
+            return Err(DecodeError::InvalidValue {
+                field: "bootstrap",
+                reason: "invalid, duplicate, revoked, or local bootstrap",
+            }
+            .into());
+        }
+    }
+    let statistics = crate::telemetry::config::parse(source.value.get("statistics"))?;
+    let plan = MemberPlan {
+        log_level: member_plan::log_level(&cfg).map_err(|_| BAD_CONFIG)?,
+        dns,
+        stun_entries: member_plan::parse_stun(&cfg.child("connectivity"))?,
+    };
+    let mut targets = Vec::with_capacity(plan.stun_entries.len());
+    for entry in plan.stun_entries {
+        let socket = match entry.source {
+            StunSource::Socket(index, _socket_field) => index,
+            StunSource::Automatic => return Err(entry.entry.child("socket").invalid()),
+            StunSource::Interface(name, field) => {
+                return Err(if name.is_empty() {
+                    field.invalid()
+                } else {
+                    field.error("UNKNOWN_MEMBER_CONFIG_FIELD")
+                });
+            }
+        };
+        let member_plan::StunEntry {
+            server,
+            server_field: _server_field,
+            ..
+        } = entry;
+        let declared = config.bind.get(socket).ok_or(BAD_STUN)?;
+        if !bee_core::transport::is_unicast_target(server)
+            || server.ip().to_canonical() != server.ip()
+            || config.bind.contains(&WindowsBind::Address(server))
+            || bootstrap_endpoints.contains(&server)
+            || server.port() == 0
+            || server.ip().is_unspecified()
+            || server.ip().is_multicast()
+            || declared
+                .literal()
+                .is_some_and(|address| address.is_ipv6() != server.is_ipv6())
+        {
+            return Err(BAD_STUN);
+        }
+        targets.push((socket, server));
+    }
+    Ok(WindowsPlan {
+        config,
+        level: plan.log_level,
+        statistics,
+        dns: plan.dns,
+        targets,
+    })
+}
+
+/// 只检查成员声明，不打开管道、设备或受保护材料。
+pub fn inspect_member_config(path: &Path, bytes: &[u8]) -> Result<ConfigValue> {
+    member_plan::with_source(path, bytes, |source| {
+        parse_config(&source)?;
+        Ok(source.value)
+    })
+}
+
+fn load_config(path: &Path) -> Result<WindowsPlan> {
+    let bytes = protected(path, member_plan::MAX_CONFIG_BYTES)?;
+    member_plan::with_source(path, &bytes, |source| parse_config(&source))
 }
 
 fn wall() -> Result<u64> {
@@ -407,9 +505,13 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
     } else {
         None
     };
-    let config = load_config(config_path)?;
-    let statistics = crate::telemetry::config::parse(config.statistics.as_ref())?;
-    let level = super::output::log_level(config.log_level.as_deref().unwrap_or("info")).ok_or(BAD_CONFIG)?;
+    let WindowsPlan {
+        config,
+        level,
+        statistics,
+        dns,
+        targets,
+    } = load_config(config_path)?;
     super::output::set_log_level(level);
     if mode == Mode::Host
         && config
@@ -437,7 +539,6 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
     };
     let initial = wall()?;
     let mut bootstrap_ids = BTreeSet::new();
-    let mut bootstrap_endpoints = BTreeSet::new();
     let mut bootstraps = Vec::with_capacity(config.bootstraps.len());
     for bootstrap in config.bootstraps {
         let ticket = ticket(&bootstrap.ticket_file)?;
@@ -445,12 +546,6 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
         if ticket.claims.revoked
             || ticket.claims.subject == device.public()
             || !bootstrap_ids.insert(ticket.claims.subject)
-            || !(1..=crate::MAX_NEIGHBOR_ENDPOINTS).contains(&bootstrap.endpoints.len())
-            || bootstrap.endpoints.iter().any(|address| {
-                !bee_core::transport::is_unicast_target(*address)
-                    || config.bind.contains(&WindowsBind::Address(*address))
-                    || !bootstrap_endpoints.insert(*address)
-            })
         {
             return Err(DecodeError::InvalidValue {
                 field: "bootstrap",
@@ -496,40 +591,15 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
     )?;
     node.attach_peering_floor_file(&peering_floor)?;
     node.attach_peering_control_file(&peering_control, initial)?;
-    let mut stun = Vec::with_capacity(config.connectivity.stun.len());
-    for StunTarget { socket, server } in config.connectivity.stun {
-        if !bee_core::transport::is_unicast_target(server)
-            || server.ip().to_canonical() != server.ip()
-            || config.bind.contains(&WindowsBind::Address(server))
-            || bootstrap_endpoints.contains(&server)
-            || stun.contains(&(socket, server))
+    let stun = targets;
+    for &(_, server) in &stun {
+        if node
+            .transport_policy()
+            .check_endpoint(bee_core::native::Protocol::Udp, server)
+            .is_err()
         {
-            return Err(Error::Decode(DecodeError::InvalidValue {
-                field: "STUN server",
-                reason: "invalid, duplicate, or incompatible endpoint",
-            }));
+            return Err(BAD_STUN);
         }
-        let declared = config.bind.get(socket).ok_or(Error::Decode(DecodeError::InvalidValue {
-            field: "STUN server",
-            reason: "invalid, duplicate, or incompatible endpoint",
-        }))?;
-        if server.port() == 0
-            || server.ip().is_unspecified()
-            || server.ip().is_multicast()
-            || declared
-                .literal()
-                .is_some_and(|address| address.is_ipv6() != server.is_ipv6())
-            || node
-                .transport_policy()
-                .check_endpoint(bee_core::native::Protocol::Udp, server)
-                .is_err()
-        {
-            return Err(Error::Decode(DecodeError::InvalidValue {
-                field: "STUN server",
-                reason: "invalid, duplicate, or incompatible endpoint",
-            }));
-        }
-        stun.push((socket, server));
     }
     for (ticket, addresses) in bootstraps {
         node.add_bootstrap(ticket, addresses, initial, 0)?;
@@ -543,8 +613,8 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
     #[cfg(not(feature = "otel"))]
     let _ = statistics.endpoint();
     let mut dns_published = super::dns::DnsPublisher::default();
-    let dns = if let Some(config) = config.dns {
-        let server = super::dns::DnsServer::bind(config.listen, super::dns::DnsZone::default()).await?;
+    let dns = if let Some(listen) = dns {
+        let server = super::dns::DnsServer::bind(listen, super::dns::DnsZone::default()).await?;
         dns_published.publish(&node, &server, []);
         Some(server)
     } else {

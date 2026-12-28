@@ -1,4 +1,10 @@
 //! 成员配置的无写入预检。控制命令继续使用自己的校验入口。
+#[cfg(test)]
+use super::member_plan::parse_toml;
+pub(super) use super::member_plan::{Field, MAX_CONFIG_BYTES, MemberDiagnostic, Source};
+use super::member_plan::{
+    MemberPlan, StunEntry, StunSource, diagnostic, dns_config, key_path, log_level, parse_stun, with_source,
+};
 use super::{connectivity, runtime, transport};
 use crate::egress::EgressConfig;
 use crate::{MAX_NEIGHBOR_ENDPOINTS, bind, bind_plan, enrollment, fs::read_protected as protected};
@@ -20,13 +26,9 @@ use bee_path::manager::{AggregateConfig, FlowKey, Manager, ScheduleMode};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
-    io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
 };
-use toml_edit::DocumentMut;
-
-pub(super) const MAX_CONFIG_BYTES: usize = 64 * 1024;
 const MAX_GUEST_PUBLICATIONS: usize = 256;
 const MAX_GUEST_PUBLICATIONS_PER_RELATION: usize = 64;
 
@@ -37,174 +39,12 @@ pub(super) struct GuestPublication {
     pub valid_until: u64,
 }
 
-// Keep the established display text while retaining the location and reason as structured data.
-#[derive(thiserror::Error)]
-#[error("{location}{legacy_code}: {path}")]
-pub(super) struct MemberDiagnostic {
-    location: String,
-    pub path: String,
-    pub reason: &'static str,
-    legacy_code: &'static str,
-}
-
-impl std::fmt::Debug for MemberDiagnostic {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MemberDiagnostic")
-            .field("path", &self.path)
-            .field("reason", &self.reason)
-            .field("legacy_code", &self.legacy_code)
-            .finish()
-    }
-}
-
-fn diagnostic_with_reason(code: &'static str, location: &str, reason: &'static str) -> Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        MemberDiagnostic {
-            location: String::new(),
-            path: location.to_owned(),
-            reason,
-            legacy_code: code,
-        },
-    )
-    .into()
-}
-
-fn diagnostic(code: &'static str, location: &str) -> Error {
-    diagnostic_with_reason(code, location, "configuration validation failed")
-}
-
-fn key_path(parent: &str, key: &str) -> String {
-    if !key.is_empty() && key.len() <= 64 && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-        format!("{parent}.{key}")
-    } else {
-        // 限制长度并转义控制字符。路径只包含键名，永远不包含字段值。
-        let name: String = key.chars().take(64).flat_map(char::escape_default).collect();
-        format!("{parent}[\"{name}\"]")
-    }
-}
-
-fn parse_document(bytes: &[u8]) -> Result<toml_edit::Document<&str>> {
-    let bad = || diagnostic_with_reason("BAD_MEMBER_CONFIG_TOML", "$", "invalid TOML document");
-    let text = std::str::from_utf8(bytes).map_err(|_| bad())?;
-    toml_edit::Document::parse(text).map_err(|error| {
-        let mut failure = if error.message().contains("duplicate key") {
-            // 只报告文档根路径，避免原始诊断泄露配置值。
-            diagnostic_with_reason("DUPLICATE_MEMBER_CONFIG_KEY", "$", "duplicate key")
-        } else {
-            bad()
-        };
-        if let Some(span) = error.span() {
-            locate(&mut failure, text, span.start);
-        }
-        failure
-    })
-}
-
-fn locate(error: &mut Error, text: &str, offset: usize) {
-    if let Error::Io(source) = error
-        && let Some(diagnostic) = source.get_mut().and_then(|e| e.downcast_mut::<MemberDiagnostic>())
-        && let Some(prefix) = text.get(..offset)
-    {
-        let line = prefix.bytes().filter(|b| *b == b'\n').count() + 1;
-        let column = prefix.rsplit('\n').next().unwrap_or_default().chars().count() + 1;
-        diagnostic.location = format!("{line}:{column}: ");
-    }
-}
-
-fn document_value(document: DocumentMut) -> Result<(DocumentMut, ConfigValue)> {
-    let value = ConfigValue::from_document(&document).map_err(|_| diagnostic("BAD_MEMBER_CONFIG_TOML", "$"))?;
-    Ok((document, value))
-}
-
-#[cfg(test)]
-fn parse_toml(bytes: &[u8]) -> Result<(DocumentMut, ConfigValue)> {
-    document_value(parse_document(bytes)?.into_mut())
-}
-
-pub(super) struct Source {
-    pub path: PathBuf,
-    pub bytes: Vec<u8>,
-    pub document: DocumentMut,
-    pub value: ConfigValue,
-}
-
-impl Source {
-    #[cfg(test)]
-    pub(super) fn parse(path: PathBuf, bytes: Vec<u8>) -> Result<Self> {
-        let (document, value) = parse_toml(&bytes)?;
-        Ok(Self {
-            path,
-            bytes,
-            document,
-            value,
-        })
-    }
-}
-
-pub(super) struct Field<'a> {
-    pub(super) value: &'a ConfigValue,
-    pub(super) path: String,
-}
-impl<'a> Field<'a> {
-    pub(super) fn child(&self, key: &str) -> Self {
-        Self {
-            value: self.value.get(key).unwrap_or(&ConfigValue::Null),
-            path: key_path(&self.path, key),
-        }
-    }
-    pub(super) fn optional(&self, key: &str) -> Option<Self> {
-        self.value.get(key).map(|value| Self {
-            value,
-            path: key_path(&self.path, key),
-        })
-    }
-    pub(super) fn error(&self, code: &'static str) -> Error {
-        diagnostic(code, &self.path)
-    }
-    pub(super) fn invalid(&self) -> Error {
-        diagnostic_with_reason("BAD_SERVICE_CONFIG_OR_COMMAND", &self.path, "invalid or missing value")
-    }
-    pub(super) fn keys(&self, allowed: &[&str]) -> Result<()> {
-        let object = self.value.as_object().ok_or_else(|| self.invalid())?;
-        if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
-            return Err(diagnostic_with_reason(
-                "UNKNOWN_MEMBER_CONFIG_FIELD",
-                &key_path(&self.path, key),
-                "unknown field",
-            ));
-        }
-        Ok(())
-    }
-    pub(super) fn array(&self, range: std::ops::RangeInclusive<usize>) -> Result<Vec<Self>> {
-        let array = self
-            .value
-            .as_array()
-            .filter(|items| range.contains(&items.len()))
-            .ok_or_else(|| self.invalid())?;
-        Ok(array
-            .iter()
-            .enumerate()
-            .map(|(i, value)| Self {
-                value,
-                path: format!("{}[{i}]", self.path),
-            })
-            .collect())
-    }
-    pub(super) fn text(&self) -> Result<&'a str> {
-        self.value.as_str().ok_or_else(|| self.invalid())
-    }
-    pub(super) fn number(&self) -> Result<u64> {
-        self.value.as_u64().ok_or_else(|| self.invalid())
-    }
+impl Field<'_> {
     fn backend(&self) -> Result<crate::dco::Preference> {
         crate::dco::Preference::parse(self.value).ok_or_else(|| self.invalid())
     }
     pub(super) fn flag(&self) -> Result<bool> {
         self.value.as_bool().ok_or_else(|| self.invalid())
-    }
-    pub(super) fn parse<T: std::str::FromStr>(&self) -> Result<T> {
-        self.text()?.parse().map_err(|_| self.invalid())
     }
     pub(super) fn decode<const N: usize>(&self) -> Result<[u8; N]> {
         runtime::decode(self.text()?).map_err(|_| self.invalid())
@@ -247,46 +87,6 @@ pub(super) fn dht_seeds_path(dht: &Field<'_>) -> Result<(PathBuf, Option<PathBuf
         .map(|field| field.absolute_path())
         .transpose()?;
     Ok((secret, seeds))
-}
-
-enum StunSource<'a> {
-    Automatic,
-    Socket(usize, Field<'a>),
-    Interface(&'a str, Field<'a>),
-}
-
-struct StunEntry<'a> {
-    entry: Field<'a>,
-    server_field: Field<'a>,
-    server: SocketAddr,
-    source: StunSource<'a>,
-}
-
-fn parse_stun<'a>(connectivity: &Field<'a>) -> Result<Vec<StunEntry<'a>>> {
-    let mut entries = Vec::new();
-    if let Some(stun) = connectivity.optional("stun") {
-        for entry in stun.array(0..=8)? {
-            entry.keys(&["socket", "interface", "server"])?;
-            let source = match (entry.optional("socket"), entry.optional("interface")) {
-                (Some(socket), None) => {
-                    let index = usize::try_from(socket.number()?).map_err(|_| socket.invalid())?;
-                    StunSource::Socket(index, socket)
-                }
-                (None, Some(interface)) => StunSource::Interface(interface.text()?, interface),
-                (None, None) => StunSource::Automatic,
-                _ => return Err(entry.invalid()),
-            };
-            let server_field = entry.child("server");
-            let server = server_field.parse()?;
-            entries.push(StunEntry {
-                entry,
-                server_field,
-                server,
-                source,
-            });
-        }
-    }
-    Ok(entries)
 }
 
 pub(super) fn resolve_stun(
@@ -944,10 +744,24 @@ fn family_preference(cfg: &Field<'_>) -> Result<bind::FamilyPreference> {
         .map(Option::unwrap_or_default)
 }
 
+#[cfg(test)]
 fn interface_policies(
     cfg: &Field<'_>,
     expanded: &[Option<String>],
 ) -> Result<BTreeMap<String, bind::FamilyPreference>> {
+    let policies = parse_interfaces(cfg)?;
+    validate_interfaces(&policies, expanded)?;
+    Ok(policies)
+}
+fn validate_interfaces(policies: &BTreeMap<String, bind::FamilyPreference>, expanded: &[Option<String>]) -> Result<()> {
+    for name in policies.keys() {
+        if !expanded.iter().any(|interface| interface.as_deref() == Some(name)) {
+            return Err(diagnostic("UNUSED_INTERFACE_POLICY", &key_path("$.interfaces", name)));
+        }
+    }
+    Ok(())
+}
+fn parse_interfaces(cfg: &Field<'_>) -> Result<BTreeMap<String, bind::FamilyPreference>> {
     let Some(field) = cfg.optional("interfaces") else {
         return Ok(BTreeMap::new());
     };
@@ -964,9 +778,7 @@ fn interface_policies(
                 .as_str()
                 .and_then(bind::FamilyPreference::parse)
                 .ok_or_else(|| diagnostic("BAD_INTERFACE_POLICY", &path))?;
-            if !expanded.iter().any(|interface| interface.as_deref() == Some(name)) {
-                return Err(diagnostic("UNUSED_INTERFACE_POLICY", &path));
-            }
+
             Ok((name.clone(), preference))
         })
         .collect()
@@ -982,13 +794,13 @@ pub(super) fn path_policy_options(
             path: "$".into(),
         }
         .optional("path_policy"),
-        local,
+        Some(local),
     )
 }
 
 fn path_policy_config(
     value: Option<Field<'_>>,
-    local: bee_core::NodeId,
+    local: Option<bee_core::NodeId>,
 ) -> Result<(Option<CompiledPathPolicy>, PolicyAuthority)> {
     let Some(field) = value else {
         return Ok((None, PolicyAuthority::Advisory));
@@ -1033,7 +845,7 @@ fn path_policy_config(
                 .into_iter()
                 .map(|peer| {
                     let id = peer.decode::<32>().map_err(|_| peer.error("BAD_PATH_PEER"))?;
-                    if id == local {
+                    if Some(id) == local {
                         return Err(peer.error("SELF_POLICY_PEER"));
                     }
                     Ok(id)
@@ -1098,19 +910,18 @@ fn parse_bind_plan(cfg: &Field<'_>, listen_port: u16) -> Result<(bind_plan::Bind
 
 fn resolve_binds(
     cfg: &Field<'_>,
-    listen_port: u16,
+    plan: &bind_plan::BindPlan,
     mut lookup: impl FnMut() -> Result<bind::Interfaces>,
-) -> Result<(bind_plan::BindPlan, Vec<String>, bind_plan::ResolvedBinds)> {
-    let (plan, origins) = parse_bind_plan(cfg, listen_port)?;
+) -> Result<bind_plan::ResolvedBinds> {
     // Literal addresses also wait for the interface snapshot to report them as present.
     let table = lookup()?;
-    let resolved = bind_plan::resolve(&plan, &table).map_err(|error| match error {
+    let resolved = bind_plan::resolve(plan, &table).map_err(|error| match error {
         Error::Invalid(code @ ("TOO_MANY_BIND_ADDRESSES" | "TOO_MANY_BIND_INTERFACES")) if !plan.automatic => {
             cfg.child("bind").error(code)
         }
         other => other,
     })?;
-    Ok((plan, origins, resolved))
+    Ok(resolved)
 }
 
 fn expand_resolved(declaration_origins: Vec<String>, resolved: bind_plan::ResolvedBinds) -> ExpandedBinds {
@@ -1150,7 +961,8 @@ fn expand_binds(
     listen_port: u16,
     lookup: impl FnMut() -> Result<bind::Interfaces>,
 ) -> Result<ExpandedBinds> {
-    let (_, declaration_origins, resolved) = resolve_binds(cfg, listen_port, lookup)?;
+    let (plan, declaration_origins) = parse_bind_plan(cfg, listen_port)?;
+    let resolved = resolve_binds(cfg, &plan, lookup)?;
     strict_waits(&resolved.waits, &declaration_origins)?;
     Ok(expand_resolved(declaration_origins, resolved))
 }
@@ -1184,19 +996,6 @@ pub(super) type LocalPacketAclSpec = PacketAclSpec;
 /// The member-only DNS listener inside the owned business namespace.
 ///
 // DNS 在当前 network namespace 的 loopback 同时监听 TCP 和 UDP。
-fn dns_config(value: Option<Field<'_>>) -> Result<Option<SocketAddr>> {
-    let Some(field) = value else {
-        return Ok(None);
-    };
-    field.keys(&["listen"])?;
-    let listen = field.child("listen");
-    let address = listen.parse::<SocketAddr>()?;
-    if address.port() == 0 || !address.ip().is_loopback() {
-        return Err(listen.error("BAD_DNS_LISTEN"));
-    }
-    Ok(Some(address))
-}
-
 fn local_options(cfg: &Field<'_>) -> Result<(Option<PathBuf>, Vec<LocalPacketAclSpec>)> {
     let admin_socket = cfg
         .optional("admin_socket")
@@ -1267,18 +1066,20 @@ pub(super) fn hot_options(
             .enrollment
             .as_ref()
             .ok_or(Error::Rpc(RpcFailure::MembershipNotEnabled))?;
+        let dco = bootstrap_limits(
+            node.dedicated_relay(),
+            node.endpoint_configured(),
+            node.limits.neighbors,
+        );
+        let plans = parse_bootstraps(&cfg, dco, false, node.limits.neighbors)?;
         let pins = bootstraps(
-            &cfg,
+            plans,
             node.trust.network,
             node.id(),
             &enrollment.roots,
             &binds,
             wall,
-            bootstrap_limits(
-                node.dedicated_relay(),
-                node.endpoint_configured(),
-                node.limits.neighbors,
-            ),
+            dco,
         )?;
         if node.endpoint_configured() && !compatible_endpoint_pins(&pins, &binds) {
             return Err(diagnostic("DCO_INCOMPATIBLE_CONFIG", "$.bootstraps"));
@@ -1309,8 +1110,59 @@ fn compatible_endpoint_pins(pins: &Bootstraps, binds: &[SocketAddr]) -> bool {
         })
 }
 
+struct BootstrapPlan<'a> {
+    bootstrap: Field<'a>,
+    ticket_file: Field<'a>,
+    endpoints: Vec<SocketAddr>,
+}
+fn bootstrap_range(dco: Option<(bee_platform::dco::Mode, usize)>) -> std::ops::RangeInclusive<usize> {
+    match dco {
+        Some((bee_platform::dco::Mode::Relay, limit)) => 2..=limit,
+        Some((bee_platform::dco::Mode::Endpoint, limit)) => 1..=limit,
+        None => 0..=4,
+    }
+}
+fn parse_bootstraps<'a>(
+    cfg: &Field<'a>,
+    dco: Option<(bee_platform::dco::Mode, usize)>,
+    uncertain: bool,
+    max_neighbors: usize,
+) -> Result<Vec<BootstrapPlan<'a>>> {
+    let mut bootstraps = Vec::new();
+    let mut lab_endpoints = BTreeSet::new();
+    let range = if uncertain {
+        0..=max_neighbors.max(4)
+    } else {
+        bootstrap_range(dco)
+    };
+    if (uncertain || dco.is_none()) && cfg.optional("bootstraps").is_none() {
+        return Ok(bootstraps);
+    }
+    for bootstrap in cfg.child("bootstraps").array(range)? {
+        bootstrap.keys(&["ticket_file", "endpoints"])?;
+        let ticket_file = bootstrap.child("ticket_file");
+        ticket_file.file_path()?;
+        let mut endpoints = Vec::new();
+        for field in bootstrap.child("endpoints").array(1..=MAX_NEIGHBOR_ENDPOINTS)? {
+            let address = field.parse::<SocketAddr>()?;
+            if !bee_core::transport::is_unicast_target(address) {
+                return Err(field.error("BAD_OR_DUPLICATE_ENDPOINT"));
+            }
+            if !lab_endpoints.insert(address) {
+                return Err(field.error("BAD_OR_DUPLICATE_ENDPOINT"));
+            }
+            endpoints.push(address);
+        }
+        bootstraps.push(BootstrapPlan {
+            bootstrap,
+            ticket_file,
+            endpoints,
+        });
+    }
+    Ok(bootstraps)
+}
 fn bootstraps(
-    cfg: &Field<'_>,
+    plans: Vec<BootstrapPlan<'_>>,
     network: bee_core::NetworkId,
     local: bee_core::NodeId,
     roots: &[[u8; 32]],
@@ -1320,32 +1172,20 @@ fn bootstraps(
 ) -> Result<Bootstraps> {
     let mut bootstraps = Vec::new();
     let mut bootstrap_ids = BTreeSet::new();
-    let mut lab_endpoints = BTreeSet::new();
-    let range = match dco {
-        Some((bee_platform::dco::Mode::Relay, limit)) => 2..=limit,
-        Some((bee_platform::dco::Mode::Endpoint, limit)) => 1..=limit,
-        None => 0..=4,
-    };
-    if dco.is_none() && cfg.optional("bootstraps").is_none() {
-        return Ok(bootstraps);
+    // 纯声明无法判定 userspace relay 的票据角色，按实际角色复核数量。
+    if !bootstrap_range(dco).contains(&plans.len()) {
+        return Err(diagnostic("BAD_SERVICE_CONFIG_OR_COMMAND", "$.bootstraps"));
     }
-    for bootstrap in cfg.child("bootstraps").array(range)? {
-        bootstrap.keys(&["ticket_file", "endpoints"])?;
-        let ticket_file = bootstrap.child("ticket_file");
+    for BootstrapPlan {
+        bootstrap,
+        ticket_file,
+        endpoints,
+    } in plans
+    {
         let ticket = ticket_file.ticket()?;
-        let mut endpoints = Vec::new();
-        for field in bootstrap.child("endpoints").array(1..=MAX_NEIGHBOR_ENDPOINTS)? {
-            let address = field.parse::<SocketAddr>()?;
-            if !bee_core::transport::is_unicast_target(address) {
-                return Err(field.error("BAD_OR_DUPLICATE_ENDPOINT"));
-            }
-            if binds.contains(&address) {
-                return Err(Error::Rpc(bee_core::RpcFailure::SelfEndpointHint));
-            }
-            if !lab_endpoints.insert(address) {
-                return Err(field.error("BAD_OR_DUPLICATE_ENDPOINT"));
-            }
-            endpoints.push(address);
+        // 等待接口就绪的声明不代表本机监听，只与生效地址比较。
+        if endpoints.iter().any(|addr| binds.contains(addr)) {
+            return Err(Error::Rpc(bee_core::RpcFailure::SelfEndpointHint));
         }
         if matches!(dco, Some((bee_platform::dco::Mode::Relay, _)))
             && !matches!(binds, [local] if bee_platform::dco::compatible_neighbor(*local, &endpoints))
@@ -1442,55 +1282,61 @@ pub(super) struct Config {
     pub dns: Option<SocketAddr>,
 }
 
-impl Config {
-    pub(super) fn load(path: &Path, permit_path: Option<&Path>, mode: runtime::Mode) -> Result<Self> {
-        let bytes = protected(path, MAX_CONFIG_BYTES)?;
-        Self::load_bytes(path, permit_path, mode, &bytes).map_err(|mut error| {
-            if let Error::Io(source) = &mut error
-                && let Some(diagnostic) = source.get_mut().and_then(|e| e.downcast_mut::<MemberDiagnostic>())
-            {
-                diagnostic.location = format!("{}:{}{}: ", path.display(), diagnostic.location, diagnostic.reason);
-            }
-            error
-        })
-    }
+fn member_roots(cfg: &Field<'_>) -> Result<Vec<[u8; 32]>> {
+    cfg.child("roots")
+        .array(1..=4)?
+        .into_iter()
+        .map(|field| field.decode::<32>())
+        .collect()
+}
 
-    fn load_bytes(path: &Path, permit_path: Option<&Path>, mode: runtime::Mode, bytes: &[u8]) -> Result<Self> {
-        let original = parse_document(bytes)?;
-        let (document, value) = document_value(original.clone().into_mut())?;
-        let source = Source {
-            path: path.to_owned(),
-            bytes: bytes.to_vec(),
-            document,
-            value,
-        };
-        Self::from_source(source, permit_path, mode).map_err(|mut error| {
-            if let Error::Io(source) = &error
-                && let Some(diagnostic) = source.get_ref().and_then(|e| e.downcast_ref::<MemberDiagnostic>())
-            {
-                let mut item = original.as_item();
-                for key in diagnostic
-                    .path
-                    .trim_start_matches('$')
-                    .split(['.', '[', ']'])
-                    .filter(|key| !key.is_empty())
-                {
-                    let next = match key.parse::<usize>() {
-                        Ok(index) => item.get(index),
-                        Err(_) => item.get(key),
-                    };
-                    let Some(next) = next else { break };
-                    item = next;
-                }
-                if let Some(span) = item.span() {
-                    locate(&mut error, original.raw(), span.start);
-                }
-            }
-            error
-        })
-    }
+struct LinuxPlan<'a> {
+    member: MemberPlan<'a>,
+    host_config: Option<PathBuf>,
+    tcp: Option<transport::Config>,
+    connectivity: connectivity::Config,
+    ticket_path: PathBuf,
+    roots: Vec<[u8; 32]>,
+    authority: Option<(PathBuf, bool)>,
+    family_preference: bind::FamilyPreference,
+    bind_plan: bind_plan::BindPlan,
+    bind_origins: Vec<String>,
+    limits: crate::Limits,
+    initialize: bool,
+    directory: PathBuf,
+    management: bee_local_config::management_store::Config,
+    signer_file: Option<PathBuf>,
+    auto_claim: Option<crate::management::AutoClaimPolicy>,
+    alias: String,
+    peers: BTreeMap<NodeId, String>,
+    relay_backend: Option<crate::dco::Preference>,
+    endpoint_backend: Option<crate::dco::Preference>,
+    interfaces: BTreeMap<String, bind::FamilyPreference>,
+    path_policy: Option<CompiledPathPolicy>,
+    governance: PolicyAuthority,
+    guest_publications: Vec<GuestPublication>,
+    bootstrap_plan: Vec<BootstrapPlan<'a>>,
 
-    fn from_source(source: Source, permit_path: Option<&Path>, mode: runtime::Mode) -> Result<Self> {
+    control_socket: PathBuf,
+    admin_socket: Option<PathBuf>,
+    packet_acl: Vec<LocalPacketAclSpec>,
+    admin_public: Option<[u8; 32]>,
+    admin_local_operator: bool,
+    admin_audit: bool,
+    admin_audit_rotate_segments: Option<usize>,
+    admin_audit_dir: Option<(PathBuf, OsString)>,
+    routing: Option<bee_core::routing::Config>,
+    statistics: crate::telemetry::config::Config,
+    path_mode: ScheduleMode,
+    aggregate: Option<AggregateConfig>,
+    egress: Option<EgressConfig>,
+    multicast: bee_core::multicast::authorization::LocalMulticastSelection,
+    multicast_runtime: Option<crate::node::multicast::Config>,
+    exposure_enabled: bool,
+    identity_path: PathBuf,
+}
+impl<'a> LinuxPlan<'a> {
+    fn parse(source: &'a Source, native: bool, mode: runtime::Mode) -> Result<Self> {
         let value = &source.value;
         let removed: Vec<_> = ["duration_seconds", "business_pid", "business_inode"]
             .into_iter()
@@ -1546,19 +1392,19 @@ impl Config {
             "statistics",
             "routing",
         ])?;
-        let log_level = match cfg.optional("log_level") {
-            Some(field) => super::output::log_level(field.text()?).ok_or_else(|| field.invalid())?,
-            None => 1,
-        };
+        let log_level = log_level(&cfg)?;
         let host_config = cfg
             .optional("host_config")
             .map(|field| field.absolute_path())
             .transpose()?;
         let dns = dns_config(cfg.optional("dns"))?;
-        let native = permit_path.is_some();
         let tcp = transport::Config::parse(value.get("tcp"), native)?;
-        let mut connectivity = connectivity::Config::parse_backends(value.get("connectivity"))?;
-        let stun_entries = parse_stun(&cfg.child("connectivity"))?;
+        let connectivity = connectivity::Config::parse_backends(value.get("connectivity"))?;
+        let member = MemberPlan {
+            log_level,
+            dns,
+            stun_entries: parse_stun(&cfg.child("connectivity"))?,
+        };
         let defaults = bee_local_config::network_registry::MemberPaths::for_config(&source.path)?;
         let control_socket = cfg
             .optional("control_socket")
@@ -1624,8 +1470,6 @@ impl Config {
             .map(|_| routing_config(cfg.child("routing")))
             .transpose()?;
         let statistics = crate::telemetry::config::parse(value.get("statistics"))?;
-        let statistics_mode = statistics.mode();
-        let statistics_endpoint = statistics.endpoint().map(str::to_owned);
         let path_mode = parse_path_mode(value.get("path_mode"))?;
         let aggregate = parse_aggregate(value.get("aggregate"), path_mode)?;
         let egress = parse_egress(value.get("egress"))?;
@@ -1657,17 +1501,12 @@ impl Config {
             .map(|field| field.file_path())
             .transpose()?
             .unwrap_or(defaults.identity_file);
-        let identity = identity::load(&identity_path)?;
-        let ticket = match cfg.optional("ticket_file") {
-            Some(field) => field.ticket()?,
-            None => Ticket::decode(&protected(&defaults.ticket_file, TICKET_LEN)?)?,
-        };
-        let roots = cfg
-            .child("roots")
-            .array(1..=4)?
-            .into_iter()
-            .map(|field| field.decode::<32>())
-            .collect::<Result<Vec<_>>>()?;
+        let ticket_path = cfg
+            .optional("ticket_file")
+            .map(|field| field.file_path())
+            .transpose()?
+            .unwrap_or(defaults.ticket_file);
+        let roots = member_roots(&cfg)?;
         let authority = cfg
             .optional("admin_authority")
             .map(|field| {
@@ -1675,10 +1514,7 @@ impl Config {
                 if admin_public.is_none() {
                     return Err(field.invalid());
                 }
-                let signer = identity::load(&field.child("signer_file").file_path()?)?;
-                if !roots.contains(&signer.public()) {
-                    return Err(field.error("AUTHORITY_SIGNER_NOT_TRUSTED"));
-                }
+                let signer = field.child("signer_file").file_path()?;
                 let initialize = field
                     .optional("initialize")
                     .map(|value| value.flag())
@@ -1689,15 +1525,7 @@ impl Config {
             .transpose()?;
         let listen_port = listen_port(&cfg)?;
         let family_preference = family_preference(&cfg)?;
-        let (bind_plan, bind_origins, resolved) = resolve_binds(&cfg, listen_port, bind::discover)?;
-        let dynamic_binds = dynamic_binds_allowed(&cfg, permit_path);
-        if !dynamic_binds {
-            strict_waits(&resolved.waits, &bind_origins)?;
-        }
-        let mut resolved = resolved;
-        let waits = std::mem::take(&mut resolved.waits);
-        let mut expanded = expand_resolved(bind_origins.clone(), resolved);
-        let (path_policy, governance) = path_policy_options(value, identity.id())?;
+        let (bind_plan, bind_origins) = parse_bind_plan(&cfg, listen_port)?;
         let limits = limits_config(value.get("limits"), &crate::Limits::default())?;
         let initialize = cfg.child("initialize").flag()?;
         let directory = cfg
@@ -1705,14 +1533,6 @@ impl Config {
             .map(|field| field.absolute_path())
             .transpose()?
             .unwrap_or(defaults.state_dir);
-        let initial = runtime::wall()?;
-        let network = ticket.claims.network;
-        let admin_access = admin_public.map(|public| super::control::AdminAccess {
-            network,
-            public,
-            local_operator: admin_local_operator,
-        });
-        let local = identity.id();
         let (management, signer_file) = management_config(cfg.optional("management"), initialize, &directory)?;
         let auto_claim = auto_claim_config(cfg.optional("auto_claim"))?;
         let alias = alias_config(cfg.optional("alias"))?;
@@ -1734,6 +1554,216 @@ impl Config {
                 .collect::<Result<BTreeMap<_, _>>>()?,
             None => BTreeMap::new(),
         };
+        let relay_backend = cfg.optional("kernel_relay").map(|field| field.backend()).transpose()?;
+        let endpoint_backend = cfg
+            .optional("kernel_endpoint")
+            .map(|field| field.backend())
+            .transpose()?
+            .filter(|backend| *backend != crate::dco::Preference::Userspace);
+        if egress.is_some()
+            && (tcp.is_some()
+                || relay_backend.is_some_and(|p| p != crate::dco::Preference::Userspace)
+                || endpoint_backend.is_some()
+                || exposure_enabled
+                || routing.is_some()
+                || aggregate.is_some())
+        {
+            return Err(diagnostic("EGRESS_UNSUPPORTED_BACKEND", "$.egress"));
+        }
+        let interfaces = parse_interfaces(&cfg)?;
+        let (path_policy, governance) = path_policy_config(cfg.optional("path_policy"), None)?;
+        let guest_publications = parse_guest_publications(value.get("guest_publications"))?;
+        let bootstrap_plan = parse_bootstraps(
+            &cfg,
+            bootstrap_limits(
+                relay_backend.is_some_and(|p| p != crate::dco::Preference::Userspace),
+                endpoint_backend.is_some(),
+                limits.neighbors,
+            ),
+            relay_backend == Some(crate::dco::Preference::Userspace),
+            limits.neighbors,
+        )?;
+        Ok(Self {
+            member,
+            host_config,
+            tcp,
+            connectivity,
+            ticket_path,
+            roots,
+            authority,
+            family_preference,
+            bind_plan,
+            bind_origins,
+            limits,
+            initialize,
+            directory,
+            management,
+            signer_file,
+            auto_claim,
+            alias,
+            peers,
+            relay_backend,
+            endpoint_backend,
+            interfaces,
+            path_policy,
+            governance,
+            guest_publications,
+            bootstrap_plan,
+            control_socket,
+            admin_socket,
+            packet_acl,
+            admin_public,
+            admin_local_operator,
+            admin_audit,
+            admin_audit_rotate_segments,
+            admin_audit_dir,
+            routing,
+            statistics,
+            path_mode,
+            aggregate,
+            egress,
+            multicast,
+            multicast_runtime,
+            exposure_enabled,
+            identity_path,
+        })
+    }
+}
+/// 仅校验配置声明，不打开身份、票据、授权或状态文件，也不枚举接口。
+pub fn inspect_member_config(path: &Path, bytes: &[u8]) -> Result<ConfigValue> {
+    with_source(path, bytes, |source| {
+        let plan = LinuxPlan::parse(&source, false, runtime::Mode::Host)?;
+        let paths = [
+            ("identity_file", plan.identity_path),
+            ("ticket_file", plan.ticket_path),
+            ("state_dir", plan.directory),
+            ("control_socket", plan.control_socket),
+        ];
+        let mut value = source.value;
+        let table = value.as_object_mut().expect("root table");
+        for (key, path) in paths {
+            if !table.contains_key(key) {
+                table.insert(
+                    key.into(),
+                    ConfigValue::String(
+                        path.into_os_string()
+                            .into_string()
+                            .map_err(|_| Error::Invalid("BAD_MEMBER_CONFIG_PATH"))?,
+                    ),
+                );
+            }
+        }
+        Ok(value)
+    })
+}
+impl Config {
+    pub(super) fn load(path: &Path, permit_path: Option<&Path>, mode: runtime::Mode) -> Result<Self> {
+        let bytes = protected(path, MAX_CONFIG_BYTES)?;
+        Self::load_bytes(path, permit_path, mode, &bytes).map_err(|mut error| {
+            if let Error::Io(source) = &mut error
+                && let Some(diagnostic) = source.get_mut().and_then(|e| e.downcast_mut::<MemberDiagnostic>())
+            {
+                diagnostic.location = format!("{}:{}{}: ", path.display(), diagnostic.location, diagnostic.reason);
+            }
+            error
+        })
+    }
+
+    fn load_bytes(path: &Path, permit_path: Option<&Path>, mode: runtime::Mode, bytes: &[u8]) -> Result<Self> {
+        with_source(path, bytes, |source| Self::from_source(source, permit_path, mode))
+    }
+    fn from_source(source: Source, permit_path: Option<&Path>, mode: runtime::Mode) -> Result<Self> {
+        let value = &source.value;
+        let native = permit_path.is_some();
+        let LinuxPlan {
+            member,
+            host_config,
+            tcp,
+            mut connectivity,
+            ticket_path,
+            roots,
+            authority,
+            family_preference,
+            bind_plan,
+            bind_origins,
+            limits,
+            initialize,
+            directory,
+            management,
+            signer_file,
+            auto_claim,
+            alias,
+            peers,
+            relay_backend,
+            endpoint_backend,
+            interfaces,
+            path_policy,
+            governance,
+            guest_publications,
+            bootstrap_plan,
+            control_socket,
+            admin_socket,
+            packet_acl,
+            admin_public,
+            admin_local_operator,
+            admin_audit,
+            admin_audit_rotate_segments,
+            admin_audit_dir,
+            routing,
+            statistics,
+            path_mode,
+            aggregate,
+            egress,
+            multicast,
+            multicast_runtime,
+            exposure_enabled,
+            identity_path,
+        } = LinuxPlan::parse(&source, native, mode)?;
+        let MemberPlan {
+            log_level,
+            dns,
+            stun_entries,
+        } = member;
+        let cfg = Field {
+            value,
+            path: "$".into(),
+        };
+        let statistics_mode = statistics.mode();
+        let statistics_endpoint = statistics.endpoint().map(str::to_owned);
+        let identity = identity::load(&identity_path)?;
+        let ticket = Ticket::decode(&protected(&ticket_path, TICKET_LEN)?)?;
+        let authority = authority
+            .map(|(path, initialize)| -> Result<_> {
+                let signer = identity::load(&path)?;
+                if !roots.contains(&signer.public()) {
+                    return Err(cfg.child("admin_authority").error("AUTHORITY_SIGNER_NOT_TRUSTED"));
+                }
+                Ok((signer, initialize))
+            })
+            .transpose()?;
+        let resolved = resolve_binds(&cfg, &bind_plan, bind::discover)?;
+        let dynamic_binds = dynamic_binds_allowed(&cfg, permit_path);
+        if !dynamic_binds {
+            strict_waits(&resolved.waits, &bind_origins)?;
+        }
+        let mut resolved = resolved;
+        let waits = std::mem::take(&mut resolved.waits);
+        let mut expanded = expand_resolved(bind_origins.clone(), resolved);
+        if path_policy
+            .as_ref()
+            .is_some_and(|policy| policy.rule_for(&identity.id()).is_some())
+        {
+            path_policy_options(value, identity.id())?;
+        }
+        let initial = runtime::wall()?;
+        let network = ticket.claims.network;
+        let admin_access = admin_public.map(|public| super::control::AdminAccess {
+            network,
+            public,
+            local_operator: admin_local_operator,
+        });
+        let local = identity.id();
+
         let sequence_file = directory.join("member.sequence");
         // 原生授权与本机票据仍优先于创建状态；绑定入口会再次检查这些约束。
         let permit = permit_path
@@ -1770,27 +1800,18 @@ impl Config {
                 }
             }
         }
-        let interfaces = interface_policies(&cfg, &expanded.interfaces)?;
+        validate_interfaces(&interfaces, &expanded.interfaces)?;
         let binds = expanded.addresses;
         let bind_interfaces = expanded.interfaces;
         let stun = resolve_stun_entries(stun_entries, &binds, &bind_interfaces)?;
         connectivity.set_stun(stun);
         let signer = signer_file.map(|path| identity::load(&path)).transpose()?;
-        let relay_backend = cfg
-            .optional("kernel_relay")
-            .map(|field| field.backend())
-            .transpose()?
-            .filter(|backend| {
-                *backend != crate::dco::Preference::Userspace || (ticket.claims.relay && !ticket.claims.data)
-            });
-        let endpoint_backend = cfg
-            .optional("kernel_endpoint")
-            .map(|field| field.backend())
-            .transpose()?
-            .filter(|backend| *backend != crate::dco::Preference::Userspace);
+        let relay_backend = relay_backend.filter(|backend| {
+            *backend != crate::dco::Preference::Userspace || (ticket.claims.relay && !ticket.claims.data)
+        });
         let kernel_endpoint = endpoint_backend.is_some();
         let bootstraps = bootstraps(
-            &cfg,
+            bootstrap_plan,
             network,
             local,
             &roots,
@@ -1821,15 +1842,8 @@ impl Config {
             };
             return Err(diagnostic("DCO_INCOMPATIBLE_CONFIG", field));
         }
-        let guest_publications = parse_guest_publications(value.get("guest_publications"))?;
-        if egress.is_some()
-            && (tcp.is_some()
-                || relay_backend.is_some()
-                || endpoint_backend.is_some()
-                || exposure_enabled
-                || routing.is_some()
-                || aggregate.is_some())
-        {
+
+        if egress.is_some() && relay_backend == Some(crate::dco::Preference::Userspace) {
             return Err(diagnostic("EGRESS_UNSUPPORTED_BACKEND", "$.egress"));
         }
         // A permit is both the policy and the handle native sockets are opened through; without

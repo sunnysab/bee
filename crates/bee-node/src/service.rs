@@ -23,6 +23,8 @@ pub use guest::runtime::{
     run_native_async as run_native_guest_async,
 };
 pub(crate) mod member_config;
+mod member_plan;
+pub use member_config::inspect_member_config;
 pub(crate) mod output;
 pub use output::{PublishedEvent, set_event_writer};
 mod persistence;

@@ -12,7 +12,9 @@ pub(crate) mod output;
 pub use output::{PublishedEvent, set_event_writer};
 #[path = "local_protocol.rs"]
 mod local_protocol;
+mod member_plan;
 mod run;
+pub use runtime::inspect_member_config;
 #[path = "runtime/windows.rs"]
 pub mod runtime;
 pub mod windows_service;
