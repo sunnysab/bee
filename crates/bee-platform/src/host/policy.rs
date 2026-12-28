@@ -1,4 +1,6 @@
 //! 本地管理员配置的宿主 TUN 策略。
+use super::guard::MAX_ENDPOINTS;
+use crate::routes::VIEW_CAPACITY;
 use bee_core::{Error, HostError, Result, routing::CidrPrefix};
 use serde::Deserialize;
 use std::{
@@ -18,7 +20,6 @@ use std::{
 const NAME_MAX: usize = 15;
 /// Unchanged from the existing protected member configuration.
 const MAX_BYTES: usize = 64 * 1024;
-const MAX_PREFIXES: usize = 16;
 pub const MAX_COEXIST: usize = 8;
 /// 每个宿主实例最多生成多少条 peering 策略规则。
 pub const MAX_PEERING_RULES: usize = 256;
@@ -29,8 +30,7 @@ pub const DEFAULT_PEERING_FALLBACK_PRIORITY: u32 = 10256;
 const MAIN_RULE_PRIORITY: u32 = 32766;
 /// 策略路由规则自带的标记协议号；删除前用它和完整选择器共同确认归属。
 pub const PEERING_RULE_PROTOCOL: u16 = 66;
-/// One link never needs more addresses, routes or endpoints than this.
-const MAX_ENTRIES: usize = 512;
+
 const ROOT_UID: u32 = 0;
 /// Directories may not be writable by group or other users.
 const SHARED_WRITE: u32 = 0o022;
@@ -431,14 +431,14 @@ impl Config {
         forward: bool,
         endpoints: &BTreeSet<IpAddr>,
     ) -> Result<()> {
-        if routes.len() > MAX_ENTRIES {
+        if routes.len() > VIEW_CAPACITY {
             return Err(Error::Host(HostError::RouteLimit));
         }
         // 伪装的前缀是本机 *自己发布* 的前缀，按设计不进 `routes`（那是「通往别处」
         // 的集合），所以不能要求子集关系。但它仍必须有上界：本机被授权处理的地址范围
         // 之外的前缀一旦进入 NAT，成员就能借它访问管理员从未授权的网络。
         // 「有 NAT 必须有转发」另由 `Desired::validate` 在每次下发时判一次。
-        if masquerade.len() > MAX_ENTRIES {
+        if masquerade.len() > VIEW_CAPACITY - routes.len() {
             return Err(Error::Host(HostError::NatLimit));
         }
         // 没有转发就没有需要伪装的流量，二者是同一个网关状态的两面。
@@ -491,13 +491,13 @@ impl Config {
         routes: &BTreeSet<CidrPrefix>,
         endpoints: &BTreeSet<IpAddr>,
     ) -> Result<()> {
-        if addresses.len() > MAX_ENTRIES {
+        if addresses.len() > VIEW_CAPACITY {
             return Err(Error::Host(HostError::AddressLimit));
         }
-        if routes.len() > MAX_ENTRIES {
+        if routes.len() > VIEW_CAPACITY - addresses.len() {
             return Err(Error::Host(HostError::RouteLimit));
         }
-        if endpoints.len() > MAX_ENTRIES {
+        if endpoints.len() > MAX_ENDPOINTS {
             return Err(Error::Host(HostError::EndpointLimit));
         }
         Ok(())
@@ -639,7 +639,7 @@ fn tun_name(value: &str) -> Result<String> {
 }
 
 fn prefixes(values: &[String]) -> Result<Vec<Prefix>> {
-    if values.is_empty() || values.len() > MAX_PREFIXES {
+    if values.is_empty() {
         return Err(Error::Invalid(HOST_PREFIX_COUNT));
     }
     let mut prefixes: Vec<Prefix> = Vec::with_capacity(values.len());
@@ -1022,14 +1022,15 @@ mod tests {
     }
 
     #[test]
-    fn the_prefix_count_is_bounded() {
+    fn prefixes_are_required_and_not_limited_by_count() {
         assert_eq!(code(Config::parse(&document("tun0", &[]))), HOST_PREFIX_COUNT);
-        let many: Vec<String> = (0..MAX_PREFIXES + 1)
-            .map(|index| format!("10.{index}.0.0/16"))
-            .collect();
+        let many: Vec<String> = (0..17).map(|index| format!("10.{index}.0.0/16")).collect();
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
-        assert_eq!(code(Config::parse(&document("tun0", &many))), HOST_PREFIX_COUNT);
-        let full: Vec<String> = (0..MAX_PREFIXES).map(|index| format!("10.{index}.0.0/16")).collect();
+        assert_eq!(
+            Config::parse(&document("tun0", &many)).unwrap().allowed_prefixes.len(),
+            17
+        );
+        let full: Vec<String> = (0..16).map(|index| format!("10.{index}.0.0/16")).collect();
         let full: Vec<&str> = full.iter().map(String::as_str).collect();
         assert_eq!(code(Config::parse(&document("tun0", &full))), "OK");
     }
@@ -1079,22 +1080,22 @@ mod tests {
         let empty: BTreeSet<IpAddr> = BTreeSet::new();
         let no_routes: BTreeSet<CidrPrefix> = BTreeSet::new();
         assert!(config.check_addresses(&empty, &no_routes, &empty).is_ok());
-        let addresses = counted(10, 64, MAX_ENTRIES);
-        let route_set = routes(&counted(10, 64, MAX_ENTRIES));
-        let endpoints = counted(198, 51, MAX_ENTRIES);
+        let addresses = counted(10, 64, VIEW_CAPACITY);
+        let route_set = routes(&counted(10, 64, VIEW_CAPACITY));
+        let endpoints = counted(198, 51, MAX_ENDPOINTS);
         assert!(config.check_addresses(&addresses, &no_routes, &empty).is_ok());
         assert!(config.check_addresses(&empty, &route_set, &empty).is_ok());
         assert!(config.check_addresses(&empty, &no_routes, &endpoints).is_ok());
         assert_eq!(
-            rejection(config.check_addresses(&counted(10, 64, MAX_ENTRIES + 1), &no_routes, &empty)),
+            rejection(config.check_addresses(&counted(10, 64, VIEW_CAPACITY + 1), &no_routes, &empty)),
             "AddressLimit"
         );
         assert_eq!(
-            rejection(config.check_addresses(&empty, &routes(&counted(10, 64, MAX_ENTRIES + 1)), &empty)),
+            rejection(config.check_addresses(&empty, &routes(&counted(10, 64, VIEW_CAPACITY + 1)), &empty)),
             "RouteLimit"
         );
         assert_eq!(
-            rejection(config.check_addresses(&empty, &no_routes, &counted(198, 51, MAX_ENTRIES + 1))),
+            rejection(config.check_addresses(&empty, &no_routes, &counted(198, 51, MAX_ENDPOINTS + 1))),
             "EndpointLimit"
         );
         let shared = set(&["10.64.0.1"]);
@@ -1178,7 +1179,7 @@ mod tests {
             "ForwardLimit"
         );
         // The bound still applies.
-        let too_many: BTreeSet<CidrPrefix> = (0..=MAX_ENTRIES)
+        let too_many: BTreeSet<CidrPrefix> = (0..=VIEW_CAPACITY)
             .map(|index| {
                 let address = std::net::Ipv4Addr::new(
                     10,
@@ -1189,7 +1190,7 @@ mod tests {
                 CidrPrefix::new(IpAddr::V4(address), 32).unwrap()
             })
             .collect();
-        assert_eq!(too_many.len(), MAX_ENTRIES + 1);
+        assert_eq!(too_many.len(), VIEW_CAPACITY + 1);
         assert_eq!(
             rejection(config.check_gateway(&no_routes, &too_many, true, &empty)),
             "NatLimit"

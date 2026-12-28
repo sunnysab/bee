@@ -22,8 +22,9 @@ use std::{
 
 /// `IFNAMSIZ` minus the NUL; the name is a caller constant from `Tun::name`, never remote input.
 const NAME_MAX: usize = 15;
-/// One lab link never needs more, and an unbounded desired set is refused instead of attempted.
-const MAX_ENTRIES: usize = 512;
+/// 单份物化意图按一份 Linux 路由快照预留空间。地址、主表与私有表路由、
+/// 策略源和 NAT 各占一个目标槽位，不能把同一预算分给每个集合各用一次。
+pub(crate) const VIEW_CAPACITY: usize = bee_interface::ROUTE_DUMP_CAPACITY;
 /// A wedged netlink request must not hang the runtime loop forever.
 const TIMEOUT: Duration = Duration::from_secs(5);
 // 路由变更逐条等待 ip，减少一批命令中累加的轮询等待。
@@ -57,11 +58,12 @@ pub struct Desired {
 impl Desired {
     /// Trust boundary: a desired state is checked whole before a single `ip` call.
     fn validate(&self) -> Result<()> {
-        if self.addresses.len() > MAX_ENTRIES
-            || self.routes.len() > MAX_ENTRIES
-            || self.peering_routes.len() > MAX_ENTRIES
-            || self.peering_sources.len() > MAX_ENTRIES
-            || self.masquerade.len() > MAX_ENTRIES
+        if self.addresses.len()
+            + self.routes.len()
+            + self.peering_routes.len()
+            + self.peering_sources.len()
+            + self.masquerade.len()
+            > VIEW_CAPACITY
         {
             return Err(Error::Host(HostError::OwnedRoutesTooLarge));
         }

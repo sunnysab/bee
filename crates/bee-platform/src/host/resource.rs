@@ -834,15 +834,32 @@ impl Resource {
         endpoints: &BTreeSet<IpAddr>,
         deadline: Instant,
     ) -> Result<()> {
-        // The independent host grant is checked first, including its 512-entry limits; no snapshot
-        // is taken for a view outside it.
+        // 先核对宿主授权；越权视图不进入内核快照检查。
         let mut all_routes = routes.clone();
         all_routes.extend(peering_routes.iter().copied());
         self.config.check_addresses(addresses, &all_routes, endpoints)?;
         self.config.check_peering(peering_sources, peering_routes)?;
         self.config.check_gateway(&all_routes, masquerade, forward, endpoints)?;
         self.check()?;
-        let observation = self.observe(deadline)?;
+        let snapshot = self.snapshot(deadline)?;
+        let observation = snapshot.foreign(self.index, &self.name)?;
+        // 其他接口和其他表已占用的快照空间不能再分给本次下发。主表与私有表
+        // 可以包含同一前缀，内核会返回两条记录；本机地址还会产生 local 路由。
+        for (existing, ipv4) in [(&snapshot.v4, true), (&snapshot.v6, false)] {
+            let occupied = existing
+                .iter()
+                .filter(|route| route.interface != Some(self.index))
+                .count();
+            let destinations = routes
+                .iter()
+                .chain(peering_routes)
+                .filter(|prefix| prefix.addr().is_ipv4() == ipv4)
+                .count();
+            let local = addresses.iter().filter(|address| address.is_ipv4() == ipv4).count();
+            if occupied + destinations + local > bee_interface::ROUTE_DUMP_CAPACITY {
+                return Err(Error::Host(HostError::RouteLimit));
+            }
+        }
         conflicts(&observation, addresses, routes, masquerade, endpoints)?;
         conflicts_peering(
             &observation,

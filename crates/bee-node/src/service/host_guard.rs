@@ -58,7 +58,7 @@ impl Node {
         endpoints.extend(self.candidates.values().map(|(address, _)| address.ip()));
         endpoints.extend(self.transports.rebind_tuples.keys().map(|(_, address)| address.ip()));
         endpoints.extend(self.transports.rebind_selected.values().map(|address| address.ip()));
-        if endpoints.len() > 512 {
+        if endpoints.len() > bee_platform::host::guard::MAX_ENDPOINTS {
             return Err(Error::Host(bee_core::HostError::EndpointsTooLarge));
         }
         Ok(endpoints)

@@ -97,6 +97,13 @@ pub struct RouteInfo {
     pub has_tos: bool,
 }
 
+#[cfg(target_os = "linux")]
+const DUMP_LIMIT: usize = 1 << 20;
+
+/// Linux 每个地址族的路由快照容量；下发前也须保证能完整读回。
+#[cfg(target_os = "linux")]
+pub const ROUTE_DUMP_CAPACITY: usize = DUMP_LIMIT / std::mem::size_of::<RouteInfo>();
+
 /// 在调用线程所在的 network namespace 中采集指定地址族的所有路由。
 /// Windows 查询并行数量和超时语义与 [`enumerate`] 相同。
 pub fn routes(family: AddressFamily, deadline: Instant) -> io::Result<Vec<RouteInfo>> {

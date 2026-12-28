@@ -215,7 +215,7 @@ fn desired_rejects_overlap_and_oversized_sets() {
             ..
         }))
     ));
-    let limit = u32::try_from(MAX_ENTRIES).unwrap();
+    let limit = u32::try_from(VIEW_CAPACITY).unwrap();
     let full = Desired {
         version: 1,
         addresses: count(limit),
@@ -225,7 +225,7 @@ fn desired_rejects_overlap_and_oversized_sets() {
         masquerade: BTreeSet::new(),
         forward: false,
     };
-    assert_eq!(full.addresses.len(), MAX_ENTRIES);
+    assert_eq!(full.addresses.len(), VIEW_CAPACITY);
     assert!(full.validate().is_ok());
     let over = Desired {
         version: 1,

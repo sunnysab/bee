@@ -1,4 +1,5 @@
 //! `RTM_GETLINK` 与 `RTM_GETADDR` dump 到事实结构。类型化解码省掉了全部属性偏移计算。
+use crate::DUMP_LIMIT;
 use crate::info::{Address, AddressFlags, LinkFacts, Medium, RawClass};
 use futures_util::stream::TryStreamExt;
 use netlink_packet_route::{
@@ -13,9 +14,6 @@ use std::{
     io,
     path::Path,
 };
-
-/// 每轮返回的事实数据保持有界。
-const DUMP_LIMIT: usize = 1 << 20;
 
 pub(super) async fn routes(handle: &Handle, family: crate::AddressFamily) -> io::Result<Vec<crate::RouteInfo>> {
     let mut request = RouteMessage::default();
@@ -86,7 +84,7 @@ pub(super) async fn routes(handle: &Handle, family: crate::AddressFamily) -> io:
         {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid route destination"));
         }
-        if result.len() >= DUMP_LIMIT / std::mem::size_of::<crate::RouteInfo>() {
+        if result.len() >= crate::ROUTE_DUMP_CAPACITY {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "route dump too large"));
         }
         result.push(route);

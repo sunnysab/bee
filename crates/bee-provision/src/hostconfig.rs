@@ -12,8 +12,6 @@ use std::{
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
-/// 重复选项的上限，与宿主策略的 `MAX_PREFIXES` 一致。
-const MAX_PREFIXES: usize = 16;
 fn bad() -> Error {
     Error::Rpc(RpcFailure::BadProvisionConfig)
 }
@@ -146,7 +144,7 @@ fn fwmark_option(text: &str) -> Result<Coexist> {
 impl Options {
     /// 解析宿主策略字段，在写文件前检查选项上限、路由标记和路径。
     pub fn new(output: PathBuf, tun_name: Option<String>, prefixes: Vec<String>, marks: &[String]) -> Result<Self> {
-        if prefixes.len() > MAX_PREFIXES || marks.len() > MAX_COEXIST {
+        if marks.len() > MAX_COEXIST {
             return Err(bad_arguments());
         }
         let coexist = marks
@@ -316,7 +314,7 @@ mod tests {
     }
 
     #[test]
-    fn output_must_be_absolute_and_prefix_count_is_bounded() {
+    fn output_must_be_absolute_and_many_prefixes_pass_policy() {
         let prefixes = vec!["172.29.0.0/16".to_owned()];
         let output = PathBuf::from("/etc/bee/host.toml");
         assert!(Options::new(output.clone(), None, prefixes.clone(), &[]).is_ok());
@@ -326,11 +324,10 @@ mod tests {
                 "BAD_PROVISION_CONFIG"
             );
         }
-        let many = (0..=MAX_PREFIXES).map(|index| format!("10.{index}.0.0/16")).collect();
-        assert_eq!(
-            code(Options::new(output, None, many, &[]).map(|_| ())),
-            "BAD_PROVISION_ARGUMENTS"
-        );
+        let many = (0..17).map(|index| format!("10.{index}.0.0/16")).collect();
+        let options = Options::new(output, None, many, &[]).unwrap();
+        let bytes = render(&options.tun_name, &options.prefixes, &options.coexist).unwrap();
+        assert_eq!(policy::Config::parse(&bytes).unwrap().allowed_prefixes.len(), 17);
     }
 
     #[test]

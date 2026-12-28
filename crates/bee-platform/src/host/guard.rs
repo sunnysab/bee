@@ -1,9 +1,10 @@
 //! Prevents host routes from capturing this member's real transport endpoints.
+use crate::routes::VIEW_CAPACITY;
 use bee_core::{Error, HostError, Result, routing::CidrPrefix};
 use std::{collections::BTreeSet, net::IpAddr};
 
-const MAX_ENDPOINTS: usize = 512;
-const MAX_ROUTES: usize = 2048;
+/// 包含对端通告、在途路径和重绑定候选；动态端点与本地路由声明分开计费。
+pub const MAX_ENDPOINTS: usize = 512;
 
 #[derive(Default)]
 pub struct Guard {
@@ -49,12 +50,16 @@ impl Guard {
 
     /// While materialization is pending, both old and requested destinations remain protected.
     pub fn protect(&mut self, routes: BTreeSet<CidrPrefix>, endpoints: &BTreeSet<IpAddr>, pending: bool) -> Result<()> {
+        if routes.len() > VIEW_CAPACITY {
+            self.failed = true;
+            return Err(Error::Host(HostError::RoutesTooLarge));
+        }
         if pending {
             self.routes.extend(routes);
         } else {
             self.routes = routes;
         }
-        if self.routes.len() > MAX_ROUTES {
+        if self.routes.len() > 2 * VIEW_CAPACITY {
             self.failed = true;
             return Err(Error::Host(HostError::RoutesTooLarge));
         }
