@@ -14,7 +14,7 @@
  * 然后把作者永久隔离——这是管理层最贵的错误。
  */
 
-import { api } from '../api/client'
+import { api, newIdempotencyKey } from '../api/client'
 import type { AclRule, Head, ManagementSelfGrant, OpStatus, SignedOp } from '../api/types'
 import { KIND_LABEL, buildClaims, buildParents, requiredCapability } from './model'
 import type { DraftItem } from './model'
@@ -73,8 +73,9 @@ export type SubmitEvent =
   | { kind: 'prepared'; item: DraftItem }
   | { kind: 'signed'; item: DraftItem }
   | { kind: 'accepted'; item: DraftItem; opId: string; state: string }
-  | { kind: 'committed'; item: DraftItem; opId: string; status: OpStatus }
-  | { kind: 'queued'; item: DraftItem; opId: string; status: OpStatus }
+  | { kind: 'committed'; item: DraftItem; opId: string; status: OpStatus | null }
+  | { kind: 'queued'; item: DraftItem; opId: string; status: OpStatus | null }
+  | { kind: 'unknown'; item: DraftItem; requestKey: string; signatureDigest: string }
   | { kind: 'stale'; item: DraftItem; reason: string }
   | { kind: 'failed'; item: DraftItem; reason: string; code?: string | undefined }
 
@@ -83,7 +84,7 @@ export interface RunResult {
   accepted: Array<{ id: string; opId: string }>
   /** 首项失败或过期时停在哪一项的下标；全部成功为 `null`。 */
   stoppedAt: number | null
-  /** 已受理项的轮询结果，按键 op_id；`null` 表示轮询超时但仍在本机队列。 */
+  /** 已受理项的轮询结果，按键 op_id；`null` 表示轮询未能确认结果。 */
   statuses: Record<string, OpStatus | null>
 }
 
@@ -274,13 +275,21 @@ export async function submitBatch(
 
     let opId: string
     let state: string
+    const requestKey = newIdempotencyKey()
+    const digest = await signatureDigest(signature)
+    let committed: boolean
     try {
       // members.add / members.remove 是 submit_op 的类型化入口；用统一入口，
       // 保留 prepare_token 绑定。
-      const receipt = await api.submitOp(op, prepareToken)
+      const receipt = await api.submitOp(op, prepareToken, requestKey)
       opId = receipt.op_id
       state = receipt.state
+      committed = receipt.committed
     } catch (error) {
+      if (codeOf(error) === 'RESULT_UNKNOWN') {
+        onEvent({ kind: 'unknown', item, requestKey, signatureDigest: digest }, meta)
+        return { accepted, stoppedAt: index + 1 < items.length ? index + 1 : null, statuses }
+      }
       onEvent(
         {
           kind: 'failed',
@@ -297,12 +306,7 @@ export async function submitBatch(
 
     const status = await pollStatus(opId, options)
     statuses[opId] = status
-    if (status === null) {
-      onEvent({ kind: 'queued', item, opId, status: placeholderStatus(opId, head) }, meta)
-      // 排队超时不是失败，但也不继续下一项：依赖顺序只在链前进后才有意义。
-      return { accepted, stoppedAt: index + 1 < items.length ? index + 1 : null, statuses }
-    }
-    if (status.state === 'committed') {
+    if (committed || status?.committed) {
       onEvent({ kind: 'committed', item, opId, status }, meta)
     } else {
       onEvent({ kind: 'queued', item, opId, status }, meta)
@@ -344,16 +348,10 @@ async function pollStatus(
   return null
 }
 
-function placeholderStatus(opId: string, head: Head): OpStatus {
-  return {
-    op_id: opId,
-    state: 'queued',
-    committed: false,
-    commit: null,
-    materialized: false,
-    business_materialized: false,
-    head,
-  }
+/** 只保留用于核对提交日志的摘要，不持久化签名。 */
+export async function signatureDigest(signature: string): Promise<string> {
+  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(signature))
+  return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, '0')).join('')
 }
 
 function codeOf(error: unknown): string | undefined {

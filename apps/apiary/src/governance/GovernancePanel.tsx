@@ -7,6 +7,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { loadAllPages } from '../api/paging'
 import { api } from '../api/client'
 import { useGovernanceContext } from './context'
 import type { GovernanceKind } from './model'
@@ -19,7 +20,7 @@ import type { IpamFocus } from './IpamForm'
 import { MemberForm } from './MemberForm'
 import { PeeringForm } from './PeeringForm'
 import { InfoBar } from './Fields'
-import { preflight, staleness } from './submit'
+import { preflight, signatureDigest, staleness } from './submit'
 import type { Snapshot } from './submit'
 import type { HungVerdict } from './authorSeq'
 import { useGovernanceSubmit } from './useSubmit'
@@ -62,6 +63,7 @@ export function GovernancePanel({
   const claimAuthorSeq = useDraftQueue((state) => state.claimAuthorSeq)
   const hung = useDraftQueue((state) => state.hung)
   const settleHung = useDraftQueue((state) => state.settleHung)
+  const [checking, setChecking] = useState(false)
   const [feedback, setFeedback] = useState<string | null>(null)
 
   const head = context.snapshot.head
@@ -138,7 +140,7 @@ export function GovernancePanel({
   // 悬挂项：上一批已发出、尚未确认落盘。提交前必须结算，否则新批次可能复用同一格序号。
   const hungBlocked = hung.length > 0
   const hungReason = hungBlocked
-    ? '上一批提交尚未确认，请稍后重试。'
+    ? '请查询在途操作，确认结果前不要重提。'
     : null
 
   // 逐项解析 proof：同一批草稿可能跨两种动作与不同资源。
@@ -161,33 +163,68 @@ export function GovernancePanel({
    * 这一步用 `management.op_status`（成员 socket 免认证），任何身份都能查自己的 op。
    */
   const settle = useCallback(async () => {
-    if (hung.length === 0) return true
-    const verdicts: Record<string, HungVerdict> = {}
-    for (const entry of hung) {
-      try {
-        const status = await api.opStatus(entry.op_id)
-        verdicts[entry.op_id] =
-          status.state === 'committed' ? 'committed' : status.state === 'queued' ? 'queued' : 'unknown'
-      } catch (error) {
-        // 读失败不能当成已落盘。管理面冻结与「本机没见过」是两件事：前者连查询
-        // 都无法完成，后者是查询成功但状态为 unknown。
-        verdicts[entry.op_id] =
-          codeOf(error) === 'MANAGEMENT_UNAVAILABLE' ? 'frozen' : 'unknown'
+    if (!hung.length || useConnection.getState().switchBlocked) return
+    useConnection.getState().setSwitchBlocked(true)
+    setChecking(true)
+    try {
+      const verdicts: Record<string, HungVerdict> = {}
+      const details = new Map<string, string>()
+      const effects = new Map<string, boolean>()
+      let signatures: Set<string> | undefined
+      for (const entry of hung) {
+        const id = entry.op_id ?? entry.id
+        try {
+          if (entry.op_id === null) {
+            // 无受理回执时不能拿请求键冒充 op_id。日志未命中不代表未提交。
+            if (!signatures) {
+              signatures = new Set<string>()
+              const commits = await loadAllPages(api.commits)
+              for (const { op } of commits.items) signatures.add(await signatureDigest(op.signature))
+            }
+            verdicts[id] = entry.signatureDigest && signatures.has(entry.signatureDigest) ? 'committed' : 'unknown'
+            if (verdicts[id] === 'committed') details.set(id, '已提交，生效状态未知')
+          } else {
+            const status = await api.opStatus(entry.op_id)
+            verdicts[id] = status.committed ? 'committed' : status.state === 'queued' ? 'queued' : 'unknown'
+            if (status.committed) {
+              effects.set(id, status.materialized)
+              details.set(id, status.materialized ? '已提交，已生效' : '已提交，尚未生效')
+            }
+          }
+        } catch (error) {
+          verdicts[id] = codeOf(error) === 'MANAGEMENT_UNAVAILABLE' ? 'frozen' : 'unknown'
+        }
       }
+      const queue = useDraftQueue.getState()
+      if (queue.hung !== hung) return
+      const gate = settleHung(verdicts)
+      if (queue.batch) {
+        queue.setBatch(queue.batch.map((outcome) => {
+          const entry = hung.find((op) => op.item_id === outcome.item.id)
+          if (!entry) return outcome
+          const id = entry.op_id ?? entry.id
+          const state = verdicts[id]
+          const materialized = effects.get(id)
+          return {
+            ...outcome,
+            state: state === 'committed' || state === 'queued' ? state : 'unknown',
+            detail: details.get(id) ?? (state === 'queued' ? '等待管理根' : '结果未知'),
+            ...(materialized === undefined ? {} : { materialized }),
+          }
+        }), queue.stoppedAt)
+      }
+      setFeedback([...details].map(([id, detail]) => `${id}：${detail}`).concat(gate.reason ?? []).join('；'))
+    } finally {
+      setChecking(false)
+      useConnection.getState().setSwitchBlocked(false)
     }
-    const gate = settleHung(verdicts)
-    if (gate.blocked) {
-      setFeedback('上一批提交尚未确认，请稍后重试。')
-      return false
-    }
-    return true
   }, [hung, settleHung])
 
   const batchPreflight = crossEpoch
     ? '网络配置已变化，请重新创建草稿。'
     : hungBlocked
       ? hungReason
-      : preflight(pendingItems, snapshot)
+      : pendingItems.length > 0 ? preflight(pendingItems, snapshot) : null
   const draftStaleness = (item: (typeof items)[number]) => {
     const stale = staleness(item, snapshot)
     if (!stale) return null
@@ -245,7 +282,7 @@ export function GovernancePanel({
       )}
 
       {feedback ? (
-        <span className="text-[12.5px] text-[var(--success-text)]">{feedback}</span>
+        <span className="break-all text-[12.5px] text-[var(--muted-fg)]">{feedback}</span>
       ) : null}
 
       {submit.failure ? <InfoBar tone="warning" title="提交中断">{submit.failure}</InfoBar> : null}
@@ -256,15 +293,12 @@ export function GovernancePanel({
         busy={submit.busy}
         onSubmit={() => {
           const self = context.self
-          if (!self) return
+          if (!self || useDraftQueue.getState().hung.length > 0) return
           if (useConnection.getState().switchBlocked) return
           useConnection.getState().setSwitchBlocked(true)
           void (async () => {
             try {
-              // 1. 先结算悬挂项；任一仍为 queued/unknown 就停在这里。
-              if (!(await settle())) return
-
-              // 2. 重读链上序号：挂载时的 `self` 可能是几十秒前的快照。链上值在排队期间
+              // 1. 重读链上序号：挂载时的 `self` 可能是几十秒前的快照。链上值在排队期间
               //    不前进，但一旦落盘就跳到最新；用旧值会白白浪费序号（还算安全），用错
               //    方向则会复用——所以每次提交都现读一次。
               let chainNext: string | null = null
@@ -274,7 +308,7 @@ export function GovernancePanel({
                 // 读不到就交给水位兜底；两者都缺时 claimAuthorSeq 一律返回 null。
               }
 
-              // 3. 认领序号：链上值、本地水位、悬挂序号取最大者。
+              // 2. 认领序号：链上值、本地水位、悬挂序号取最大者。
               const authorSeq = claimAuthorSeq(chainNext, pendingItems.length)
               if (authorSeq === null) {
                 setFeedback('暂时无法提交，请稍后重试。')
@@ -295,7 +329,8 @@ export function GovernancePanel({
           })()
         }}
         submitDisabledReason={submitReason}
-        localRoot={head?.local_root === true}
+        checking={checking}
+        onCheck={settle}
         hung={hung}
       />
 

@@ -73,7 +73,10 @@ export interface HungOp {
   id: string
   /** 草稿项 id：把悬挂账本与队列行对上，刷新后仍能显示「等待管理根」。 */
   item_id: string
-  op_id: string
+  op_id: string | null
+  /** 提交结果未知时尚无 op_id，按原请求键标识，用签名摘要核对日志。 */
+  requestKey?: string
+  signatureDigest?: string
   /** 该 op 占用的 `author_seq`。 */
   author_seq: string
   /** 发出时的批次序号，仅用于展示。 */
@@ -115,7 +118,7 @@ export function gateHung(
   let frozen = 0
   let high = 0
   for (const entry of hung) {
-    const verdict = verdicts[entry.op_id] ?? 'unknown'
+    const verdict = verdicts[entry.op_id ?? entry.id] ?? 'unknown'
     if (verdict === 'committed') {
       settled.push(entry.id)
       continue
@@ -145,7 +148,7 @@ export function gateHung(
   if (unknown > 0) {
     return {
       blocked: true,
-      reason: `上一批有 ${unknown} 项本机未见过：既未落盘，也不在队列。可能是节点进程重启丢失了内存队列；请先用 ${'`management.commits`'} 核对，再决定是否重提。`,
+      reason: `上一批有 ${unknown} 项结果未知，本机可能未见过该操作。请核对提交日志，不要重提。`,
       settled,
       high,
     }

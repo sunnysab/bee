@@ -38,7 +38,8 @@ export interface BatchOutcome {
   index: number
   item: DraftItem
   opId: string | null
-  state: string
+  state: 'queued' | 'committed' | 'unknown' | 'failed'
+  materialized?: boolean
   detail: string
 }
 
@@ -162,7 +163,8 @@ function readHung(network: string): HungOp[] {
       return (
         typeof entry.id === 'string' &&
         typeof entry.item_id === 'string' &&
-        typeof entry.op_id === 'string' &&
+        (typeof entry.op_id === 'string' ||
+          (entry.op_id === null && typeof entry.requestKey === 'string' && typeof entry.signatureDigest === 'string')) &&
         typeof entry.author_seq === 'string' &&
         typeof entry.batch === 'number' &&
         typeof entry.at === 'number'
@@ -212,9 +214,11 @@ export const useDraftQueue = create<DraftState>((set, get) => ({
     return String(range.start)
   },
   recordHung: (entry) => {
+    const id = entry.op_id ?? entry.requestKey
+    if (!id) throw new Error('缺少操作或请求标识')
     const next = [
-      ...get().hung.filter((known) => known.op_id !== entry.op_id),
-      { ...entry, id: entry.op_id },
+      ...get().hung.filter((known) => known.id !== id),
+      { ...entry, id },
     ]
     writeHung(get().network, next)
     set({ hung: next })
@@ -222,10 +226,16 @@ export const useDraftQueue = create<DraftState>((set, get) => ({
   settleHung: (verdicts) => {
     const gate = gateHung(get().hung, verdicts)
     const settled = new Set(gate.settled)
-    const next = get().hung.filter((entry) => !settled.has(entry.id))
-    if (next.length !== get().hung.length) {
-      writeHung(get().network, next)
-      set({ hung: next })
+    if (settled.size > 0) {
+      const { network, epoch, items, states, hung } = get()
+      const ids = new Set(hung.filter((entry) => settled.has(entry.id)).map((entry) => entry.item_id))
+      const remaining = items.filter((item) => !ids.has(item.id))
+      const next = hung.filter((entry) => !settled.has(entry.id))
+      const nextStates = { ...states }
+      for (const id of ids) delete nextStates[id]
+      writeStorage(keyOf(network, epoch), remaining)
+      writeHung(network, next)
+      set({ hung: next, items: remaining, states: nextStates })
     }
     return gate
   },

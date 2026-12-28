@@ -19,7 +19,6 @@ import { exportDraft, useDraftQueue } from './draft'
 import type { HungOp } from './authorSeq'
 import type { BatchOutcome, ItemState } from './draft'
 import { StatusStrip } from './StatusStrip'
-import type { StatusLayers } from './StatusStrip'
 import { InfoBar } from './Fields'
 
 const STATE_LABEL: Record<ItemState, string> = {
@@ -51,7 +50,8 @@ export interface QueueProps {
   onSubmit: () => void
   /** 提交按钮是否因只读被禁；与 `preflight` 分开，避免把权限问题说成版本问题。 */
   submitDisabledReason: string | null
-  localRoot: boolean
+  checking: boolean
+  onCheck: () => void
 }
 
 export function DraftQueue({
@@ -60,7 +60,8 @@ export function DraftQueue({
   busy,
   onSubmit,
   submitDisabledReason,
-  localRoot,
+  checking,
+  onCheck,
   hung,
 }: QueueProps) {
   const items = useDraftQueue((state) => state.items)
@@ -73,7 +74,7 @@ export function DraftQueue({
   const epoch = useDraftQueue((state) => state.epoch)
   const [previewing, setPreviewing] = useState(false)
 
-  if (items.length === 0 && !batch) {
+  if (items.length === 0 && !batch && hung.length === 0) {
     return (
       <Section title="草稿队列">
         <Empty>暂无草稿。</Empty>
@@ -121,6 +122,18 @@ export function DraftQueue({
         </div>
       }
     >
+      {hung.length > 0 ? (
+        <div className="flex flex-col items-start gap-2">
+          {hung.map((entry) => (
+            <span key={entry.id} className="break-all font-mono text-[12.5px]">
+              {entry.op_id ?? `结果未知 · 原请求键 ${entry.requestKey}`}
+            </span>
+          ))}
+          <Button size="sm" variant="secondary" disabled={busy || checking} onClick={onCheck}>
+            {checking ? '查询中…' : '查询在途操作'}
+          </Button>
+        </div>
+      ) : null}
       {blocked ? (
         <InfoBar
           tone={hung.length > 0 ? 'warning' : staleCount > 0 ? 'warning' : 'denied'}
@@ -174,17 +187,12 @@ export function DraftQueue({
               {stale ? (
                 <span className="pl-8 text-[12.5px] text-[var(--warning-text)]">{stale}</span>
               ) : null}
-              {state === 'queued' ? (
-                <div className="pl-8">
-                  <StatusStrip layers={queuedLayers(localRoot)} compact />
-                </div>
-              ) : null}
             </li>
           )
         })}
       </ul>
 
-      {batch ? <Receipt batch={batch} stoppedAt={stoppedAt} localRoot={localRoot} /> : null}
+      {batch ? <Receipt batch={batch} stoppedAt={stoppedAt} /> : null}
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2">
@@ -232,19 +240,6 @@ function stateOf(
   return 'draft'
 }
 
-function queuedLayers(localRoot: boolean): StatusLayers {
-  return {
-    accepted: true,
-    queued: true,
-    committed: false,
-    materialized: false,
-    commit: null,
-    head: null,
-    localRoot,
-    opId: null,
-  }
-}
-
 /** 一屏两列：左「提交前」右「提交后」，每行一条 op。 */
 function Preview({
   items,
@@ -288,11 +283,9 @@ function Preview({
 function Receipt({
   batch,
   stoppedAt,
-  localRoot,
 }: {
   batch: BatchOutcome[]
   stoppedAt: number | null
-  localRoot: boolean
 }) {
   if (batch.length === 0) return null
   return (
@@ -305,7 +298,7 @@ function Receipt({
           const Icon = failed ? XCircle : committed || queued ? CheckCircle2 : AlertTriangle
           const tone = failed
             ? 'text-[var(--destructive-text)]'
-            : queued
+            : !committed
               ? 'text-[var(--warning-text)]'
               : 'text-[var(--success-text)]'
           return (
@@ -320,21 +313,9 @@ function Receipt({
                   {entry.detail}
                 </span>
               </div>
-              {entry.state === 'committed' || entry.state === 'queued' ? (
+              {!failed ? (
                 <div className="pl-8">
-                  <StatusStrip
-                    compact
-                    layers={{
-                      accepted: true,
-                      queued: entry.state === 'queued',
-                      committed: entry.state === 'committed',
-                      materialized: false,
-                      commit: null,
-                      head: null,
-                      localRoot,
-                      opId: entry.opId,
-                    }}
-                  />
+                  <StatusStrip entry={entry} />
                 </div>
               ) : null}
             </li>

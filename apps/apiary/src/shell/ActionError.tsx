@@ -2,6 +2,8 @@ import { rpcCode } from '../lib/query'
 
 export function actionError(code: string | undefined): { title: string; message: string } {
   switch (code) {
+    case 'RESULT_UNKNOWN':
+      return { title: '操作结果未知', message: '请保留原请求标识并核对结果，不要重复提交。' }
     case 'PERMISSION_DENIED':
       return { title: '操作未被接受', message: '需要管理员权限，或当前配置的签名已失效。请联系网络管理员。' }
     case 'CONFLICT':

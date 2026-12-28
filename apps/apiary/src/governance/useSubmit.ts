@@ -62,7 +62,7 @@ export function useGovernanceSubmit(): UseSubmitResult {
       // 只把「本机已提交」的项移出草稿；「等待管理根」仍在队列里，计入在途。
       const committedIds: string[] = []
       try {
-        for (const item of options.items) setState(item.id, 'pending')
+        for (const item of options.items) setState(item.id, 'draft')
         const result = await submitBatch(
           options.items,
           context,
@@ -86,20 +86,39 @@ export function useGovernanceSubmit(): UseSubmitResult {
                   item: event.item,
                   opId: event.opId,
                   state: 'committed',
-                  detail: `本机已提交 · seq ${event.status.commit?.seq ?? '—'}`,
+                  ...(event.status?.committed ? { materialized: event.status.materialized } : {}),
+                  detail: `本机已提交 · seq ${event.status?.commit?.seq ?? '—'}`,
                 })
                 setBatch([...outcomes], null)
+                break
+              case 'unknown':
+                outcomes.push({
+                  index,
+                  item: event.item,
+                  opId: null,
+                  state: 'unknown',
+                  detail: actionError('RESULT_UNKNOWN').message,
+                })
+                recordHung({
+                  item_id: event.item.id,
+                  op_id: null,
+                  requestKey: event.requestKey,
+                  signatureDigest: event.signatureDigest,
+                  author_seq: meta.authorSeq,
+                  batch: index + 1,
+                  at: Date.now(),
+                })
+                setState(event.item.id, 'queued')
                 break
               case 'queued':
                 replaceOutcome(outcomes, index, {
                   index,
                   item: event.item,
                   opId: event.opId,
-                  state: 'queued',
-                  detail: event.status.committed
-                    ? '已受理，但本机尚未物化'
-                    : '已受理，等待管理根',
+                  state: event.status ? 'queued' : 'unknown',
+                  detail: event.status ? '已受理，等待管理根' : '已受理，提交结果未知',
                 })
+                setState(event.item.id, 'queued')
                 // 已发出但未观察到落盘：记进悬挂账本，下次提交前必须先结算。
                 recordHung({
                   item_id: event.item.id,
@@ -135,17 +154,14 @@ export function useGovernanceSubmit(): UseSubmitResult {
                 setFailure(event.code ? `${actionError(event.code).title}：${actionError(event.code).message}` : `${KIND_LABEL[event.item.kind]}：${event.reason}`)
                 break
               case 'prepared':
+                setState(event.item.id, 'pending')
+                break
               case 'signed':
                 break
             }
           },
           { signal: controller.signal },
         )
-        for (const outcome of outcomes) {
-          if (outcome.state === 'committed' || outcome.state === 'queued') {
-            setState(outcome.item.id, outcome.state)
-          }
-        }
         setBatch(outcomes, result.stoppedAt)
         // 只移出已落盘的项。排队的 op 若留在草稿里被再提交一次，op 完全相同
         // （同 author_seq / issued / action，id 也一样），服务端会幂等回读，不会产生
