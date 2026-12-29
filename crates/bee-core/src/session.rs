@@ -667,6 +667,7 @@ pub enum E2ePayload {
     Packet(Vec<u8>),
     Fragment(AuthenticatedFragment),
     Bench(BenchMessage),
+    GuestRelay(Vec<u8>),
 }
 
 fn multicast_key(raw: &[u8; 32], hash: &[u8; 32]) -> Result<DataKey> {
@@ -898,6 +899,30 @@ impl Session {
         })
     }
 
+    /// 同网 Guest 中继使用独立的非 IP 载荷和既有 Member 帧。分段由调用方完成。
+    pub fn prepare_guest_relay(
+        &self,
+        payload: &[u8],
+        label: u16,
+        ttl: u8,
+        budget: usize,
+        now: u64,
+    ) -> Result<SealPacket> {
+        if !payload.starts_with(b"\xf1GR1") || !Self::whole_packet_fits(payload, budget, true) {
+            return Err(Error::Invalid("GUEST_RELAY_FRAME"));
+        }
+        let mut frame = vec![0; HEADER_LEN];
+        frame.extend_from_slice(payload);
+        Ok(SealPacket {
+            plan: SealPlan::Whole(frame),
+            first: self.reserve(1, now)?,
+            label,
+            ttl,
+            send: Arc::clone(&self.send),
+            aad: self.aad,
+        })
+    }
+
     /// Bench frames reuse the same `0x11` frame, Counter range and AEAD as IP.
     /// Never fragmented: one message, one frame, so TTL/Label/HopTag behaviour is unchanged.
     pub fn encrypt_bench(&self, message: &BenchMessage, label: u16, ttl: u8, now: u64) -> Result<Vec<u8>> {
@@ -921,6 +946,7 @@ impl Session {
         match self.decrypt_e2e(frame)? {
             E2ePayload::Packet(packet) => Ok(Decrypted::Packet(packet)),
             E2ePayload::Fragment(fragment) => Ok(Decrypted::Fragment(fragment)),
+            E2ePayload::GuestRelay(_) => Err(Error::Invalid("GUEST_RELAY_NOT_A_PACKET")),
             E2ePayload::Bench(_) => Err(Error::Invalid("BENCH_NOT_A_PACKET")),
         }
     }
@@ -982,6 +1008,9 @@ impl Session {
         }
         if fragment {
             return Ok(E2ePayload::Fragment(AuthenticatedFragment::decode(&plaintext)?));
+        }
+        if plaintext.starts_with(b"\xf1GR1") {
+            return Ok(E2ePayload::GuestRelay(plaintext));
         }
         // A Bench first byte cannot be a legal inner packet, so this test has no
         // false positive; refusing it here names the missing capability.
@@ -1209,6 +1238,17 @@ pub(crate) mod tests {
         assert_eq!(b.decrypt(&second).unwrap(), p);
         assert_eq!(b.decrypt(&relayed).unwrap(), p);
         assert!(b.decrypt(&first).is_err());
+        let body = b"\xf1GR1guest-relay";
+        let relay = a
+            .prepare_guest_relay(body, 100, 8, 1200, 0)
+            .unwrap()
+            .seal()
+            .unwrap()
+            .remove(0);
+        assert_eq!(DataHeader::decode(&relay).unwrap().counter, 2);
+        assert!(matches!(b.decrypt_e2e(&relay), Ok(E2ePayload::GuestRelay(bytes)) if bytes == body));
+        assert!(b.decrypt_e2e(&relay).is_err());
+        assert!(a.prepare_guest_relay(&p, 100, 8, 1200, 0).is_err());
         let mut a = a;
         assert_eq!(a.decrypt(&b.encrypt(&p, 1, 1, 0).unwrap()).unwrap(), p);
         a.counter.store(REKEY_PACKETS, Ordering::Relaxed);

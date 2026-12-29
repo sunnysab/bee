@@ -13,7 +13,11 @@ pub(in crate::service) struct Member {
 }
 
 impl Member {
-    pub fn open(node: &mut Node, policy: Config) -> Result<Self> {
+    pub fn open(
+        node: &mut Node,
+        policy: Config,
+        relay: Option<crate::service::member_config::GuestRelay>,
+    ) -> Result<Self> {
         let binds = node.addresses()?;
         // 复用成员现有 UDP bind；TUN 由内核分配唯一名称，避免多实例撞名。
         if binds.is_empty() {
@@ -21,7 +25,8 @@ impl Member {
         }
         let tun = Tun::create_dynamic(false, MTU)?;
         let device = Device::open(tun.name())?;
-        let gateway = Gateway::bind(node, binds, BTreeMap::new(), Arc::new(policy), device)?;
+        let mut gateway = Gateway::bind(node, binds, BTreeMap::new(), Arc::new(policy), device)?;
+        gateway.configure_relay(relay);
         node.install_guest_gateway(gateway);
         Ok(Self { tun, reading: false })
     }

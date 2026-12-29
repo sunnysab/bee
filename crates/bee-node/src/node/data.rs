@@ -10,6 +10,7 @@ use bee_core::RpcFailure;
 
 struct SendOptions {
     single_frame: bool,
+    relay_peer: Option<NodeId>,
     #[cfg(target_os = "linux")]
     outlet: Option<(NodeId, Endpoint)>,
 }
@@ -275,6 +276,16 @@ impl Node {
                         };
                         packet
                     }
+                    E2ePayload::GuestRelay(payload) => {
+                        #[cfg(target_os = "linux")]
+                        if matches!(mode, IngressMode::HopAuth { .. })
+                            && let Some(gateway) = self.guest_gateway.as_mut()
+                        {
+                            return gateway.enqueue_relay(source, epoch, payload, now);
+                        }
+                        let _ = payload;
+                        return Err(Error::Rpc(RpcFailure::NotAuthorized));
+                    }
                     E2ePayload::Bench(message) => {
                         if !matches!(mode, IngressMode::HopAuth { .. }) {
                             return Err(Error::Label(bee_core::LabelError::HopAuthNotInstalled));
@@ -326,6 +337,7 @@ impl Node {
             ipv6,
             now,
             SendOptions {
+                relay_peer: None,
                 single_frame: true,
                 #[cfg(target_os = "linux")]
                 outlet: None,
@@ -375,6 +387,7 @@ impl Node {
             ipv6,
             now,
             SendOptions {
+                relay_peer: None,
                 single_frame: false,
                 #[cfg(target_os = "linux")]
                 outlet: None,
@@ -438,10 +451,34 @@ impl Node {
             Some(ipv6),
             now,
             SendOptions {
+                relay_peer: None,
                 single_frame: false,
                 outlet,
             },
         )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn send_guest_relay(&mut self, peer: NodeId, payload: &[u8], now: u64) -> Result<()> {
+        let path = self
+            .mesh_paths(peer, now)
+            .into_iter()
+            .next()
+            .ok_or(Error::Path(bee_core::PathError::NoPath))?;
+        let work = self.prepare_packet(
+            path,
+            payload,
+            64,
+            None,
+            now,
+            SendOptions {
+                single_frame: true,
+                relay_peer: Some(peer),
+                outlet: None,
+            },
+        )?;
+        let (destination, frames) = work.seal()?;
+        self.transmit_packet(destination, &frames, now)
     }
 
     fn prepare_packet(
@@ -463,12 +500,18 @@ impl Node {
         self.check_member_lease(route.peer, now, true)?;
         let ipv6 = self.path_runtime.path_policy_family(path, ipv6, self.id())?;
         self.check_management_access(route.peer, true, Some(now))?;
-        self.check_management_packet(route.peer, true, packet, Some(now))?;
-        if let Err(error) = self.check_packet_acl(route.peer, true, packet, Some(now)) {
-            if matches!(error, Error::Rpc(RpcFailure::PacketAclDenied)) {
-                self.record_drop(Error::Rpc(RpcFailure::PacketAclDenied));
+        if let Some(peer) = options.relay_peer {
+            if route.peer != peer || !matches!(route.mode, IngressMode::HopAuth { .. }) {
+                return Err(Error::Rpc(RpcFailure::NotAuthorized));
             }
-            return Err(error);
+        } else {
+            self.check_management_packet(route.peer, true, packet, Some(now))?;
+            if let Err(error) = self.check_packet_acl(route.peer, true, packet, Some(now)) {
+                if matches!(error, Error::Rpc(RpcFailure::PacketAclDenied)) {
+                    self.record_drop(Error::Rpc(RpcFailure::PacketAclDenied));
+                }
+                return Err(error);
+            }
         }
         if self.access_gate.management_view.is_some() {
             self.check_management_hops(
@@ -509,7 +552,11 @@ impl Node {
             .sessions
             .get(&(route.peer, route.epoch))
             .ok_or(Error::Path(bee_core::PathError::NoSession))?;
-        let work = session.prepare_packet(packet, route.label, ttl, budget, hop_auth, now / 1000)?;
+        let work = if options.relay_peer.is_some() {
+            session.prepare_guest_relay(packet, route.label, ttl, budget, now / 1000)?
+        } else {
+            session.prepare_packet(packet, route.label, ttl, budget, hop_auth, now / 1000)?
+        };
         let hop = match route.mode {
             IngressMode::TrustedLab => None,
             IngressMode::HopAuth { epoch } => Some(std::sync::Arc::clone(

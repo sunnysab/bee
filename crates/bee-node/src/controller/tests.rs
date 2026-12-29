@@ -2157,6 +2157,194 @@ fn an_initial_neighbor_request_lost_before_cookie_is_retransmitted() {
 
 #[test]
 fn neighbor_auth_recovers_when_any_one_handshake_datagram_is_lost() {
+    #[cfg(target_os = "linux")]
+    {
+        use crate::peer_session::{FeedOutcome, PeerSender, PeerSession};
+        use bee_core::{
+            authorization::{self, IssueRequest, PortRange, Trust},
+            identity::{Identity, SubjectKind},
+        };
+        use std::sync::Arc;
+        let issuer = Identity::generate().unwrap();
+        let network = [9; 6];
+        let trust = Arc::new(Trust::new(network, vec![issuer.public()], vec![]).unwrap());
+        let addr = "127.0.0.1:4242".parse().unwrap();
+        let make = |kind, ip: &str, label| {
+            let mut peer = PeerSession::new(
+                Arc::new(Identity::generate().unwrap()),
+                kind,
+                ip.parse().unwrap(),
+                1,
+                1,
+                trust.clone(),
+                PeerSender::Relay {
+                    endpoint: addr,
+                    queue: Default::default(),
+                },
+            )
+            .unwrap();
+            peer.set_local_label(label).unwrap();
+            peer.set_peer(addr).unwrap();
+            peer
+        };
+        let mut client = make(SubjectKind::Member, "10.8.0.1", 1);
+        let mut guest = make(SubjectKind::Guest, "10.8.0.2", 2);
+        let mut request = IssueRequest {
+            network,
+            initiator: client.local_endpoint(),
+            target: guest.local_endpoint(),
+            protocol: 17,
+            source_ports: PortRange { start: 1234, end: 1234 },
+            destination_ports: PortRange { start: 4321, end: 4321 },
+            authorization: [5; 32],
+            generation: 1,
+            policy_version: 1,
+            not_before: 100,
+            expires: 120,
+        };
+        let proof = authorization::issue(&issuer, &request).unwrap();
+        client.install_proof(&proof, 100).unwrap();
+        guest.install_proof(&proof, 100).unwrap();
+        let packet = [
+            69, 0, 0, 28, 0, 0, 64, 0, 64, 17, 0, 0, 10, 8, 0, 1, 10, 8, 0, 2, 4, 210, 16, 225, 0, 8, 0, 0,
+        ];
+        let mut reply = packet;
+        reply.swap(15, 19);
+        reply.swap(20, 22);
+        reply.swap(21, 23);
+        client.send_ip(&packet, 100, 0).unwrap();
+        let first = client.take_relay_frame().unwrap();
+        guest.feed(&first, addr, 100, 0).unwrap();
+        let second = guest.take_relay_frame().unwrap();
+        client.feed(&second, addr, 100, 1).unwrap();
+        let lost = client.take_relay_frame().unwrap();
+        assert!(!client.session_ready(), "末帧入队不是对端确认");
+        let early = client.take_relay_frame().unwrap();
+        assert_eq!(guest.feed(&early, addr, 100, 2).unwrap(), FeedOutcome::AuthFailed);
+        let lost_check = client.take_relay_frame().unwrap();
+        assert_eq!(guest.feed(&lost_check, addr, 100, 3).unwrap(), FeedOutcome::AuthFailed);
+        guest.tick(100, 401).unwrap();
+        let retry = guest.take_relay_frame().unwrap();
+        assert_eq!(retry, second);
+        assert_eq!(client.feed(&retry, addr, 100, 402).unwrap(), FeedOutcome::Consumed);
+        let last = client.take_relay_frame().unwrap();
+        assert_eq!(last, lost);
+        guest.feed(&last, addr, 100, 403).unwrap();
+        assert!(guest.session_ready());
+        assert!(guest.send_ip(&reply, 100, 404).is_err());
+        let data = client.take_relay_frame().unwrap();
+        assert_eq!(data, early);
+        guest.feed(&data, addr, 100, 405).unwrap();
+        assert_eq!(guest.receive_ip(100, 406).unwrap(), packet);
+        assert_eq!(guest.feed(&data, addr, 100, 407).unwrap(), FeedOutcome::AuthFailed);
+        guest.send_ip(&reply, 100, 408).unwrap();
+        let response = guest.take_relay_frame().unwrap();
+        client.feed(&response, addr, 100, 409).unwrap();
+        assert_eq!(client.receive_ip(100, 410).unwrap(), reply);
+        assert!(client.session_ready());
+        request.expires = 140;
+        request.not_before = 115;
+        let renewal = authorization::issue(&issuer, &request).unwrap();
+        client.install_proof(&renewal, 115).unwrap();
+        guest.install_proof(&renewal, 115).unwrap();
+        let old_check = client.take_relay_frame().unwrap();
+        assert!(client.relay_front().is_none());
+        client.send_ip(&packet, 121, 21000).unwrap();
+        let old_data = client.relay_front().unwrap().to_vec();
+        let fresh = trust.verify(&renewal, 121).unwrap();
+        client.replace_relay(3, fresh, 121, 21001).unwrap();
+        assert!(!client.session_ready());
+        assert_eq!(client.local_label(), 3);
+        let replacement = client.take_relay_frame().unwrap();
+        assert_ne!(replacement, old_data);
+        assert!(client.relay_front().is_none());
+        assert_eq!(
+            guest.feed(&replacement, addr, 121, 21002).unwrap(),
+            FeedOutcome::Consumed
+        );
+        let second = guest.take_relay_frame().unwrap();
+        client.feed(&second, addr, 121, 21003).unwrap();
+        guest
+            .feed(&client.take_relay_frame().unwrap(), addr, 121, 21004)
+            .unwrap();
+        assert_eq!(
+            guest.feed(&old_data, addr, 121, 21005).unwrap(),
+            FeedOutcome::AuthFailed
+        );
+        assert_eq!(
+            guest.feed(&old_check, addr, 121, 21005).unwrap(),
+            FeedOutcome::AuthFailed
+        );
+        assert!(guest.send_ip(&reply, 121, 21006).is_err());
+        let check = client.take_relay_frame().unwrap();
+        client.send_ip(&packet, 121, 21007).unwrap();
+        guest
+            .feed(&client.take_relay_frame().unwrap(), addr, 121, 21008)
+            .unwrap();
+        assert_eq!(guest.receive_ip(121, 21009).unwrap(), packet);
+        assert!(!client.session_ready(), "单向 UDP 没有对端应用回包");
+        assert_eq!(guest.feed(&check, addr, 121, 21010).unwrap(), FeedOutcome::Consumed);
+        let ready = guest.take_relay_frame().unwrap();
+        assert_eq!(
+            client.feed(&ready, client.peer_addr().unwrap(), 121, 21011).unwrap(),
+            FeedOutcome::Consumed
+        );
+        assert!(client.receive_ip(121, 21012).is_none());
+        client.tick(127, 27000).unwrap();
+        assert!(client.session_ready());
+        client.send_ip(&packet, 127, 27001).unwrap();
+        guest
+            .feed(&client.take_relay_frame().unwrap(), addr, 127, 27002)
+            .unwrap();
+        assert_eq!(guest.receive_ip(127, 27003).unwrap(), packet);
+        // 客户端单侧重建，网关仍持有同一标签。连续丢弃整轮末帧。
+        client.replace_relay(3, fresh, 127, 27010).unwrap();
+        let initial = client.take_relay_frame().unwrap();
+        let accepted = guest.feed(&initial, addr, 127, 27011).unwrap();
+        assert_eq!(accepted, FeedOutcome::Consumed, "同标签重建");
+        for i in 0..5 {
+            let now = 27012 + 410 * i;
+            guest.tick(127, now).unwrap();
+            let second = guest.take_relay_frame().unwrap();
+            assert_eq!(
+                client.feed(&second, client.peer_addr().unwrap(), 127, now).unwrap(),
+                FeedOutcome::Consumed
+            );
+            assert!(client.take_relay_frame().is_some());
+            while client.take_relay_frame().is_some() {}
+        }
+        guest.tick(133, 33000).unwrap();
+        client.tick(133, 33000).unwrap();
+        assert!(!client.session_ready(), "末帧耗尽不能续期");
+        client.replace_relay(3, fresh, 133, 33001).unwrap();
+        let remote = client.peer_addr().unwrap();
+        guest
+            .feed(&client.take_relay_frame().unwrap(), addr, 133, 33002)
+            .unwrap();
+        client
+            .feed(&guest.take_relay_frame().unwrap(), remote, 133, 33003)
+            .unwrap();
+        for now in [33004, 33005] {
+            assert_eq!(
+                guest.feed(&client.take_relay_frame().unwrap(), addr, 133, now).unwrap(),
+                FeedOutcome::Consumed
+            );
+        }
+        assert!(guest.send_ip(&reply, 133, 33006).is_err());
+        client
+            .feed(&guest.take_relay_frame().unwrap(), remote, 133, 33007)
+            .unwrap();
+        assert!(client.session_ready());
+        client.send_ip(&packet, 133, 33008).unwrap();
+        guest
+            .feed(&client.take_relay_frame().unwrap(), addr, 133, 33009)
+            .unwrap();
+        assert_eq!(guest.receive_ip(133, 33010).unwrap(), packet);
+        client.tick(140, 40000).unwrap();
+        assert!(!client.session_ready());
+        assert!(client.take_relay_frame().is_none());
+    }
+
     use bee_core::control::{Payload, UDP_MAX};
     for lost in [
         "initial",

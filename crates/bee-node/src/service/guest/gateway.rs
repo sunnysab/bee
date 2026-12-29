@@ -77,11 +77,25 @@ struct Session {
 #[derive(Clone, Copy)]
 struct GuestRegistration {
     guest_public: [u8; 32],
+    generation: u64,
+    policy_epoch: u64,
     guest_address: IpAddr,
     guest_noise: [u8; 32],
     source: SocketAddr,
     discovery: SocketAddr,
     expires: u64,
+}
+
+impl GuestRegistration {
+    // 即使公钥和地址相同，重新分配后的地址也必须重新注册物理端点。
+    fn current(&self, guest: &bee_core::ipam::GuestAddress, wall: u64) -> bool {
+        self.expires > wall
+            && guest.valid_until > wall
+            && self.guest_address == guest.address
+            && self.guest_public == guest.subject.public()
+            && self.generation == guest.generation
+            && self.policy_epoch == guest.policy_epoch
+    }
 }
 
 struct ServiceContext<'a> {
@@ -113,6 +127,7 @@ pub(crate) struct Gateway {
     registrations: Vec<GuestRegistration>,
     sessions: Vec<Session>,
     session_index: SessionIndex,
+    relay: relay::Relay,
     routes: BTreeMap<IpAddr, Network>,
     routes_suspended: bool,
     next_revalidate: u64,
@@ -354,7 +369,7 @@ fn guest_query_target(
     }
     let registration = registrations
         .iter()
-        .filter(|reg| reg.guest_address == address && reg.guest_public == guest.subject.public() && reg.expires > wall)
+        .filter(|reg| reg.current(&guest, wall))
         .max_by_key(|reg| reg.expires)
         .copied()?;
     Some(QueryTarget {
@@ -485,6 +500,7 @@ impl Gateway {
             registrations: Vec::new(),
             sessions: Vec::new(),
             session_index: SessionIndex::default(),
+            relay: relay::Relay::default(),
             routes: BTreeMap::new(),
             routes_suspended: false,
             next_revalidate: 0,
@@ -536,11 +552,14 @@ impl Gateway {
             }
         }
         self.prune_registrations(node, wall);
+        let mut delivered = 0usize;
+        self.poll_relay(node, tun, wall, now, &mut delivered);
+        self.relay.received = 0;
+        self.relay.sent = 0;
         if now >= self.next_revalidate {
             self.next_revalidate = now.saturating_add(REVALIDATE_MS);
             self.revalidate(node, wall);
         }
-        let mut delivered = 0usize;
         let mut index = 0usize;
         while index < self.sessions.len() {
             let result = self.sessions[index].peer.tick(wall, now);
@@ -628,12 +647,13 @@ impl Gateway {
         if active_guest.is_none() && node.guest_address_claimed(destination) {
             return true;
         }
-        let current_source = self
-            .registrations
-            .iter()
-            .filter(|reg| reg.guest_address == destination && reg.expires > wall)
-            .max_by_key(|reg| reg.expires)
-            .map(|reg| reg.source);
+        let registration = active_guest.as_ref().and_then(|guest| {
+            self.registrations
+                .iter()
+                .filter(|reg| reg.current(guest, wall))
+                .max_by_key(|reg| reg.expires)
+                .copied()
+        });
         let mut stale = Vec::new();
         for (index, session) in self.sessions.iter().enumerate() {
             if session.key.guest_address != destination
@@ -646,7 +666,7 @@ impl Gateway {
             let Some(origin) = session.offer.as_ref() else {
                 continue;
             };
-            if current_source.is_some_and(|source| source != origin.peer) {
+            if registration.is_some_and(|reg| reg.source != origin.peer) {
                 stale.push(index);
             }
         }
@@ -681,21 +701,14 @@ impl Gateway {
         let Some(guest) = active_guest else {
             return node.guest_address_claimed(destination);
         };
-        if self.sessions.len() >= MAX_SESSIONS {
-            return true;
-        }
-        // 目标是受管 Guest 地址时，Policy 或注册失败都必须丢弃，不能回落到旧 Host 路径。
-        let Some(registration) = self
-            .registrations
-            .iter()
-            .filter(|reg| {
-                reg.guest_address == destination && reg.expires > wall && reg.guest_public == guest.subject.public()
-            })
-            .max_by_key(|reg| reg.expires)
-            .copied()
-        else {
+        // 已有中继流不占新槽位。relay_start 只在创建新流时检查总容量。
+        let Some(registration) = registration else {
+            self.relay_start(node, packet, wall, now);
             return true;
         };
+        if self.at_capacity() {
+            return true;
+        }
         let Some(transport) = view.firewall_transport() else {
             return true;
         };
@@ -838,7 +851,7 @@ impl Gateway {
             return true;
         }
         let sender = self.sockets[socket_index].sender();
-        let Ok(label) = self.session_index.allocate_label() else {
+        let Ok(label) = self.next_label() else {
             return true;
         };
         let Ok(mut peer) = PeerSession::new(
@@ -937,6 +950,7 @@ impl Gateway {
     /// filtered again when the view returns.
     pub(crate) fn withdraw_routes(&mut self) {
         self.routes.clear();
+        self.relay.clear();
         self.routes_suspended = true;
     }
 
@@ -957,7 +971,7 @@ impl Gateway {
             let Some(guest) = node.guest_address_at(registration.guest_address, wall) else {
                 continue;
             };
-            if guest.address != registration.guest_address || guest.subject.public() != registration.guest_public {
+            if !registration.current(&guest, wall) {
                 continue;
             }
             let source = local_source(node, registration.guest_address, wall);
@@ -1042,10 +1056,7 @@ impl Gateway {
             let active = registration.expires > wall
                 && node
                     .guest_address_at(registration.guest_address, wall)
-                    .is_some_and(|guest| {
-                        guest.address == registration.guest_address
-                            && guest.subject.public() == registration.guest_public
-                    });
+                    .is_some_and(|guest| registration.current(&guest, wall));
             if !active {
                 removed.push(registration.guest_address);
             }
@@ -1401,7 +1412,7 @@ impl Gateway {
                 self.remove_session(index, node);
             }
         }
-        if self.sessions.len() >= MAX_SESSIONS {
+        if self.at_capacity() {
             return Ok(false);
         }
         let mut new_route = false;
@@ -1417,7 +1428,7 @@ impl Gateway {
             new_route = true;
         }
         let sender = self.sockets[socket_index].sender();
-        let Ok(label) = self.session_index.allocate_label() else {
+        let Ok(label) = self.next_label() else {
             return Ok(false);
         };
         let mut peer = match PeerSession::new(
@@ -1467,12 +1478,23 @@ impl Gateway {
             self.next_cookie_rotate = now.saturating_add(COOKIE_ROTATE_MS);
         }
         let socket_count = self.sockets.len();
-        for socket_index in 0..socket_count {
+        // 未启用中继时沿用逐监听预算；启用时轮转首个监听，并给中继收件留出份额。
+        let relay = self.relay.enabled();
+        let first = self.relay.next_reader;
+        for offset in 0..socket_count {
+            let socket_index = (first + offset) % socket_count;
             if self.sockets[socket_index].is_shared() {
                 continue;
             }
             let discovery = self.sockets[socket_index].local_addr();
             for _ in 0..MAX_DATAGRAMS {
+                if relay {
+                    if self.relay.received >= MAX_DATAGRAMS / 2 {
+                        return Ok(());
+                    }
+                    self.relay.next_reader = (socket_index + 1) % socket_count;
+                    self.relay.received += 1;
+                }
                 let mut buffer = [0u8; 2048];
                 let (length, from) = match self.sockets[socket_index].recv_from(&mut buffer) {
                     Ok(value) => value,
@@ -1575,6 +1597,9 @@ impl Gateway {
         }
         let Ok(query) = wire::Query::decode(datagram) else {
             if datagram.starts_with(&wire::QUERY_MAGIC) {
+                return Ok(true);
+            }
+            if self.relay_return(node, discovery, from, datagram, wall, now) {
                 return Ok(true);
             }
             return match self.dispatch_datagram(discovery, datagram, from, wall, now)? {
@@ -1731,6 +1756,8 @@ impl Gateway {
         }
         self.registrations.push(GuestRegistration {
             guest_public: register.guest_public,
+            generation: guest.generation,
+            policy_epoch: guest.policy_epoch,
             guest_address: register.guest_address,
             guest_noise: register.guest_noise,
             source: from,
@@ -1984,7 +2011,7 @@ impl Gateway {
                 self.remove_session(index, node);
             }
         }
-        if self.sessions.len() >= MAX_SESSIONS {
+        if self.at_capacity() {
             return Err(bad());
         }
         // 每个 Guest 地址只安装一次精确回程路由，由最后一个会话关闭时撤销。
@@ -2000,7 +2027,7 @@ impl Gateway {
             return Err(bad());
         };
         let sender = self.sockets[socket_index].sender();
-        let label = match self.session_index.allocate_label() {
+        let label = match self.next_label() {
             Ok(label) => label,
             Err(error) => {
                 self.drop_route_if_unused(guest.address);
@@ -2140,6 +2167,732 @@ fn policy_expiry(node: &Node, flow: &PolicyFlow, wall: u64) -> Option<u64> {
     match selected {
         Some((_, true, _, until)) => Some(until),
         _ => None,
+    }
+}
+
+// 同网中继仅承载授权请求、签发结果及 Guest 会话密文。外层 Member 负责对端身份，
+// 内层 PeerSession 负责端点身份、原始 IP 和连接跟踪；网关不持有工作端会话密钥。
+mod relay {
+    use super::*;
+    use crate::{peer_session::PeerSender, service::member_config::GuestRelay};
+    use bee_core::{EpochId, authorization::VerifiedProof, ipam::GuestAddress};
+    type Id = [u8; 32];
+    const OPEN: u8 = 1;
+    const GRANT: u8 = 2;
+    const FORWARD: u8 = 3;
+    const RETURN: u8 = 4;
+    const PART: usize = 1024;
+    const HEADER: usize = 48;
+    const MAX_QUEUE: usize = 128;
+    const WAIT_MS: u64 = 5000;
+
+    #[derive(Default)]
+    pub(super) struct Relay {
+        role: Option<GuestRelay>,
+        sequence: u64,
+        pub(super) received: usize,
+        pub(super) next_reader: usize,
+        pub(super) sent: usize,
+        incoming: VecDeque<(EpochId, u64, Vec<u8>)>,
+        parts: BTreeMap<(EpochId, u64), Partial>,
+        clients: BTreeMap<Id, Client>,
+        forwards: BTreeMap<Id, Forward>,
+        routes: std::collections::BTreeSet<IpAddr>,
+        update: u64,
+        requests: u64,
+        window: u64,
+    }
+    struct Partial {
+        time: u64,
+        kind: u8,
+        id: Id,
+        first: Option<Vec<u8>>,
+        last: Option<Vec<u8>>,
+    }
+    struct Client {
+        grant: Grant,
+        first: Option<Vec<u8>>,
+        peer: Option<PeerSession>,
+        started: u64,
+        request: Option<u64>,
+        next_request: u64,
+        failures: u8,
+        used: u64,
+    }
+    struct Forward {
+        grant: Grant,
+        registration: GuestRegistration,
+        proof: VerifiedProof,
+        label: u16,
+        guest_label: Option<u16>,
+    }
+    #[derive(Clone, Copy)]
+    struct Grant {
+        initiator: Endpoint,
+        guest: GuestAddress,
+        key: FlowKey,
+        id: Id,
+        expires: u64,
+    }
+    impl Grant {
+        fn resolve(node: &Node, source: NodeId, packet: &[u8], wall: u64, now: u64) -> Option<Self> {
+            let ip = PacketView::parse(packet).ok()?;
+            let transport = ip.firewall_transport()?;
+            let (source_port, destination_port) = transport.ports().unwrap_or_default();
+            let protocol = transport.protocol();
+            let (source_ports, destination_ports) = flow_ports(protocol, source_port, destination_port)?;
+            let guest = node.guest_address_at(ip.destination(), wall)?;
+            let state = node.management_state()?;
+            let member = state.member(&source, wall)?;
+            let entry = node.address_view()?.entries.into_iter().find(|e| {
+                e.node == source
+                    && e.address == ip.source()
+                    && e.kind != AddressClaimKind::Guest
+                    && e.valid_until > wall
+                    && e.phase == bee_core::ipam::Phase::Active
+            })?;
+            let (public, noise) = if source == node.id() {
+                (node.identity.public(), node.identity.noise_public())
+            } else {
+                let record = node
+                    .enrollment
+                    .as_ref()?
+                    .autonomy
+                    .topology
+                    .node_record(&source, wall, now)?;
+                let Body::Node { noise_static, .. } = &record.body else {
+                    return None;
+                };
+                if node_id(&record.public) != source {
+                    return None;
+                }
+                (record.public, *noise_static)
+            };
+            let initiator = Endpoint::new(
+                SubjectIdentity::member(public).ok()?,
+                noise,
+                AddressGeneration::new(ip.source(), entry.generation, entry.policy_epoch).ok()?,
+            )
+            .ok()?;
+            let flow = PolicyFlow {
+                src_node: source,
+                dst_node: guest.subject.id(),
+                source: ip.source(),
+                destination: guest.address,
+                protocol,
+                source_port,
+                destination_port,
+            };
+            if state.packet_acl(source, guest.subject.id(), packet, wall) != Access::Allow {
+                return None;
+            }
+            let expires = policy_expiry(node, &flow, wall)?
+                .min(member.expires)
+                .min(entry.valid_until)
+                .min(guest.valid_until);
+            let key = FlowKey {
+                guest: guest.subject.public(),
+                guest_address: guest.address,
+                target_address: ip.source(),
+                protocol,
+                source_port,
+                destination_port,
+            };
+            let id = authorization::authorization_ref(&FlowScope {
+                network: node.trust.network,
+                initiator: initiator.subject(),
+                target: guest.subject,
+                source: ip.source(),
+                destination: guest.address,
+                protocol,
+                source_ports,
+                destination_ports,
+            });
+            (expires > wall).then_some(Self {
+                initiator,
+                guest,
+                key,
+                id,
+                expires,
+            })
+        }
+        fn sample(&self) -> Option<Vec<u8>> {
+            let k = self.key;
+            sample_packet(
+                k.target_address,
+                k.guest_address,
+                k.protocol,
+                k.source_port,
+                k.destination_port,
+            )
+        }
+        fn request(&self) -> Option<Vec<u8>> {
+            let mut out = Vec::new();
+            for v in [
+                self.initiator.address().generation(),
+                self.initiator.address().policy_epoch(),
+                self.guest.generation,
+                self.guest.policy_epoch,
+            ] {
+                out.extend(v.to_be_bytes());
+            }
+            out.extend(self.sample()?);
+            Some(out)
+        }
+        fn current(&self, node: &Node, wall: u64, now: u64) -> bool {
+            self.sample()
+                .and_then(|packet| Self::resolve(node, self.initiator.subject().id(), &packet, wall, now))
+                .is_some_and(|g| {
+                    g.id == self.id
+                        && g.initiator == self.initiator
+                        && g.guest.generation == self.guest.generation
+                        && g.guest.policy_epoch == self.guest.policy_epoch
+                })
+        }
+        fn target(&self, noise: Id) -> Result<Endpoint> {
+            Endpoint::new(
+                self.guest.subject,
+                noise,
+                AddressGeneration::new(self.guest.address, self.guest.generation, self.guest.policy_epoch)?,
+            )
+        }
+        fn accepts(&self, p: &VerifiedProof) -> bool {
+            p.initiator() == self.initiator
+                && self.target(p.target().noise()).ok() == Some(p.target())
+                && p.authorization() == self.id
+                && p.generation() == self.guest.generation
+                && p.protocol() == self.key.protocol
+                && flow_ports(self.key.protocol, self.key.source_port, self.key.destination_port)
+                    == Some((p.source_ports(), p.destination_ports()))
+        }
+        fn reverse(&self, packet: &[u8]) -> bool {
+            let Ok(ip) = PacketView::parse(packet) else {
+                return false;
+            };
+            let Some(t) = ip.firewall_transport() else { return false };
+            ip.source() == self.key.guest_address
+                && ip.destination() == self.key.target_address
+                && t.protocol() == self.key.protocol
+                && t.ports().unwrap_or_default() == (self.key.destination_port, self.key.source_port)
+        }
+    }
+    impl Relay {
+        pub(super) fn enabled(&self) -> bool {
+            self.role.is_some()
+        }
+        fn peer(&self) -> Option<NodeId> {
+            match self.role? {
+                GuestRelay::Gateway(id) | GuestRelay::Client(id) => Some(id),
+            }
+        }
+        fn active(&self, node: &Node, wall: u64) -> bool {
+            let Some(peer) = self.peer() else { return false };
+            node.access_gate.management_view.as_ref().is_some_and(|v| {
+                v.active() && v.state.member(&peer, wall).is_some() && v.state.member(&node.id(), wall).is_some()
+            }) && !node.management_pending()
+                && !node.service_pending()
+        }
+        pub(super) fn clear(&mut self) {
+            self.clients.clear();
+            self.forwards.clear();
+            self.incoming.clear();
+            self.parts.clear();
+            self.update = 0;
+        }
+        fn charge(&mut self, n: usize) -> Result<()> {
+            if self.sent + n > MAX_DATAGRAMS {
+                return Err(Error::Rpc(RpcFailure::ResourceExhausted));
+            }
+            self.sent += n;
+            Ok(())
+        }
+        fn send(&mut self, node: &mut Node, kind: u8, id: Id, data: &[u8], now: u64) -> Result<()> {
+            let peer = self.peer().ok_or_else(bad)?;
+            if data.is_empty() || data.len() > PART * 2 {
+                return Err(bad());
+            }
+            self.charge(data.len().div_ceil(PART))?;
+            self.sequence = self.sequence.wrapping_add(1);
+            for (index, chunk) in data.chunks(PART).enumerate() {
+                let mut bytes = b"\xf1GR1".to_vec();
+                bytes.push(kind);
+                bytes.push(index as u8);
+                bytes.extend((data.len() as u16).to_be_bytes());
+                bytes.extend(self.sequence.to_be_bytes());
+                bytes.extend(id);
+                bytes.extend(chunk);
+                node.send_guest_relay(peer, &bytes, now)?;
+            }
+            Ok(())
+        }
+        fn assemble(&mut self, epoch: EpochId, bytes: &[u8], now: u64) -> Option<(u8, Id, Vec<u8>)> {
+            let kind = bytes[4];
+            let index = bytes[5];
+            let len = u16::from_be_bytes([bytes[6], bytes[7]]) as usize;
+            let seq = u64::from_be_bytes(bytes[8..16].try_into().ok()?);
+            let id = bytes[16..HEADER].try_into().ok()?;
+            let data = &bytes[HEADER..];
+            if len <= PART {
+                return (index == 0 && len == data.len()).then(|| (kind, id, data.to_vec()));
+            }
+            if len > PART * 2 || index > 1 || data.len() != if index == 0 { PART } else { len - PART } {
+                return None;
+            }
+            let key = (epoch, seq);
+            if self.parts.len() >= MAX_QUEUE && !self.parts.contains_key(&key) {
+                return None;
+            }
+            let p = self.parts.entry(key).or_insert(Partial {
+                time: now,
+                kind,
+                id,
+                first: None,
+                last: None,
+            });
+            if p.kind != kind || p.id != id {
+                return None;
+            }
+            if index == 0 {
+                p.first = Some(data.to_vec())
+            } else {
+                p.last = Some(data.to_vec())
+            }
+            if p.first.is_none() || p.last.is_none() {
+                return None;
+            }
+            let p = self.parts.remove(&key)?;
+            let mut out = p.first?;
+            out.extend(p.last?);
+            (out.len() == len).then_some((kind, id, out))
+        }
+    }
+
+    impl Forward {
+        fn current(&self, node: &Node, regs: &[GuestRegistration], wall: u64, now: u64) -> bool {
+            self.proof.is_current(wall)
+                && self.grant.current(node, wall, now)
+                && regs.iter().any(|r| {
+                    r.current(&self.grant.guest, wall)
+                        && r.source == self.registration.source
+                        && r.discovery == self.registration.discovery
+                        && r.guest_noise == self.registration.guest_noise
+                })
+        }
+    }
+    impl Gateway {
+        pub(in crate::service) fn configure_relay(&mut self, role: Option<GuestRelay>) {
+            self.relay.role = role;
+        }
+        pub(crate) fn enqueue_relay(
+            &mut self,
+            source: NodeId,
+            epoch: EpochId,
+            payload: Vec<u8>,
+            now: u64,
+        ) -> Result<()> {
+            if self.routes_suspended
+                || self.relay.peer() != Some(source)
+                || self.relay.incoming.len() >= MAX_QUEUE
+                || !(HEADER + 1..=HEADER + PART).contains(&payload.len())
+            {
+                return Err(bad());
+            }
+            self.relay.incoming.push_back((epoch, now, payload));
+            Ok(())
+        }
+        pub(super) fn at_capacity(&self) -> bool {
+            self.sessions.len() + self.relay.clients.len() + self.relay.forwards.len() >= MAX_SESSIONS
+        }
+        pub(super) fn next_label(&mut self) -> Result<u16> {
+            for _ in 0..=MAX_SESSIONS {
+                let label = self.session_index.allocate_label()?;
+                if !self.relay.forwards.values().any(|f| f.label == label) {
+                    return Ok(label);
+                }
+            }
+            Err(bad())
+        }
+        fn relay_open(
+            &mut self,
+            node: &mut Node,
+            source: NodeId,
+            id: Id,
+            data: &[u8],
+            wall: u64,
+            now: u64,
+        ) -> Result<()> {
+            if now.saturating_sub(self.relay.window) >= 1000 {
+                self.relay.window = now;
+                self.relay.requests = 0;
+            }
+            if self.relay.requests >= MAX_SESSIONS as u64
+                || (self.at_capacity() && !self.relay.forwards.contains_key(&id))
+            {
+                return Err(bad());
+            }
+            self.relay.requests += 1;
+            self.relay.charge(1)?;
+            let grant = Grant::resolve(node, source, data.get(32..).ok_or_else(bad)?, wall, now).ok_or_else(bad)?;
+            if grant.id != id || grant.request().as_deref() != Some(data) {
+                return Err(bad());
+            }
+            let registration = self
+                .registrations
+                .iter()
+                .find(|r| r.current(&grant.guest, wall))
+                .copied()
+                .ok_or_else(bad)?;
+            let key = grant.key;
+            let (source_ports, destination_ports) =
+                flow_ports(key.protocol, key.source_port, key.destination_port).ok_or_else(bad)?;
+            let view = node.access_gate.management_view.as_ref().ok_or_else(bad)?;
+            let expires = wall
+                .saturating_add(PROOF_TTL_SECS)
+                .min(grant.expires)
+                .min(registration.expires)
+                .min(view.state.member(&node.id(), wall).ok_or_else(bad)?.expires);
+            let request = IssueRequest {
+                network: node.trust.network,
+                initiator: grant.initiator,
+                target: grant.target(registration.guest_noise)?,
+                protocol: key.protocol,
+                source_ports,
+                destination_ports,
+                authorization: id,
+                generation: grant.guest.generation,
+                policy_version: view.version.load(Ordering::Acquire).max(1),
+                not_before: wall.saturating_sub(1),
+                expires,
+            };
+            let signer = current_signer(node);
+            let bytes = authorization::issue(signer, &request)?;
+            let proof = self.trust_for_signer(node, signer)?.verify(&bytes, wall)?;
+            if !self.versions.admit(&proof, wall) {
+                return Err(bad());
+            }
+            let (label, guest_label) = match self.relay.forwards.get(&id) {
+                Some(f) => (f.label, f.guest_label),
+                _ => (self.next_label()?, None),
+            };
+            let offer = wire::Offer {
+                network: node.trust.network,
+                proof: bytes.as_slice().try_into().map_err(|_| bad())?,
+            }
+            .encode()
+            .map_err(|_| bad())?;
+            self.sockets
+                .iter()
+                .find(|s| s.local_addr() == registration.discovery)
+                .ok_or_else(bad)?
+                .send_to(None, registration.source, &offer)?;
+            self.relay.forwards.insert(
+                id,
+                Forward {
+                    grant,
+                    registration,
+                    proof,
+                    label,
+                    guest_label,
+                },
+            );
+            let mut reply = label.to_be_bytes().to_vec();
+            reply.extend(bytes);
+            self.relay.send(node, GRANT, id, &reply, now)
+        }
+        fn relay_grant(&mut self, id: Id, data: &[u8], wall: u64, now: u64) -> Result<()> {
+            if data.len() != 2 + wire::RECORD_LEN {
+                return Err(bad());
+            }
+            let client = self.relay.clients.get_mut(&id).ok_or_else(bad)?;
+            let grant = client.grant;
+            if client.request.is_none() {
+                return Err(bad());
+            }
+            let label = u16::from_be_bytes([data[0], data[1]]);
+            let proof = self.offer_trust.verify(&data[2..], wall)?;
+            if !grant.accepts(&proof)
+                || proof.expires() > wall.saturating_add(PROOF_TTL_SECS + 1)
+                || !self.versions.admit(&proof, wall)
+            {
+                return Err(bad());
+            }
+            if let Some(peer) = client.peer.as_mut() {
+                if peer.local_label() != label || peer.outbound_proof().is_some_and(|p| p.target() != proof.target()) {
+                    peer.replace_relay(label, proof, wall, now)?;
+                    client.started = now;
+                    client.failures = 0;
+                } else if !peer.refresh_verified_proof(proof, wall)? {
+                    return Err(bad());
+                }
+            } else {
+                let local = grant.initiator.address();
+                // 纯内存传输的对端标识，不作为 UDP 目的地址或授权来源。
+                let endpoint = SocketAddr::new(grant.guest.address, label);
+                let mut peer = PeerSession::new(
+                    Arc::clone(&self.identity),
+                    SubjectKind::Member,
+                    local.address(),
+                    local.generation(),
+                    local.policy_epoch(),
+                    Arc::clone(&self.offer_trust),
+                    PeerSender::Relay {
+                        endpoint,
+                        queue: VecDeque::new(),
+                    },
+                )?;
+                peer.set_local_label(label)?;
+                peer.set_peer(endpoint)?;
+                peer.install_verified_proof(proof, wall)?;
+                peer.send_ip(client.first.as_deref().ok_or_else(bad)?, wall, now)?;
+                client.first = None;
+                client.peer = Some(peer);
+            }
+            client.request = None;
+            Ok(())
+        }
+        fn relay_forward(&mut self, id: Id, data: &[u8]) -> Result<()> {
+            self.relay.charge(1)?;
+            let f = self.relay.forwards.get(&id).ok_or_else(bad)?;
+            if let Some((h, label, _)) = parse_handshake_frame(data) {
+                if h != PeerSession::handshake_id_for(&f.proof) || label != f.label {
+                    return Err(bad());
+                }
+            } else if f.guest_label.is_none() || parse_data_label(data) != f.guest_label {
+                return Err(bad());
+            }
+            let r = f.registration;
+            self.sockets
+                .iter()
+                .find(|s| s.local_addr() == r.discovery)
+                .ok_or_else(bad)?
+                .send_to(None, r.source, data)?;
+            Ok(())
+        }
+        pub(super) fn relay_return(
+            &mut self,
+            node: &mut Node,
+            local: SocketAddr,
+            from: SocketAddr,
+            data: &[u8],
+            wall: u64,
+            now: u64,
+        ) -> bool {
+            if self.relay.forwards.is_empty() {
+                return false;
+            }
+            let handshake = parse_handshake_frame(data);
+            let label = parse_data_label(data);
+            let Some((&id, f)) = self.relay.forwards.iter_mut().find(|(_, f)| {
+                f.registration.discovery == local
+                    && f.registration.source == from
+                    && (label == Some(f.label)
+                        || handshake.is_some_and(|(h, _, _)| h == PeerSession::handshake_id_for(&f.proof)))
+            }) else {
+                return false;
+            };
+            if !f.current(node, &self.registrations, wall, now) {
+                return true;
+            }
+            if let Some((_, remote, _)) = handshake {
+                if f.guest_label.is_some_and(|l| l != remote) {
+                    return true;
+                }
+                f.guest_label = Some(remote);
+            }
+            if self.relay.active(node, wall) && !self.routes_suspended {
+                let _ = self.relay.send(node, RETURN, id, data, now);
+            }
+            true
+        }
+        fn relay_receive(&mut self, id: Id, data: &[u8], wall: u64, now: u64) -> Result<()> {
+            let client = self.relay.clients.get_mut(&id).ok_or_else(bad)?;
+            let peer = client.peer.as_mut().ok_or_else(bad)?;
+            if peer.feed(data, peer.peer_addr().ok_or_else(bad)?, wall, now)? != FeedOutcome::Consumed {
+                return Err(bad());
+            }
+            Ok(())
+        }
+        pub(super) fn relay_start(&mut self, node: &mut Node, packet: &[u8], wall: u64, now: u64) {
+            if !matches!(self.relay.role, Some(GuestRelay::Gateway(_)))
+                || self.routes_suspended
+                || !self.relay.active(node, wall)
+            {
+                return;
+            }
+            let Some(grant) = Grant::resolve(node, node.id(), packet, wall, now) else {
+                return;
+            };
+            if let Some(client) = self.relay.clients.get_mut(&grant.id) {
+                if let Some(peer) = client.peer.as_mut()
+                    && client.grant.initiator == grant.initiator
+                    && client.grant.guest.generation == grant.guest.generation
+                    && client.grant.guest.policy_epoch == grant.guest.policy_epoch
+                    && peer.send_ip(packet, wall, now).is_ok()
+                {
+                    client.used = now;
+                }
+            } else if !self.at_capacity() {
+                self.relay.clients.insert(
+                    grant.id,
+                    Client {
+                        grant,
+                        first: Some(packet.to_vec()),
+                        peer: None,
+                        started: now,
+                        request: None,
+                        next_request: 0,
+                        failures: 0,
+                        used: now,
+                    },
+                );
+            }
+        }
+
+        fn relay_routes(&mut self, node: &Node, wall: u64, active: bool) {
+            let mut wanted = std::collections::BTreeSet::new();
+            if active
+                && matches!(self.relay.role, Some(GuestRelay::Gateway(_)))
+                && let Ok(statuses) = node.guest_address_statuses(wall)
+            {
+                for address in statuses
+                    .into_iter()
+                    .filter_map(|s| s.effective_address)
+                    .take(MAX_REGISTRATIONS)
+                {
+                    if node.guest_address_at(address, wall).is_none() {
+                        continue;
+                    }
+                    let Some(source) = local_source(node, address, wall) else {
+                        continue;
+                    };
+                    if let Entry::Vacant(e) = self.routes.entry(address) {
+                        let Ok(route) = Network::open_route_current(self.device, address, Some(source), &self.policy)
+                        else {
+                            continue;
+                        };
+                        e.insert(route);
+                    }
+                    wanted.insert(address);
+                }
+            }
+            for old in std::mem::replace(&mut self.relay.routes, wanted) {
+                if !self.relay.routes.contains(&old) {
+                    self.drop_route_if_unused(old)
+                }
+            }
+        }
+        pub(super) fn poll_relay(
+            &mut self,
+            node: &mut Node,
+            tun: &mut Tun,
+            wall: u64,
+            now: u64,
+            delivered: &mut usize,
+        ) {
+            let Some(source) = self.relay.peer() else { return };
+            let active = !self.routes_suspended && self.relay.active(node, wall);
+            if !active || now >= self.relay.update {
+                self.relay_routes(node, wall, active);
+                self.relay.update = now.saturating_add(1000);
+                if active && !node.mesh_target_registered(source) {
+                    let _ = node.connect_mesh(source);
+                }
+            }
+            if !active {
+                self.relay.clear();
+                return;
+            }
+            self.relay.parts.retain(|_, p| now.saturating_sub(p.time) < 1000);
+            self.relay
+                .forwards
+                .retain(|_, f| f.current(node, &self.registrations, wall, now));
+            self.relay.clients.retain(|_, c| {
+                c.grant.current(node, wall, now)
+                    && !self.registrations.iter().any(|r| r.current(&c.grant.guest, wall))
+                    && now.saturating_sub(c.used) < 300_000
+                    && match &c.peer {
+                        Some(p) => p.outbound_proof().is_some_and(|p| p.is_current(wall)),
+                        None => now.saturating_sub(c.started) < WAIT_MS,
+                    }
+            });
+            // 本轮同步执行，复核后不再为每个密文重扫治理视图。OPEN 单独校验新流。
+            while self.relay.received < MAX_DATAGRAMS
+                && self.relay.sent + 2 <= MAX_DATAGRAMS
+                && let Some((epoch, received, bytes)) = self.relay.incoming.pop_front()
+            {
+                self.relay.received += 1;
+                if now.saturating_sub(received) >= 1000 || node.session_epoch(source) != Some(epoch) {
+                    continue;
+                }
+                let Some((kind, id, data)) = self.relay.assemble(epoch, &bytes, now) else {
+                    continue;
+                };
+                let result = match (self.relay.role, kind) {
+                    (Some(GuestRelay::Client(_)), OPEN) => self.relay_open(node, source, id, &data, wall, now),
+                    (Some(GuestRelay::Client(_)), FORWARD) => self.relay_forward(id, &data),
+                    (Some(GuestRelay::Gateway(_)), GRANT) => self.relay_grant(id, &data, wall, now),
+                    (Some(GuestRelay::Gateway(_)), RETURN) => self.relay_receive(id, &data, wall, now),
+                    _ => Err(bad()),
+                };
+                if let Err(e) = result {
+                    node.record_drop(e)
+                }
+            }
+
+            for id in self.relay.clients.keys().copied().collect::<Vec<_>>() {
+                let Some(mut c) = self.relay.clients.remove(&id) else {
+                    continue;
+                };
+                let renew = c
+                    .peer
+                    .as_ref()
+                    .and_then(|p| p.outbound_proof())
+                    .is_none_or(|p| p.expires().saturating_sub(wall) <= PROOF_REFRESH_MARGIN_SECS);
+                if renew
+                    && self.relay.sent < MAX_DATAGRAMS
+                    && now >= c.next_request
+                    && c.peer.as_ref().is_none_or(PeerSession::session_ready)
+                    && let Some(request) = c.grant.request()
+                {
+                    c.request = Some(now);
+                    c.next_request = now.saturating_add(500);
+                    let _ = self.relay.send(node, OPEN, id, &request, now);
+                }
+                if let Some(peer) = c.peer.as_mut() {
+                    if peer.tick(wall, now).is_err()
+                        || (!peer.session_ready() && now.saturating_sub(c.started) > WAIT_MS)
+                    {
+                        continue;
+                    }
+                    while let Some(frame) = peer.relay_front() {
+                        if self.relay.sent + frame.len().div_ceil(PART) > MAX_DATAGRAMS {
+                            break;
+                        }
+                        if let Err(error) = self.relay.send(node, FORWARD, id, frame, now) {
+                            node.record_drop(error);
+                            c.failures += 1;
+                            break;
+                        }
+                        peer.take_relay_frame();
+                        c.failures = 0;
+                    }
+                    if c.failures >= 5 {
+                        continue;
+                    }
+                    while *delivered < MAX_DELIVER
+                        && let Some(packet) = peer.receive_ip(wall, now)
+                    {
+                        if c.grant.reverse(&packet) {
+                            if let Err(e) = tun.write_packet(&packet) {
+                                node.record_drop(e)
+                            }
+                            *delivered += 1;
+                        }
+                    }
+                }
+                self.relay.clients.insert(id, c);
+            }
+        }
     }
 }
 

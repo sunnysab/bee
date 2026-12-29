@@ -14,7 +14,7 @@ use bee_core::{
     management::{Effect, RuleId},
     packet::PacketView,
     routing::CidrPrefix,
-    session::{Decrypted, Handshake, Session},
+    session::{E2ePayload, Handshake, Session},
 };
 use bee_wire::{DataHeader, authorization as wire};
 use sha2::{Digest, Sha256};
@@ -115,12 +115,67 @@ struct PendingPacket {
     attempts: u8,
 }
 
+struct PendingConfirmation {
+    second: Vec<u8>,
+    last: Vec<u8>,
+    first_data: Option<Vec<u8>>,
+    attempts: u8,
+    sent_at: u64,
+}
+
+pub(crate) enum PeerSender {
+    Udp(PermitUdpSender),
+    #[cfg(target_os = "linux")]
+    Relay {
+        endpoint: SocketAddr,
+        queue: VecDeque<Vec<u8>>,
+    },
+}
+
+impl From<PermitUdpSender> for PeerSender {
+    fn from(sender: PermitUdpSender) -> Self {
+        Self::Udp(sender)
+    }
+}
+
+impl PeerSender {
+    fn local_addr(&self) -> SocketAddr {
+        match self {
+            Self::Udp(s) => s.local_addr(),
+            #[cfg(target_os = "linux")]
+            Self::Relay { endpoint, .. } => *endpoint,
+        }
+    }
+    fn check_remote(&self, remote: SocketAddr) -> Result<()> {
+        match self {
+            Self::Udp(s) => s.check_remote(remote),
+            #[cfg(target_os = "linux")]
+            Self::Relay { endpoint, .. } if *endpoint == remote => Ok(()),
+            #[cfg(target_os = "linux")]
+            _ => Err(Error::Invalid("GUEST_RELAY_ENDPOINT")),
+        }
+    }
+    fn send(&mut self, remote: SocketAddr, frame: &[u8]) -> Result<()> {
+        match self {
+            Self::Udp(s) => s.send_to(None, remote, frame).map(|_| ()),
+            #[cfg(target_os = "linux")]
+            Self::Relay { endpoint, queue } => {
+                if remote != *endpoint || queue.len() >= MAX_INBOX || frame.len() > 2048 {
+                    return Err(Error::Rpc(RpcFailure::ResourceExhausted));
+                }
+                queue.push_back(frame.to_vec());
+                Ok(())
+            }
+        }
+    }
+}
+
 /// 单对端点的授权会话。只接收调用方的 permit 校验发件端，不持有或绑定 socket。
 pub struct PeerSession {
     identity: Arc<Identity>,
     local: Endpoint,
     trust: Arc<Trust>,
-    sender: PermitUdpSender,
+    sender: PeerSender,
     peer_addr: Option<SocketAddr>,
     outbound: Option<VerifiedProof>,
     inbound: Option<VerifiedProof>,
@@ -132,6 +187,8 @@ pub struct PeerSession {
     handshake_message: Option<Vec<u8>>,
     handshake_started_ms: u64,
     handshake_attempts: u8,
+    confirmation: Option<PendingConfirmation>,
+    replacement_label: Option<u16>,
     session: Option<Session>,
     pending: VecDeque<PendingPacket>,
     inbox: VecDeque<Vec<u8>>,
@@ -151,7 +208,7 @@ impl PeerSession {
         generation: u64,
         policy_epoch: u64,
         trust: Arc<Trust>,
-        sender: PermitUdpSender,
+        sender: impl Into<PeerSender>,
     ) -> Result<Self> {
         let network = trust.network();
         let subject = match kind {
@@ -164,7 +221,7 @@ impl PeerSession {
             identity,
             local,
             trust,
-            sender,
+            sender: sender.into(),
             peer_addr: None,
             outbound: None,
             inbound: None,
@@ -176,6 +233,8 @@ impl PeerSession {
             handshake_message: None,
             handshake_started_ms: 0,
             handshake_attempts: 0,
+            confirmation: None,
+            replacement_label: None,
             session: None,
             pending: VecDeque::new(),
             inbox: VecDeque::new(),
@@ -233,7 +292,21 @@ impl PeerSession {
     }
 
     pub fn session_ready(&self) -> bool {
-        self.session.is_some()
+        self.session.is_some() && self.confirmation.is_none()
+    }
+
+    // 确认消息仅在已认证的会话内交换，不进入 TUN 或连接跟踪。
+    fn send_confirmation(&mut self, payload: &[u8], now_ms: u64) -> Result<()> {
+        let peer = self.peer_addr.ok_or(Error::Invalid("NO_PEER_ADDR"))?;
+        let label = self.peer_label.ok_or(Error::Invalid("NO_PEER_LABEL"))?;
+        let session = self.session.as_ref().ok_or(Error::Invalid("NO_SESSION"))?;
+        for frame in session
+            .prepare_guest_relay(payload, label, RECORD_TTL, 1200, now_ms / 1000)?
+            .seal()?
+        {
+            self.sender.send(peer, &frame)?;
+        }
+        Ok(())
     }
 
     fn peer_endpoint(&self) -> Option<Endpoint> {
@@ -342,7 +415,7 @@ impl PeerSession {
         }
         .encode()
         .map_err(|_| Error::Invalid("OFFER"))?;
-        match self.sender.send_to(None, peer, &offer) {
+        match self.sender.send(peer, &offer) {
             Ok(_) => Ok(()),
             Err(Error::Io(error)) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => Ok(()),
             Err(error) => Err(error),
@@ -402,6 +475,10 @@ impl PeerSession {
             self.session = None;
             self.pending.clear();
             self.inbox.clear();
+            #[cfg(target_os = "linux")]
+            if let PeerSender::Relay { queue, .. } = &mut self.sender {
+                queue.clear();
+            }
             self.table = Conntrack::new(MAX_ENTRIES);
         }
         Ok(())
@@ -413,6 +490,8 @@ impl PeerSession {
 
     fn clear_handshake(&mut self) {
         self.handshake = None;
+        self.confirmation = None;
+        self.replacement_label = None;
         self.handshake_message = None;
         self.handshake_started_ms = 0;
         self.handshake_attempts = 0;
@@ -546,9 +625,62 @@ impl PeerSession {
         Ok(framed)
     }
 
-    fn send_datagram(&self, bytes: &[u8], to: SocketAddr) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn replace_relay(&mut self, label: u16, proof: VerifiedProof, wall: u64, now: u64) -> Result<()> {
+        let old = self.outbound.ok_or(Error::Invalid("NO_PEER_PROOF"))?;
+        if !matches!(self.sender, PeerSender::Relay { .. })
+            || !proof.is_current(wall)
+            || !old.is_current(wall)
+            || old.authorization() != proof.authorization()
+            || old.initiator() != proof.initiator()
+            || old.target().subject() != proof.target().subject()
+            || old.target().address() != proof.target().address()
+            || (proof.generation(), proof.policy_version(), proof.not_before())
+                < (old.generation(), old.policy_version(), old.not_before())
+        {
+            return Err(Error::Invalid("PROOF_STALE"));
+        }
+        let local = self.local.address();
+        let endpoint = SocketAddr::new(proof.target().address().address(), label);
+        let mut fresh = Self::new(
+            self.identity.clone(),
+            SubjectKind::Member,
+            local.address(),
+            local.generation(),
+            local.policy_epoch(),
+            self.trust.clone(),
+            PeerSender::Relay {
+                endpoint,
+                queue: VecDeque::new(),
+            },
+        )?;
+        fresh.set_local_label(label)?;
+        fresh.set_peer(endpoint)?;
+        fresh.install_verified_proof(proof, wall)?;
+        fresh.start_handshake(&proof, wall, now)?;
+        *self = fresh;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn relay_front(&self) -> Option<&[u8]> {
+        match &self.sender {
+            PeerSender::Relay { queue, .. } => queue.front().map(Vec::as_slice),
+            _ => None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn take_relay_frame(&mut self) -> Option<Vec<u8>> {
+        match &mut self.sender {
+            PeerSender::Relay { queue, .. } => queue.pop_front(),
+            _ => None,
+        }
+    }
+
+    fn send_datagram(&mut self, bytes: &[u8], to: SocketAddr) -> Result<()> {
         let framed = self.frame_handshake(bytes)?;
-        self.sender.send_to(None, to, &framed)?;
+        self.sender.send(to, &framed)?;
         Ok(())
     }
 
@@ -644,7 +776,7 @@ impl PeerSession {
         let label = self.peer_label.ok_or(Error::Invalid("NO_PEER_LABEL"))?;
         let frame = session.encrypt(packet, label, RECORD_TTL, now_ms / 1000)?;
         let peer_addr = self.peer_addr.ok_or(Error::Invalid("NO_PEER_ADDR"))?;
-        match self.sender.send_to(None, peer_addr, &frame) {
+        match self.sender.send(peer_addr, &frame) {
             Ok(_) => {
                 change.commit();
                 Ok(())
@@ -812,11 +944,15 @@ impl PeerSession {
             self.clear_handshake();
             self.pending.clear();
             self.inbox.clear();
+            #[cfg(target_os = "linux")]
+            if let PeerSender::Relay { queue, .. } = &mut self.sender {
+                queue.clear();
+            }
             self.table = Conntrack::new(MAX_ENTRIES);
         }
         let reply = state.write()?;
         let framed = self.frame_handshake(&reply)?;
-        match self.sender.send_to(None, from, &framed) {
+        match self.sender.send(from, &framed) {
             Ok(_) => {}
             Err(Error::Io(error)) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
                 return Ok(FeedOutcome::AuthFailed);
@@ -851,10 +987,43 @@ impl PeerSession {
             if self.handshake_id != Some(handshake) {
                 return Ok(FeedOutcome::NotMine);
             }
-            if label == 0 || self.peer_label.is_some_and(|current| current != label) {
+            if let Some(pending) = &mut self.confirmation {
+                // 只响应已认证的第二帧原文，不因重传延长会话或授权。
+                if self.peer_addr != Some(from)
+                    || pending.second != datagram
+                    || pending.attempts >= MAX_HANDSHAKE_ATTEMPTS
+                    || now_ms.saturating_sub(pending.sent_at) < HANDSHAKE_RETRY_MS / 2
+                {
+                    return Ok(FeedOutcome::AuthFailed);
+                }
+                pending.attempts += 1;
+                pending.sent_at = now_ms;
+                self.sender.send(from, &pending.last)?;
+                if let Some(first) = &pending.first_data {
+                    self.sender.send(from, first)?;
+                }
+                self.send_confirmation(b"\xf1GR1check", now_ms)?;
+                return Ok(FeedOutcome::Consumed);
+            }
+            // 同一转发授权可能在客户端单侧重建后沿用标签。只有完整握手成功才替换旧状态。
+            if self.session.is_some()
+                && self.inbound.is_some()
+                && self.handshake.is_none()
+                && self.peer_addr == Some(from)
+            {
+                let result = self.handle_initial_handshake(noise, from, wall, now_ms)?;
+                if result == FeedOutcome::Consumed {
+                    self.replacement_label = Some(label);
+                }
+                return Ok(result);
+            }
+            if self
+                .replacement_label
+                .or(self.peer_label)
+                .is_some_and(|current| current != label)
+            {
                 return Ok(FeedOutcome::AuthFailed);
             }
-            self.peer_label = Some(label);
             if let Some(state) = self.handshake.take() {
                 return match state {
                     HandshakeState::Initiator(mut state) => {
@@ -866,10 +1035,27 @@ impl PeerSession {
                             Ok(bytes) => bytes,
                             Err(_) => return Ok(FeedOutcome::AuthFailed),
                         };
-                        if let Some(peer) = self.peer_addr {
-                            let _ = self.send_datagram(&third, peer);
+                        let peer = self.peer_addr.ok_or(Error::Invalid("NO_PEER_ADDR"))?;
+                        let last = self.frame_handshake(&third)?;
+                        if let Err(e) = self.sender.send(peer, &last) {
+                            self.clear_handshake();
+                            return Err(e);
                         }
+                        self.peer_label = Some(label);
                         self.finish_session(state, now_ms, wall);
+                        #[cfg(target_os = "linux")]
+                        if let PeerSender::Relay { queue, .. } = &self.sender
+                            && self.session.is_some()
+                        {
+                            self.confirmation = Some(PendingConfirmation {
+                                second: datagram.to_vec(),
+                                last,
+                                first_data: queue.iter().find(|f| parse_data_label(f).is_some()).cloned(),
+                                attempts: 1,
+                                sent_at: now_ms,
+                            });
+                            self.send_confirmation(b"\xf1GR1check", now_ms)?;
+                        }
                         Ok(FeedOutcome::Consumed)
                     }
                     HandshakeState::Responder(mut state) => {
@@ -877,6 +1063,12 @@ impl PeerSession {
                             self.handshake = Some(HandshakeState::Responder(state));
                             return Ok(FeedOutcome::AuthFailed);
                         }
+                        if self.replacement_label.is_some() {
+                            self.table = Conntrack::new(MAX_ENTRIES);
+                            self.pending.clear();
+                            self.inbox.clear();
+                        }
+                        self.peer_label = Some(label);
                         self.finish_session(state, now_ms, wall);
                         Ok(FeedOutcome::Consumed)
                     }
@@ -886,7 +1078,11 @@ impl PeerSession {
                 return Ok(FeedOutcome::AuthFailed);
             }
             if self.inbound.is_some() {
-                return self.handle_initial_handshake(noise, from, wall, now_ms);
+                let result = self.handle_initial_handshake(noise, from, wall, now_ms)?;
+                if result == FeedOutcome::Consumed {
+                    self.peer_label = Some(label);
+                }
+                return Ok(result);
             }
             return Ok(FeedOutcome::NotMine);
         }
@@ -897,13 +1093,25 @@ impl PeerSession {
             if self.session.is_none() {
                 return Ok(FeedOutcome::AuthFailed);
             }
-            let decrypted = self.session.as_mut().expect("checked session").decrypt_data(datagram);
+            let decrypted = self.session.as_mut().expect("checked session").decrypt_e2e(datagram);
             return match decrypted {
-                Ok(Decrypted::Packet(packet)) => {
+                Ok(E2ePayload::Packet(packet)) => {
                     self.accept_inbound(packet);
                     Ok(FeedOutcome::Consumed)
                 }
-                Ok(Decrypted::Fragment(_)) | Err(_) => Ok(FeedOutcome::AuthFailed),
+                Ok(E2ePayload::GuestRelay(bytes))
+                    if self.peer_addr == Some(from) && self.inbound.is_some() && bytes == b"\xf1GR1check" =>
+                {
+                    self.send_confirmation(b"\xf1GR1ready", now_ms)?;
+                    Ok(FeedOutcome::Consumed)
+                }
+                Ok(E2ePayload::GuestRelay(bytes))
+                    if self.peer_addr == Some(from) && self.confirmation.is_some() && bytes == b"\xf1GR1ready" =>
+                {
+                    self.confirmation = None;
+                    Ok(FeedOutcome::Consumed)
+                }
+                _ => Ok(FeedOutcome::AuthFailed),
             };
         }
         if datagram.starts_with(&wire::OFFER_MAGIC) {
@@ -946,6 +1154,7 @@ impl PeerSession {
             })()
             .unwrap_or(false);
             if allowed {
+                self.confirmation = None;
                 return Some(packet);
             }
         }

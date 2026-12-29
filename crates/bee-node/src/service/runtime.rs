@@ -307,6 +307,7 @@ async fn serve_config(
         signer,
         bootstraps,
         guest_publications,
+        guest_relay,
         dns: dns_bind,
         ..
     } = cfg;
@@ -490,7 +491,8 @@ async fn serve_config(
                 node.dataplane = Some(selection);
             }
             let guest = match host.as_ref() {
-                Some(policy) => Some(super::guest::member::Member::open(node, policy.clone())?),
+                Some(policy) => Some(super::guest::member::Member::open(node, policy.clone(), guest_relay)?),
+                None if guest_relay.is_some() => return Err(bee_core::Error::Invalid("GUEST_RELAY_HOST_REQUIRED")),
                 None => None,
             };
             let bridge = match host {

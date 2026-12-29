@@ -1275,6 +1275,7 @@ pub(super) struct Config {
     pub bootstraps: Bootstraps,
     /// Local explicit publication opt-in; never grants access or overrides governance.
     pub guest_publications: Vec<GuestPublication>,
+    pub guest_relay: Option<GuestRelay>,
     /// DNS 在当前 namespace 中使用已确认的治理地址视图。
     pub dns: Option<SocketAddr>,
 }
@@ -1285,6 +1286,12 @@ fn member_roots(cfg: &Field<'_>) -> Result<Vec<[u8; 32]>> {
         .into_iter()
         .map(|field| field.decode::<32>())
         .collect()
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::service) enum GuestRelay {
+    Gateway(NodeId),
+    Client(NodeId),
 }
 
 struct LinuxPlan<'a> {
@@ -1312,6 +1319,7 @@ struct LinuxPlan<'a> {
     path_policy: Option<CompiledPathPolicy>,
     governance: PolicyAuthority,
     guest_publications: Vec<GuestPublication>,
+    guest_relay: Option<GuestRelay>,
     bootstrap_plan: Vec<BootstrapPlan<'a>>,
 
     control_socket: PathBuf,
@@ -1377,6 +1385,8 @@ impl<'a> LinuxPlan<'a> {
             "multicast",
             "exposure_enabled",
             "guest_publications",
+            "guest_relay_gateway",
+            "guest_relay_client",
             "dns",
             "tcp",
             "connectivity",
@@ -1553,6 +1563,12 @@ impl<'a> LinuxPlan<'a> {
         }
         let interfaces = parse_interfaces(&cfg)?;
         let (path_policy, governance) = path_policy_config(cfg.optional("path_policy"), None)?;
+        let guest_relay = match (cfg.optional("guest_relay_gateway"), cfg.optional("guest_relay_client")) {
+            (Some(gateway), None) => Some(GuestRelay::Gateway(gateway.decode::<32>()?)),
+            (None, Some(client)) => Some(GuestRelay::Client(client.decode::<32>()?)),
+            (None, None) => None,
+            _ => return Err(diagnostic("GUEST_RELAY_CONFLICT", "$")),
+        };
         let guest_publications = parse_guest_publications(value.get("guest_publications"))?;
         let bootstrap_plan = parse_bootstraps(
             &cfg,
@@ -1589,6 +1605,7 @@ impl<'a> LinuxPlan<'a> {
             path_policy,
             governance,
             guest_publications,
+            guest_relay,
             bootstrap_plan,
             control_socket,
             admin_socket,
@@ -1681,6 +1698,7 @@ impl Config {
             path_policy,
             governance,
             guest_publications,
+            guest_relay,
             bootstrap_plan,
             control_socket,
             admin_socket,
@@ -1744,6 +1762,11 @@ impl Config {
             local_operator: admin_local_operator,
         });
         let local = identity.id();
+        if let Some(GuestRelay::Gateway(peer) | GuestRelay::Client(peer)) = guest_relay
+            && (peer == local || peer == [0; 32])
+        {
+            return Err(diagnostic("GUEST_RELAY_PEER", "$"));
+        }
 
         let sequence_file = directory.join("member.sequence");
         // 原生授权与本机票据仍优先于创建状态；绑定入口会再次检查这些约束。
@@ -1899,6 +1922,7 @@ impl Config {
             signer,
             bootstraps,
             guest_publications,
+            guest_relay,
             dns,
         })
     }
