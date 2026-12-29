@@ -1,3 +1,11 @@
+bee (0.7.1) unstable; urgency=medium
+
+  * Linux 主机按授权合并路由，支持同网成员经注册网关访问 Guest。
+  * 修复 Windows 成员重启时的接口判定及发现服务启动顺序。
+  * 从 0.6.x 升级前停止原实例并核对旧 Peering 控制文件。
+
+ -- Bee Mesh contributors <i@sunnysab.cn>  Tue, 29 Dec 2026 13:26:00 +0800
+
 bee (0.7.0) UNRELEASED; urgency=medium
 
   * 从 0.6.x 升级前停止成员，按升级说明离线迁移旧 Peering 控制文件，核对凭据后手动启动。
