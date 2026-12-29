@@ -3,8 +3,16 @@ use crate::routes::VIEW_CAPACITY;
 use bee_core::{Error, HostError, Result, routing::CidrPrefix};
 use std::{collections::BTreeSet, net::IpAddr};
 
-/// 包含对端通告、在途路径和重绑定候选；动态端点与本地路由声明分开计费。
-pub const MAX_ENDPOINTS: usize = 512;
+/// 保护索引按一份宿主视图的槽位预算限制唯一 IP，不占用待下发的路由槽位。
+pub const MAX_ENDPOINTS: usize = VIEW_CAPACITY;
+
+/// 规范 CIDR 从网络地址开始连续排列，只需检查不小于网络地址的首个端点。
+pub fn contains_endpoint(prefix: CidrPrefix, endpoints: &BTreeSet<IpAddr>) -> bool {
+    endpoints
+        .range(prefix.addr()..)
+        .next()
+        .is_some_and(|ip| prefix.contains(*ip))
+}
 
 #[derive(Default)]
 pub struct Guard {
@@ -41,9 +49,7 @@ impl Guard {
         if endpoints.len() > MAX_ENDPOINTS {
             return Err(Error::Host(HostError::EndpointsTooLarge));
         }
-        for endpoint in &endpoints {
-            self.check(*endpoint)?;
-        }
+        self.check_endpoints(&endpoints)?;
         self.endpoints = endpoints;
         Ok(())
     }
@@ -54,6 +60,9 @@ impl Guard {
             self.failed = true;
             return Err(Error::Host(HostError::RoutesTooLarge));
         }
+        if endpoints.len() > MAX_ENDPOINTS {
+            return Err(Error::Host(HostError::EndpointsTooLarge));
+        }
         if pending {
             self.routes.extend(routes);
         } else {
@@ -63,8 +72,12 @@ impl Guard {
             self.failed = true;
             return Err(Error::Host(HostError::RoutesTooLarge));
         }
-        for endpoint in endpoints {
-            self.check(*endpoint)?;
+        self.check_endpoints(endpoints)
+    }
+
+    fn check_endpoints(&mut self, endpoints: &BTreeSet<IpAddr>) -> Result<()> {
+        if self.routes.iter().any(|route| contains_endpoint(*route, endpoints)) {
+            self.failed = true;
         }
         if self.failed {
             Err(Error::Host(HostError::UnderlayRouteConflict))

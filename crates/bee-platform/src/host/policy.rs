@@ -1,5 +1,5 @@
 //! 本地管理员配置的宿主 TUN 策略。
-use super::guard::MAX_ENDPOINTS;
+use super::guard::{MAX_ENDPOINTS, contains_endpoint};
 use crate::routes::VIEW_CAPACITY;
 use bee_core::{Error, HostError, Result, routing::CidrPrefix};
 use serde::Deserialize;
@@ -434,6 +434,9 @@ impl Config {
         if routes.len() > VIEW_CAPACITY {
             return Err(Error::Host(HostError::RouteLimit));
         }
+        if endpoints.len() > MAX_ENDPOINTS {
+            return Err(Error::Host(HostError::EndpointLimit));
+        }
         // 伪装的前缀是本机 *自己发布* 的前缀，按设计不进 `routes`（那是「通往别处」
         // 的集合），所以不能要求子集关系。但它仍必须有上界：本机被授权处理的地址范围
         // 之外的前缀一旦进入 NAT，成员就能借它访问管理员从未授权的网络。
@@ -465,7 +468,7 @@ impl Config {
             if !inside {
                 return Err(Error::Invalid(HOST_VIEW_OUTSIDE));
             }
-            if endpoints.iter().any(|endpoint| prefix.contains(*endpoint)) {
+            if contains_endpoint(*prefix, endpoints) {
                 return Err(Error::Host(HostError::EndpointConflict));
             }
         }
@@ -477,7 +480,7 @@ impl Config {
             if !inside && !forward {
                 return Err(Error::Invalid(HOST_VIEW_OUTSIDE));
             }
-            if endpoints.iter().any(|endpoint| route.contains(*endpoint)) {
+            if contains_endpoint(*route, endpoints) {
                 return Err(Error::Host(HostError::EndpointConflict));
             }
         }
@@ -1083,6 +1086,24 @@ mod tests {
         let addresses = counted(10, 64, VIEW_CAPACITY);
         let route_set = routes(&counted(10, 64, VIEW_CAPACITY));
         let endpoints = counted(198, 51, MAX_ENDPOINTS);
+        let beyond_legacy_limit = counted(198, 51, 513);
+        assert_eq!(beyond_legacy_limit.len(), 513);
+        config
+            .check_addresses(&empty, &no_routes, &beyond_legacy_limit)
+            .unwrap();
+        let last = routes_of(&["198.51.2.0"]);
+        assert_eq!(
+            rejection(config.check_gateway(&last, &no_routes, true, &beyond_legacy_limit)),
+            "EndpointConflict"
+        );
+        let mut guard = crate::host::guard::Guard::default();
+        guard.set_endpoints(beyond_legacy_limit.clone()).unwrap();
+        assert_eq!(guard.endpoints(), &beyond_legacy_limit);
+        assert_eq!(
+            rejection(guard.protect(last, &beyond_legacy_limit, true)),
+            "UnderlayRouteConflict"
+        );
+        assert!(guard.failed());
         assert!(config.check_addresses(&addresses, &no_routes, &empty).is_ok());
         assert!(config.check_addresses(&empty, &route_set, &empty).is_ok());
         assert!(config.check_addresses(&empty, &no_routes, &endpoints).is_ok());

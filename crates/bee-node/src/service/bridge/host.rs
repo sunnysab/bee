@@ -40,7 +40,8 @@ fn host_prefix(address: IpAddr) -> bee_core::routing::CidrPrefix {
 }
 
 fn route_conflicts(prefix: bee_core::routing::CidrPrefix, local: &[IpAddr], endpoints: &BTreeSet<IpAddr>) -> bool {
-    local.iter().chain(endpoints).any(|address| prefix.contains(*address))
+    local.iter().any(|address| prefix.contains(*address))
+        || bee_platform::host::guard::contains_endpoint(prefix, endpoints)
 }
 
 /// 仅安装关系的精确目标主机路由。同一关系经治理规则明确授权的父前缀可以覆盖该关系的

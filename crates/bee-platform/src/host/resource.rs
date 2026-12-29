@@ -2201,7 +2201,7 @@ fn route_add(prefix: CidrPrefix, accepted: Option<&Accepted>) -> Result<()> {
     if !accepted.routes.contains(&prefix) {
         return Err(Error::Host(HostError::RouteUnplanned));
     }
-    if accepted.endpoints.iter().any(|endpoint| prefix.contains(*endpoint)) {
+    if super::guard::contains_endpoint(prefix, &accepted.endpoints) {
         return Err(Error::Host(HostError::EndpointConflict));
     }
     Ok(())
@@ -2212,7 +2212,7 @@ fn peering_route_add(prefix: CidrPrefix, accepted: Option<&Accepted>) -> Result<
     if !accepted.peering_routes.contains(&prefix) {
         return Err(Error::Host(HostError::RouteUnplanned));
     }
-    if accepted.endpoints.iter().any(|endpoint| prefix.contains(*endpoint)) {
+    if super::guard::contains_endpoint(prefix, &accepted.endpoints) {
         return Err(Error::Host(HostError::EndpointConflict));
     }
     Ok(())
@@ -2313,7 +2313,7 @@ pub fn check_endpoints(
         || routes
             .iter()
             .chain(masquerade.iter().filter(|prefix| !prefix.is_default()))
-            .any(|prefix| endpoints.iter().any(|endpoint| prefix.contains(*endpoint)))
+            .any(|prefix| super::guard::contains_endpoint(*prefix, endpoints))
     {
         return Err(Error::Host(HostError::EndpointConflict));
     }

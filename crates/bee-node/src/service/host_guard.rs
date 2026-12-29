@@ -41,25 +41,37 @@ impl Node {
             .as_ref()
             .map(|guard| guard.endpoints().clone())
             .unwrap_or_default();
+        let mut add = |ip| -> Result<()> {
+            if endpoints.insert(ip) && endpoints.len() > bee_platform::host::guard::MAX_ENDPOINTS {
+                return Err(Error::Host(bee_core::HostError::EndpointsTooLarge));
+            }
+            Ok(())
+        };
         for socket in &self.transports.sockets {
-            endpoints.insert(socket.local_addr()?.ip());
+            add(socket.local_addr()?.ip())?;
         }
         for neighbor in self.transports.neighbors.values() {
-            endpoints.extend(neighbor.configured.iter().map(|address| address.ip()));
-            endpoints.extend(neighbor.endpoints.iter().map(|address| address.ip()));
-            endpoints.extend(neighbor.validated.keys().map(|(_, address)| address.ip()));
+            for address in neighbor.configured.iter().chain(&neighbor.endpoints) {
+                add(address.ip())?;
+            }
+            for (_, address) in neighbor.validated.keys() {
+                add(address.ip())?;
+            }
         }
         for ((_, address), edge) in &self.transports.tcp {
             let carrier = &edge.carrier;
-            endpoints.insert(address.ip());
-            endpoints.insert(carrier.local_addr()?.ip());
-            endpoints.insert(carrier.peer_addr()?.ip());
+            add(address.ip())?;
+            add(carrier.local_addr()?.ip())?;
+            add(carrier.peer_addr()?.ip())?;
         }
-        endpoints.extend(self.candidates.values().map(|(address, _)| address.ip()));
-        endpoints.extend(self.transports.rebind_tuples.keys().map(|(_, address)| address.ip()));
-        endpoints.extend(self.transports.rebind_selected.values().map(|address| address.ip()));
-        if endpoints.len() > bee_platform::host::guard::MAX_ENDPOINTS {
-            return Err(Error::Host(bee_core::HostError::EndpointsTooLarge));
+        for (address, _) in self.candidates.values() {
+            add(address.ip())?;
+        }
+        for (_, address) in self.transports.rebind_tuples.keys() {
+            add(address.ip())?;
+        }
+        for address in self.transports.rebind_selected.values() {
+            add(address.ip())?;
         }
         Ok(endpoints)
     }
