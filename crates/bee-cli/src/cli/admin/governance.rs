@@ -398,6 +398,20 @@ pub(super) enum Governance {
     Head,
     /// 列出治理提交。
     Commits,
+    /// 仅向新建的受保护文件导出一条已签名治理提交。
+    CommitExport {
+        state_file: std::path::PathBuf,
+        #[arg(long)]
+        seq: std::num::NonZeroU64,
+        #[arg(long)]
+        output: std::path::PathBuf,
+    },
+    /// 离线验签并追加紧接当前治理头的一条提交，须先停止目标实例。
+    CommitImport {
+        state_file: std::path::PathBuf,
+        #[arg(long)]
+        input: std::path::PathBuf,
+    },
     #[command(flatten)]
     Capability(Capability),
     /// 查询治理操作状态。
@@ -416,7 +430,38 @@ pub(super) enum Governance {
 }
 impl Governance {
     pub(super) fn run(self, connection: crate::cli::endpoint::Connection) -> anyhow::Result<()> {
+        use bee_local_config::management_store;
+        if matches!(self, Self::CommitExport { .. } | Self::CommitImport { .. })
+            && (connection.endpoint.socket.is_some()
+                || connection.endpoint.instance.is_some()
+                || connection.admin_key.is_some())
+        {
+            return Err(bad().into());
+        }
+        let receipt = |seq: u64| {
+            if connection.json {
+                println!("{}", json!({"seq": seq}));
+            } else {
+                println!("seq={seq}");
+            }
+            Ok(())
+        };
         match self {
+            Self::CommitExport {
+                state_file,
+                seq,
+                output,
+            } => {
+                let bytes = management_store::export_commit(&state_file, seq.get()).context("COMMIT_EXPORT_FAILED")?;
+                bee_provision::storage::publish(&output, &bytes).context("COMMIT_PUBLISH_FAILED")?;
+                receipt(seq.get())
+            }
+            Self::CommitImport { state_file, input } => {
+                let bytes = bee_local_config::protected(&input, gov::MAX_COMMIT).context("COMMIT_INPUT_FAILED")?;
+                let seq = management_store::append_commit(&state_file, &bytes).context("COMMIT_IMPORT_FAILED")?;
+                receipt(seq)
+            }
+
             #[cfg(target_os = "linux")]
             Self::Offline(cmd) => cmd
                 .run(connection.json)

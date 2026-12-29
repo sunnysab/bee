@@ -12,7 +12,7 @@ use crate::ProtectedDir;
 use crate::slot_checksum;
 use bee_core::{
     Error, NetworkId, NodeId, Result, ipam,
-    management::{RealmId, State},
+    management::{Apply, Commit, GovernanceError, RealmId, State},
 };
 use bee_core::{RpcFailure, StoreError};
 use std::{
@@ -231,6 +231,56 @@ fn read_slot(
     decode_slot(prefix, network, root, epoch, buffer)
 }
 
+/// 离线读取指定序号仍保留的原始签名提交。调用方须信任父目录并停止成员。
+pub fn export_commit(path: &Path, seq: u64) -> Result<Vec<u8>> {
+    let (store, _) = Store::open_existing(path, Access::Export)?;
+    let state = store.state()?;
+    if state.is_unavailable() {
+        return Err(Error::Governance(GovernanceError::Unavailable));
+    }
+    state
+        .retained_commits()
+        .find(|commit| commit.seq == seq)
+        .ok_or(Error::Invalid("MANAGEMENT_COMMIT_NOT_RETAINED"))?
+        .encode()
+}
+
+/// 离线验签并追加一条规范提交，返回已持久化的序号。输入上限为 `bee_core::management::MAX_COMMIT`。
+/// 调用方须信任父目录并停止成员；独占锁覆盖双槽恢复、校验与落盘。
+pub fn append_commit(path: &Path, bytes: &[u8]) -> Result<u64> {
+    let commit = Commit::decode(bytes)?;
+    let seq = commit.seq;
+    let (mut store, _) = Store::open_existing(path, Access::Append)?;
+    let state = store.state()?;
+    if state.head().0.checked_add(1) != Some(seq) {
+        return Err(Error::Invalid("MANAGEMENT_COMMIT_NOT_NEXT"));
+    }
+    if state.is_unavailable() {
+        return Err(Error::Governance(GovernanceError::Unavailable));
+    }
+    let mut candidate = state.clone();
+    match candidate.accept(commit) {
+        Ok(Apply::Inserted) => {}
+        Ok(_) => return Err(Error::Governance(GovernanceError::AlreadySubmitted)),
+        Err(error) => {
+            // 与在线同步一致：拒绝提交仍须保留容量停写或作者隔离，治理头不前进。
+            if candidate.is_unavailable() || matches!(error, Error::Governance(GovernanceError::AuthorEquivocation)) {
+                store.commit(candidate)?;
+            }
+            return Err(error);
+        }
+    }
+    store.commit(candidate)?;
+    Ok(seq)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Inspect,
+    Export,
+    Append,
+}
+
 impl Store {
     /// Reads a `management.state` without owning it: read-only, no lock taken, no byte written.
     ///
@@ -244,9 +294,15 @@ impl Store {
     /// prefix is returned rather than taken from arguments so a caller can use the file's own
     /// network, root and epoch to open other files bound to the same context.
     pub fn open_read_only(path: &Path) -> Result<(State, Context)> {
+        let (store, context) = Self::open_existing(path, Access::Inspect)?;
+        Ok((store.state, context))
+    }
+
+    fn open_existing(path: &Path, access: Access) -> Result<(Self, Context)> {
         #[cfg(unix)]
         let mut file = OpenOptions::new()
             .read(true)
+            .write(access == Access::Append)
             .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
             .open(path)
             .map_err(|error| match error.kind() {
@@ -259,15 +315,23 @@ impl Store {
         let mut file = directory
             .open_file(
                 path.file_name().ok_or(Error::Store(StoreError::UnsafeManagement))?,
-                false,
+                access == Access::Append,
             )
             .map_err(|error| {
                 if error.kind() == std::io::ErrorKind::NotFound {
                     Error::Store(StoreError::ManagementRequired)
+                } else if access != Access::Inspect
+                    && error.raw_os_error() == Some(windows::Win32::Foundation::ERROR_SHARING_VIOLATION.0 as i32)
+                {
+                    Error::Store(StoreError::ManagementLocked)
                 } else {
                     error.into()
                 }
             })?;
+        if access != Access::Inspect {
+            file.try_lock()
+                .map_err(|_| Error::Store(StoreError::ManagementLocked))?;
+        }
         let metadata = file.metadata()?;
         #[cfg(unix)]
         let uid = rustix::process::geteuid().as_raw();
@@ -289,6 +353,11 @@ impl Store {
             root: prefix[42..74].try_into().expect("fixed prefix"),
             epoch: u64::from_be_bytes(prefix[74..82].try_into().expect("fixed prefix")),
         };
+        if access != Access::Inspect
+            && (context.network == [0; 6] || context.owner == [0; 32] || context.root == [0; 32] || context.epoch == 0)
+        {
+            return Err(Error::Invalid("BAD_MANAGEMENT_STATE_CONTEXT"));
+        }
         let mut buffer = vec![0; SLOT];
         let first = read_slot(
             &mut file,
@@ -310,12 +379,12 @@ impl Store {
         );
         // A read-only view cannot recover an ambiguous pair, and an older slot could
         // resurrect a revocation, so only a complete pair is accepted — same rule as `open`.
-        let (newer, older) = match (first, second) {
+        let (active, newer, older) = match (first, second) {
             (Ok(first), Ok(second)) => {
                 if first.0 > second.0 {
-                    (first, second)
+                    (0, first, second)
                 } else {
-                    (second, first)
+                    (1, second, first)
                 }
             }
             (Ok(_), Err(_)) | (Err(_), Ok(_)) => {
@@ -330,7 +399,24 @@ impl Store {
             .1
             .ensure_successor(&older.1)
             .map_err(|_| Error::Store(StoreError::ManagementCorrupt))?;
-        Ok((newer.1, context))
+        if access == Access::Append {
+            // 与 Store::open 一致：先确认上次可能中断的同步已完成，再允许写入。
+            file.sync_all()
+                .map_err(|_| Error::Store(StoreError::ManagementRecoveryRequired))?;
+        }
+        let store = Self {
+            file,
+            #[cfg(windows)]
+            _directory: directory,
+            prefix,
+            generation: newer.0,
+            active,
+            state: newer.1,
+            health: Health::Healthy,
+            #[cfg(test)]
+            fault: None,
+        };
+        Ok((store, context))
     }
 
     /// The caller supplies an owned, trusted directory. `initialize` requires a new file;

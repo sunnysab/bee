@@ -185,6 +185,16 @@ Bee 按本地日志头签署下一条提交，不会替多台离线设备协调�
 
 升级前确认所有副本都能读取新状态。旧版本可能在 4096 条提交、28,339 条历史记录或旧表容量处拒绝启动。不要通过删除存储槽或修改文件头降级。
 
+成员无法建立在线路径、只缺下一条治理提交时，Linux 和 Windows 都可离线补齐。先核对两端网络、纪元和治理根，记录目标成员的治理头，停止持有相应状态文件的实例。Linux 须以状态文件属主身份执行，导入文件也须归同一有效 UID 所有，权限设为 `0600`；管理员直接以 root 运行不能代替其他属主。Windows 须有权访问受保护的私有目录和文件。以下以目标序号 34 为例，路径按各机实际位置替换。
+
+```sh
+bee admin governance commit-export /source/management.state --seq 35 --output /private/next.commit --json
+# 通过受保护的运维通道将新文件送到目标端的私有目录。
+bee admin governance commit-import /target/management.state --input /private/next.commit --json
+```
+
+导出只取源端仍保留的原提交，不覆盖已有文件。不要把提交内容写入日志。导入只允许验签通过、前驱匹配的下一条提交，不会初始化空库、重签或替换历史。触发容量停写或作者隔离时，导入会保留保护状态并返回拒绝，治理头不会前进。锁冲突、缺失记录或链不一致时停止，不要删除状态文件。写入或同步出错时先核实恢复后的治理头，不要直接重试。成功回显的序号表示已持久化；重启后再用 `bee member status --instance NAME --json` 核对 `head.seq`、`management_ready` 和业务物化状态。
+
 如果 `management.unavailable_reason` 已经是 `capacity`，节点会持久保留停写状态，重启、压缩和安装快照都无法解除。新的 epoch 使用独立 `state_file` 与存储前缀，是唯一重置路径，须由治理根发布，不能用删文件代替。具体步骤、能自动化的边界与回滚见[换 epoch](epoch-rotation.md)；离线工具为 `bee admin governance epoch-inspect`、`epoch-export`、`epoch-plan`、`epoch-backup`、`epoch-apply`。
 
 ## 备份与恢复
