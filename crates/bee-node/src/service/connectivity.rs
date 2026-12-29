@@ -388,7 +388,6 @@ impl Config {
         self.rebinding = candidate.rebinding.take();
     }
 
-    #[cfg(target_os = "linux")]
     pub(super) fn needs_management(&self) -> bool {
         #[cfg(feature = "connectivity-mapping")]
         let mapping = self.mapping.is_some();

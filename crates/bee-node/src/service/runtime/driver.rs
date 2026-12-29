@@ -406,7 +406,7 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
             node.crypto = std::sync::Arc::new(crate::crypto::Workers::new()?);
         }
         #[cfg(windows)]
-        let now = 0;
+        let start;
         #[cfg(windows)]
         {
             if let Some(identity) = tunnel {
@@ -420,7 +420,32 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
                 Err(error) if crate::permit::interface::is_snapshot_unavailable(&error) => {}
                 Err(error) => return Err(error),
             }
+            start = Instant::now();
+            // 挂载 TUN 后管理视图要求路由确认。准备阶段不收发隧道业务包。
+            if connectivity.needs_management()
+                && let Some(host) = host.as_mut()
+            {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = wait_stop(&mut service_stop, &mut console_stop) => return Ok(()),
+                        _ = std::future::ready(()) => {}
+                    }
+                    if start.elapsed() >= Duration::from_secs(5) {
+                        return Err(Error::ServiceRuntime(bee_core::ServiceRuntimeError::StartupTimeout));
+                    }
+                    let now = start.elapsed().as_millis() as u64;
+                    let wall = wall()?;
+                    node.poll(wall, now)?;
+                    if host.prepare_routes(node, wall, now)?.is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
         }
+        #[cfg(windows)]
+        let now = start.elapsed().as_millis() as u64;
         connectivity.start(node, now)?;
         #[cfg(target_os = "linux")]
         let publish_startup = |event: &str, node: &Node, wall| -> Result<()> {
@@ -453,8 +478,6 @@ pub(super) async fn run(member: Member<'_>) -> Result<()> {
                 true
             })?
         };
-        #[cfg(windows)]
-        let start = Instant::now();
         'round: loop {
             inputs.check().await?;
             #[cfg(target_os = "linux")]

@@ -201,8 +201,12 @@ impl Host {
         Ok(applied)
     }
 
-    pub fn pump(&mut self, node: &mut Node, wall: u64, now: u64) -> Result<()> {
-        self.privacy_flows.retain(|_, (_, at)| now.saturating_sub(*at) < 60_000);
+    pub fn prepare_routes(
+        &mut self,
+        node: &mut Node,
+        wall: u64,
+        now: u64,
+    ) -> Result<Option<(BTreeMap<IpAddr, NodeId>, u64)>> {
         let Some(view) = node.address_view() else {
             self.discard_waiting(node);
             node.record_drop_count(
@@ -225,7 +229,7 @@ impl Host {
                 self.next_check = 0;
             }
             node.inbox.clear();
-            return Ok(());
+            return Ok(None);
         };
         let own = node.id();
         let peers: BTreeMap<IpAddr, NodeId> = view
@@ -276,9 +280,17 @@ impl Host {
         if !self.materialize(node, plan, view.version, now)? {
             self.discard_waiting(node);
             node.inbox.clear();
-            return Ok(());
+            return Ok(None);
         }
-        self.flush_waiting(node, &peers, view.version, wall, now);
+        Ok(Some((peers, view.version)))
+    }
+
+    pub fn pump(&mut self, node: &mut Node, wall: u64, now: u64) -> Result<()> {
+        self.privacy_flows.retain(|_, (_, at)| now.saturating_sub(*at) < 60_000);
+        let Some((peers, view_version)) = self.prepare_routes(node, wall, now)? else {
+            return Ok(());
+        };
+        self.flush_waiting(node, &peers, view_version, wall, now);
         self.peering_queue.flush(node, &mut self.stats, &peers, (wall, now));
         self.sync_stats();
         self.deliver_relation(node, wall, now)?;
@@ -438,7 +450,7 @@ impl Host {
                         }
                         self.waiting.push(WaitingPacket {
                             queued_at: now,
-                            view_version: view.version,
+                            view_version,
                             peer,
                             epoch: node.session_epoch(peer),
                             flow,
