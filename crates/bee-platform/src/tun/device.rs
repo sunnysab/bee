@@ -232,6 +232,73 @@ fn interface_records() -> io::Result<Vec<InterfaceRecord>> {
     Ok(records)
 }
 
+/// IP Helper 的接口行可能比设备多存活很久。在场设备包括已禁用或断链的网卡；
+/// 只有完整枚举且每个设备的实例 GUID 都明确不同，才能确认目标不在场。
+fn pnp_present(guid: GUID) -> io::Result<bool> {
+    use windows::Win32::Devices::DeviceAndDriverInstallation::{
+        DICS_FLAG_GLOBAL, DIGCF_PRESENT, DIREG_DRV, GUID_DEVCLASS_NET, SP_DEVINFO_DATA, SetupDiDestroyDeviceInfoList,
+        SetupDiEnumDeviceInfo, SetupDiGetClassDevsW, SetupDiOpenDevRegKey,
+    };
+    use windows::Win32::System::Com::IIDFromString;
+
+    // SAFETY: 网络设备安装类 GUID 有效，不按枚举器或窗口过滤。
+    let devices = unsafe { SetupDiGetClassDevsW(Some(&GUID_DEVCLASS_NET), None, None, DIGCF_PRESENT) }?;
+    let result = (|| {
+        let mut device = SP_DEVINFO_DATA {
+            cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
+            ..Default::default()
+        };
+        for i in 0..=u32::MAX {
+            // SAFETY: 列表仍有效，输出结构已填写大小。
+            if let Err(error) = unsafe { SetupDiEnumDeviceInfo(devices, i, &mut device) } {
+                if error.code() == ERROR_NO_MORE_ITEMS.to_hresult() {
+                    return Ok(false);
+                }
+                return Err(error.into());
+            }
+            // SAFETY: 设备来自此列表，仅打开全局驱动软件键读取实例标识。
+            let key = unsafe { SetupDiOpenDevRegKey(devices, &device, DICS_FLAG_GLOBAL.0, 0, DIREG_DRV, KEY_READ.0) }?;
+            let mut value = [0u16; 39];
+            let mut bytes = size_of_val(&value) as u32;
+            let mut kind = REG_SZ;
+            // SAFETY: 输出缓冲按字节计长，读取后立即关闭本次取得的键。
+            let status = unsafe {
+                let status = RegQueryValueExW(
+                    key,
+                    w!("NetCfgInstanceId"),
+                    None,
+                    Some(&mut kind),
+                    Some(value.as_mut_ptr().cast()),
+                    Some(&mut bytes),
+                );
+                let _ = RegCloseKey(key);
+                status
+            };
+            win(status)?;
+            if kind != REG_SZ
+                || bytes as usize != size_of_val(&value)
+                || value[38] != 0
+                || value[..38].contains(&0)
+                || value[0] != b'{' as u16
+                || value[37] != b'}' as u16
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "WINDOWS_HOST_NETCFG_INSTANCE_ID",
+                ));
+            }
+            // SAFETY: 已检查带花括号的 GUID 字符串及末尾 NUL。
+            if unsafe { IIDFromString(PCWSTR(value.as_ptr())) }? == guid {
+                return Ok(true);
+            }
+        }
+        Err(io::Error::other("WINDOWS_HOST_DEVICE_ENUM_OVERFLOW"))
+    })();
+    // SAFETY: 列表由本次查询独占，枚举已结束。
+    unsafe { SetupDiDestroyDeviceInfoList(devices) }?;
+    result
+}
+
 fn parse_adapter_number(value: &str, prefix: &str) -> Option<u32> {
     let suffix = value.strip_prefix(prefix)?;
     let digits = suffix.split_whitespace().next()?;
@@ -293,6 +360,8 @@ impl TunnelIdentity {
             let records = interface_records()?;
             if let Some(current) = records.iter().find(|record| record.guid == guid) {
                 selected = parse_adapter_number(&current.alias, ADAPTER_NAME_PREFIX).or(selected);
+            }
+            if pnp_present(guid)? {
                 if Instant::now() >= deadline {
                     return Err(occupied("WINDOWS_HOST_GUID_RELEASE_TIMEOUT"));
                 }
@@ -301,7 +370,7 @@ impl TunnelIdentity {
                 continue;
             }
             let mut occupied = BTreeSet::new();
-            for record in &records {
+            for record in records.iter().filter(|record| record.guid != guid) {
                 if let Some(number) = parse_adapter_number(&record.alias, ADAPTER_NAME_PREFIX) {
                     occupied.insert(number);
                 }
@@ -330,12 +399,12 @@ impl TunnelIdentity {
 
     fn present(&self) -> io::Result<bool> {
         let records = interface_records()?;
-        if records.iter().any(|record| record.guid == self.guid) {
+        if pnp_present(self.guid)? {
             return Ok(true);
         }
         if records
             .iter()
-            .any(|record| record.alias.eq_ignore_ascii_case(&self.name))
+            .any(|record| record.guid != self.guid && record.alias.eq_ignore_ascii_case(&self.name))
         {
             return Err(occupied("WINDOWS_HOST_ALIAS_IN_USE"));
         }
@@ -470,22 +539,25 @@ impl Adapter {
         // CloseAdapter 不返回移除结果。即使首次查表失败也有句柄提供的 LUID。
         loop {
             let records = interface_records()?;
-            let Some(row) = records.iter().find(|row| row.luid == luid) else {
-                return if records.iter().any(|row| row.guid == guid) {
-                    Err(occupied("WINDOWS_HOST_GUID_REAPPEARED"))
-                } else {
-                    Ok(())
-                };
-            };
-            if index.is_some_and(|index| row.guid != guid || row.index != index) {
+            if records
+                .iter()
+                .any(|row| row.luid == luid && (row.guid != guid || index.is_some_and(|index| row.index != index)))
+            {
                 return Err(occupied("WINDOWS_HOST_LUID_IDENTITY_CHANGED"));
+            }
+            if records.iter().any(|row| row.guid == guid && row.luid != luid) {
+                return Err(occupied("WINDOWS_HOST_GUID_REAPPEARED"));
+            }
+            if !pnp_present(guid)? {
+                return Ok(());
             }
             if start.elapsed() >= Duration::from_secs(20) {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
                         "WINDOWS_HOST_DEVICE_NOT_RELEASED guid={:?} luid={luid} index={} generation={generation}",
-                        row.guid, row.index
+                        guid,
+                        index.unwrap_or(0)
                     ),
                 ));
             }

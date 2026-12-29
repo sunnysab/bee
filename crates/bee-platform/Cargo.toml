@@ -36,6 +36,7 @@ toml_edit.workspace = true
 arc-swap = "1"
 tokio = { workspace = true, features = ["time", "net", "rt", "sync"] }
 windows = { workspace = true, features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
