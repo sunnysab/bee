@@ -25,13 +25,13 @@ type Phase =
 /** 从本机接口错误里取码与消息；错误体与 RpcError 都带这两个字段。 */
 function fieldsOf(error: unknown): { code: string; message: string } {
   if (typeof error !== 'object' || error === null) {
-    return { code: '', message: '加入 apiary 组失败' }
+    return { code: '', message: '加入 bee 组失败' }
   }
   const code = Reflect.get(error, 'code')
   const message = Reflect.get(error, 'message')
   return {
     code: typeof code === 'string' ? code : '',
-    message: typeof message === 'string' ? message : '加入 apiary 组失败',
+    message: typeof message === 'string' ? message : '加入 bee 组失败',
   }
 }
 
@@ -114,8 +114,8 @@ export function ConnectionGate({
         <h1 className="text-[20px] font-semibold">
           {phase.kind === 'done'
             ? phase.outcome.outcome === 'already'
-              ? '当前用户已在 apiary 组'
-              : '已加入 apiary 组'
+              ? '当前用户已在 bee 组'
+              : '已加入 bee 组'
             : text.title}
         </h1>
 
@@ -180,7 +180,7 @@ export function ConnectionGate({
                 <div className="flex flex-wrap items-center gap-3">
                   {canJoin && phase.kind !== 'failed' ? (
                     <Button variant="primary" disabled={joining} onClick={() => void join()}>
-                      {joining ? '等待授权…' : '加入 apiary 组'}
+                      {joining ? '等待授权…' : '加入 bee 组'}
                     </Button>
                   ) : null}
                   <Button

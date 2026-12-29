@@ -30,7 +30,7 @@ const PROBING_MIN_MS = 300
 /**
  * 一次探测失败的结构化原因。
  *
- * `code` 供界面分派（例如权限拒绝时引导到「加入 apiary 组」面板），`message`
+ * `code` 供界面分派（例如权限拒绝时引导到「加入 bee 组」面板），`message`
  * 是给人看的那句；两者都来自 Rust 侧的错误体，不在前端重编。
  */
 export interface ConnectionFailure {
@@ -112,7 +112,7 @@ export function describeFailure(error: unknown): ConnectionFailure {
         code,
         message: readable
           ? message
-          : '当前用户没有读取 admin 密钥的权限（需要 apiary 组）；请把登录用户加入 apiary 组后重新登录',
+          : '当前用户没有读取 admin 密钥的权限（需要 bee 组）；请把登录用户加入 bee 组后重新登录',
       }
     case 'MANAGEMENT_UNAVAILABLE':
       return {

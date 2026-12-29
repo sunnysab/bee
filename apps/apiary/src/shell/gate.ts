@@ -16,7 +16,7 @@ const SAFE_USER = /^[A-Za-z0-9._@-]+$/
  */
 export function joinGroupCommand(user: string | null | undefined): string {
   const name = user && SAFE_USER.test(user) ? user : '<你的用户名>'
-  return `sudo usermod -aG apiary ${name}`
+  return `sudo usermod -aG bee ${name}`
 }
 
 /**
@@ -44,7 +44,7 @@ export interface GateCopy {
   command: string | null
   /** 命令下方的一行事实（谁能跑它）；无需限定时为 `null`。 */
   commandNote: string | null
-  /** 是否提供「加入 apiary 组」主按钮。 */
+  /** 是否提供「加入 bee 组」主按钮。 */
   canJoin: boolean
   /** 是否提供「重新检测」。 */
   canRetry: boolean
@@ -76,8 +76,8 @@ export function gateState(
   const code = failure?.code ?? ''
 
   if (code === 'PERMISSION_DENIED') {
-    const configured = user?.apiaryConfigured === true
-    const active = user?.apiaryActive === true
+    const configured = user?.beeConfigured === true
+    const active = user?.beeActive === true
 
     // 组已在会话里却仍被拒绝：不能再归因成「不在组里」，否则用户会反复加入一个
     // 本来就存在的组。把排查方向指向 socket 的属组与权限。
@@ -126,7 +126,7 @@ export function gateState(
       blocked: 'group',
       copy: {
         title: '无法连接本机管理面',
-        reason: '当前用户不在 apiary 组',
+        reason: '当前用户不在 bee 组',
         authorizer: AUTHORIZER,
         recovery: null,
         impact: null,
@@ -163,7 +163,7 @@ export function gateState(
  *
  * `PERMISSION_DENIED` 要区分「不在组里」「组已写入但会话未刷新」「会话已有却仍被拒」
  * 三种情况，三种文案互不相同。在 `sessionUser()` 返回前按 `user === null` 判定，
- * 会先把用户错误地归到「不在 apiary 组」——那正是本轮要消除的假事实。
+ * 会先把用户错误地归到「不在 bee 组」——那正是本轮要消除的假事实。
  */
 export function needsSessionUser(failure: ConnectionFailure | null): boolean {
   return failure?.code === 'PERMISSION_DENIED'
@@ -202,7 +202,7 @@ export function joinFailureCopy(code: string, message: string): JoinFailure {
       }
     default:
       return {
-        message: readable || '加入 apiary 组失败，请用下面的命令执行。',
+        message: readable || '加入 bee 组失败，请用下面的命令执行。',
         promoteCopy: true,
       }
   }
@@ -216,21 +216,21 @@ export const RETRY_STILL_BLOCKED = '仍无法连接。补充组在登录时固�
 
 /** 组加入成功后的生效方式：本进程不会继承新组，必须换一个登录会话。 */
 export const RELOGIN_HINT =
-  '需要重新登录才会被本进程继承；或从执行 newgrp apiary 的终端启动 Apiary'
+  '需要重新登录才会被本进程继承；或从执行 newgrp bee 的终端启动 Apiary'
 
 /**
  * `stale-group` 的文案：磁盘上已有组，但本进程的补充组在登录时固定。
  *
- * 这类失败不能给「加入 apiary 组」（只会得到 already），也不能给「重新检测」
+ * 这类失败不能给「加入 bee 组」（只会得到 already），也不能给「重新检测」
  * （同一进程内必然失败）。能做的只有退出，让用户在新会话里重开。
  */
-export const STALE_TITLE = '已加入 apiary 组，当前会话未生效'
-export const STALE_REASON = '进程的补充组在登录时固定；磁盘上已有 apiary 组'
+export const STALE_TITLE = '已加入 bee 组，当前会话未生效'
+export const STALE_REASON = '进程的补充组在登录时固定；磁盘上已有 bee 组'
 export const STALE_RECOVERY =
-  '注销并重新登录。或在终端执行 newgrp apiary，然后从该终端启动 Apiary'
+  '注销并重新登录。或在终端执行 newgrp bee，然后从该终端启动 Apiary'
 export const STALE_IMPACT = '本进程无法获得新组；重新打开 Apiary 也会复用旧实例'
-export const STALE_COMMAND = 'newgrp apiary'
+export const STALE_COMMAND = 'newgrp bee'
 
-/** 会话已含 apiary 组却仍被拒绝时的排查方向；不要归因成「不在组里」。 */
+/** 会话已含 bee 组却仍被拒绝时的排查方向；不要归因成「不在组里」。 */
 export const ACTIVE_STILL_DENIED_REASON =
-  '当前会话已含 apiary 组，但仍被拒绝；检查网络注册表与 admin 密钥权限'
+  '当前会话已含 bee 组，但仍被拒绝；检查网络注册表与 admin 密钥权限'

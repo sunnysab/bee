@@ -1,5 +1,5 @@
 #!/bin/bash
-# 由 pkexec 以 root 调用；把发起者加入 apiary 组。
+# 由 pkexec 以 root 调用；把发起者加入 bee 组。
 # 无参数。PKEXEC_UID 是 pkexec 设置的真实调用者 uid。
 set -euo pipefail
 
@@ -29,22 +29,22 @@ entry=$(getent passwd "$uid") || {
 }
 user=${entry%%:*}
 
-group=$(getent group apiary) || {
-    echo 'join-group: 找不到 apiary 组' >&2
+group=$(getent group bee) || {
+    echo 'join-group: 找不到 bee 组' >&2
     exit 1
 }
-apiary_gid=$(cut -d: -f3 <<<"$group")
-apiary_members=$(cut -d: -f4 <<<"$group")
+bee_gid=$(cut -d: -f3 <<<"$group")
+bee_members=$(cut -d: -f4 <<<"$group")
 user_gid=$(cut -d: -f4 <<<"$entry")
 
-# 主组就是 apiary，或已在补充组列表里，都算已经加入。
-if [[ $user_gid == "$apiary_gid" ]] || [[ ",$apiary_members," == *",$user,"* ]]; then
+# 主组就是 bee，或已在补充组列表里，都算已经加入。
+if [[ $user_gid == "$bee_gid" ]] || [[ ",$bee_members," == *",$user,"* ]]; then
     echo 'already'
     exit 0
 fi
 
-if ! usermod -aG apiary "$user"; then
-    echo "join-group: usermod 未能把 $user 加入 apiary 组" >&2
+if ! usermod -aG bee "$user"; then
+    echo "join-group: usermod 未能把 $user 加入 bee 组" >&2
     exit 1
 fi
 echo "joined:$user"

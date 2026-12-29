@@ -16,7 +16,7 @@ install=bee-apiary.install
 # 全部 source 都是 prepare.sh 从仓库复制来的常规文件（不是符号链接：本仓库的
 # core.symlinks=false 会在新检出里把链接变成内容为路径的文本文件）。散列只从
 # prepare.sh 生成的 SOURCES 读取；原文件更新后必须重新运行 prepare.sh 刷新副本。
-source=('apiary' 'apiary.conf' 'bee-apiary.conf'
+source=('apiary' 'bee-apiary.conf'
         'io.github.sunnysab.apiary.policy' 'join-group' 'apiary.desktop'
         '32x32.png' '128x128.png' '256x256.png' '512x512.png' 'apiary.svg'
         'apiary-install.md' 'LICENSE')
@@ -26,7 +26,7 @@ if [[ ! -f SOURCES ]]; then
 fi
 sum_of() { awk -v f="$1" '$2 == f { print $1 }' SOURCES; }
 # 与 source 数组同序。
-sha256sums=("$(sum_of apiary)" "$(sum_of apiary.conf)" "$(sum_of bee-apiary.conf)" \
+sha256sums=("$(sum_of apiary)" "$(sum_of bee-apiary.conf)" \
             "$(sum_of io.github.sunnysab.apiary.policy)" "$(sum_of join-group)" \
             "$(sum_of apiary.desktop)" \
             "$(sum_of 32x32.png)" "$(sum_of 128x128.png)" \
@@ -36,7 +36,6 @@ sha256sums=("$(sum_of apiary)" "$(sum_of apiary.conf)" "$(sum_of bee-apiary.conf
 
 package() {
     install -Dm755 "$srcdir/apiary" "$pkgdir/usr/bin/apiary"
-    install -Dm644 "$srcdir/apiary.conf" "$pkgdir/usr/lib/sysusers.d/apiary.conf"
     install -Dm644 "$srcdir/bee-apiary.conf" "$pkgdir/usr/lib/tmpfiles.d/bee-apiary.conf"
     install -Dm644 "$srcdir/io.github.sunnysab.apiary.policy" \
         "$pkgdir/usr/share/polkit-1/actions/io.github.sunnysab.apiary.policy"

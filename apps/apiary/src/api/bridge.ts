@@ -51,22 +51,22 @@ export interface BridgeEvent {
   payload?: unknown
 }
 
-/** 「加入 apiary 组」的结果；与 Rust 侧 `JoinOutcome` 对应。 */
+/** 「加入 bee 组」的结果；与 Rust 侧 `JoinOutcome` 对应。 */
 export interface JoinGroupOutcome {
   outcome: 'joined' | 'already'
   user: string
 }
 
 /**
- * 登录用户与 `apiary` 组的两个层面成员关系；与 Rust 侧 `SessionUser` 对应。
+ * 登录用户与 `bee` 组的两个层面成员关系；与 Rust 侧 `SessionUser` 对应。
  *
- * `apiaryConfigured` 取自 NSS 组成员数据库（下次登录才继承），`apiaryActive`
+ * `beeConfigured` 取自 NSS 组成员数据库（下次登录才继承），`beeActive`
  * 取自当前进程的补充组（exec 时已固定）。
  */
 export interface SessionUser {
   name: string
-  apiaryConfigured: boolean
-  apiaryActive: boolean
+  beeConfigured: boolean
+  beeActive: boolean
 }
 
 export interface ApiaryBridge {
@@ -77,9 +77,9 @@ export interface ApiaryBridge {
     upstreamId?: string,
   ): Promise<T>
   info?: () => Promise<BridgeInfo>
-  /** 把登录用户加入 apiary 组；外壳没有这个能力时省略。 */
+  /** 把登录用户加入 bee 组；外壳没有这个能力时省略。 */
   joinGroup?: () => Promise<JoinGroupOutcome>
-  /** 当前登录用户与 `apiary` 组成员关系；读不到时 `null`。 */
+  /** 当前登录用户与 `bee` 组成员关系；读不到时 `null`。 */
   sessionUser?: () => Promise<SessionUser | null>
   /** 退出应用；门禁页在加入组后使用。 */
   exit?: () => Promise<void>

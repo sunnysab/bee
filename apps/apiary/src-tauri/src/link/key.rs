@@ -1,4 +1,4 @@
-//! 从 apiary 组可读的本地文件加载 admin 签名密钥。
+//! 从 bee 组可读的本地文件加载 admin 签名密钥。
 //!
 //! 密钥由安装流程生成，Apiary 从不生成、从不轮换，也从不把私钥写回磁盘。文件支持
 //! 两种形状：
@@ -8,7 +8,7 @@
 //!   自己校验，管理签名与它无关。
 //! - 32 字节裸 Ed25519 种子，供用等价工具生成密钥的环境使用。
 //!
-//! 两种形状都要求文件归 `bee` 或 root 所有、属组为 `apiary`、权限为 `0640` 或 `0440`
+//! 两种形状都要求文件归 `bee` 或 root 所有、属组为 `bee`、权限为 `0640` 或 `0440`
 //! （组可读，其他用户无权限）。文件缺失只是"未配置"：读操作照常，写操作返回
 //! `SIGNER_UNAVAILABLE`。文件存在但不安全或损坏时按不可用处理（fail closed），错误
 //! 原因通过 `apiary.health` 暴露。
@@ -137,13 +137,13 @@ fn read(path: &Path) -> Result<Option<Box<AdminKey>>, &'static str> {
     if !metadata.is_file() {
         return Err("type");
     }
-    let (bee_uid, apiary_gid) = apiary_ids()?;
+    let (bee_uid, bee_gid) = bee_ids()?;
     permitted(
         metadata.uid(),
         metadata.gid(),
         metadata.permissions().mode(),
         bee_uid,
-        apiary_gid,
+        bee_gid,
     )?;
     // 多读一个字节就能区分固定长度与超长，不会把整个大文件读进内存。
     let mut bytes = Zeroizing::new(Vec::new());
@@ -183,19 +183,19 @@ fn decode(bytes: &[u8]) -> Result<[u8; SEED_LEN], &'static str> {
 
 /// 按安全规则判断 admin 密钥文件的属主、属组与权限。
 ///
-/// 密钥归 `bee`（或 root）所有，属组必须是 `apiary`，权限只能让属主与组读取
+/// 密钥归 `bee`（或 root）所有，属组必须是 `bee`，权限只能让属主与组读取
 /// （`0640` 或 `0440`）。其他用户和写权限一律拒绝。
 fn permitted(
     owner_uid: u32,
     group_gid: u32,
     mode: u32,
     bee_uid: Option<u32>,
-    apiary_gid: u32,
+    bee_gid: u32,
 ) -> Result<(), &'static str> {
     if owner_uid != 0 && Some(owner_uid) != bee_uid {
         return Err("owner");
     }
-    if group_gid != apiary_gid {
+    if group_gid != bee_gid {
         return Err("group");
     }
     if !matches!(mode & 0o777, 0o640 | 0o440) {
@@ -204,19 +204,18 @@ fn permitted(
     Ok(())
 }
 
-/// 查询 `bee` 账户 UID 与 `apiary` 组 GID；组缺失按不可用处理。
-fn apiary_ids() -> Result<(Option<u32>, u32), &'static str> {
+/// 查询 `bee` 账户 UID 与 `bee` 组 GID；组缺失按不可用处理。
+fn bee_ids() -> Result<(Option<u32>, u32), &'static str> {
     static LOOKUP: Mutex<()> = Mutex::new(());
     let _guard = LOOKUP.lock().unwrap_or_else(|error| error.into_inner());
-    let apiary = CString::new("apiary").map_err(|_| "group")?;
+    let bee = CString::new("bee").map_err(|_| "group")?;
     // SAFETY: CString 是有效 NUL 结尾字符串；返回的静态记录在锁内立即复制。
-    let group = unsafe { libc::getgrnam(apiary.as_ptr()) };
+    let group = unsafe { libc::getgrnam(bee.as_ptr()) };
     if group.is_null() {
         return Err("group");
     }
     // SAFETY: 指针在上面的 null 检查后有效，gr_gid 是整数。
-    let apiary_gid = unsafe { (*group).gr_gid } as u32;
-    let bee = CString::new("bee").map_err(|_| "owner")?;
+    let bee_gid = unsafe { (*group).gr_gid } as u32;
     // SAFETY: CString 是有效 NUL 结尾字符串；返回的静态记录在锁内立即复制。
     let account = unsafe { libc::getpwnam(bee.as_ptr()) };
     let bee_uid = if account.is_null() {
@@ -225,7 +224,7 @@ fn apiary_ids() -> Result<(Option<u32>, u32), &'static str> {
         // SAFETY: 指针在上面的 null 检查后有效，pw_uid 是整数。
         Some(unsafe { (*account).pw_uid })
     };
-    Ok((bee_uid, apiary_gid))
+    Ok((bee_uid, bee_gid))
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 //! `window.__apiary` 对应的 Tauri 命令层。
 //!
 //! 前端使用四个命令：`apiary_rpc` / `apiary_info` 转发管理 RPC，`apiary_join_group`
-//! 与 `apiary_session_user` 处理「登录用户不在 apiary 组」这一本机权限问题。
+//! 与 `apiary_session_user` 处理「登录用户不在 bee 组」这一本机权限问题。
 //! 真实的管理 RPC 由 [`NodeLink`] 的实现负责：桌面走 [`crate::link::DirectLink`]
 //! （直接读取注册表并连接 bee socket），本机管理面不可用时降级为 [`UnlinkedNode`]，
 //! 它回 `MANAGEMENT_UNAVAILABLE` 且不返回任何占位数据。
@@ -222,7 +222,7 @@ pub async fn apiary_info(state: State<'_, AppState>) -> Result<Response, tauri::
     Ok(response(result.map(proto::desktop_response::Result::Upstreams)))
 }
 
-/// 把登录用户加入 `apiary` 组的助手；由打包侧作为 root 程序安装。
+/// 把登录用户加入 `bee` 组的助手；由打包侧作为 root 程序安装。
 const JOIN_GROUP_BIN: &str = "/usr/lib/bee-apiary/join-group";
 
 /// `pkexec` 等待授权与执行的上限。管理员可能离开座位一段时间，但界面不能无限挂起。
@@ -297,7 +297,7 @@ fn run_join_group() -> Result<JoinOutcome, ApiaryError> {
             join_group_code("MISSING_DEPENDENCY"),
             format!(
                 "本机没有安装 {JOIN_GROUP_BIN}（由 bee-apiary 软件包提供）；\
-                 请先安装或修复软件包，或按下面的命令手动加入 apiary 组"
+                 请先安装或修复软件包，或按下面的命令手动加入 bee 组"
             ),
         ));
     }
@@ -313,7 +313,7 @@ fn run_join_group() -> Result<JoinOutcome, ApiaryError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(ApiaryError::new(
                 join_group_code("PKEXEC_UNAVAILABLE"),
-                "本机没有 pkexec，无法弹出管理员授权窗口；请按下面的命令手动加入 apiary 组",
+                "本机没有 pkexec，无法弹出管理员授权窗口；请按下面的命令手动加入 bee 组",
             ));
         }
         Err(error) => {
@@ -356,7 +356,7 @@ fn run_join_group() -> Result<JoinOutcome, ApiaryError> {
                 return Err(ApiaryError::new(
                     join_group_code("JOIN_GROUP_TIMEOUT"),
                     format!(
-                        "等待管理员授权超过 {} 秒，已取消；请重试或按下面的命令手动加入 apiary 组",
+                        "等待管理员授权超过 {} 秒，已取消；请重试或按下面的命令手动加入 bee 组",
                         JOIN_GROUP_TIMEOUT.as_secs()
                     ),
                 ));
@@ -388,7 +388,7 @@ fn run_join_group() -> Result<JoinOutcome, ApiaryError> {
         Some(126 | 127) => Err(ApiaryError::new(
             join_group_code("JOIN_GROUP_CANCELLED"),
             if detail.is_empty() {
-                "管理员授权已取消或未获授权，当前用户没有加入 apiary 组；可以重试或按下面的命令手动加入".to_owned()
+                "管理员授权已取消或未获授权，当前用户没有加入 bee 组；可以重试或按下面的命令手动加入".to_owned()
             } else {
                 format!("管理员授权已取消或未获授权：{detail}")
             },
@@ -396,9 +396,9 @@ fn run_join_group() -> Result<JoinOutcome, ApiaryError> {
         Some(code) => Err(ApiaryError::new(
             join_group_code("JOIN_GROUP_FAILED"),
             if detail.is_empty() {
-                format!("加入 apiary 组失败（助手退出码 {code}）")
+                format!("加入 bee 组失败（助手退出码 {code}）")
             } else {
-                format!("加入 apiary 组失败：{detail}")
+                format!("加入 bee 组失败：{detail}")
             },
         )),
         None => Err(ApiaryError::new(
@@ -408,7 +408,7 @@ fn run_join_group() -> Result<JoinOutcome, ApiaryError> {
     }
 }
 
-/// 登录用户的身份，以及 `apiary` 组在两个不同数据库里的成员关系。
+/// 登录用户的身份，以及 `bee` 组在两个不同数据库里的成员关系。
 ///
 /// 「配置」是 NSS 组成员数据库（`/etc/group`、LDAP 等）里的成员关系，下次登录
 /// 才会被继承；「活动」是当前进程的补充组，在 `exec` 时就固定了。两者分开上报，
@@ -418,19 +418,19 @@ fn run_join_group() -> Result<JoinOutcome, ApiaryError> {
 pub struct SessionUser {
     /// 登录用户名。
     pub name: String,
-    /// 按 NSS 的组成员数据库，登录用户是否在 `apiary` 组。
-    pub apiary_configured: bool,
-    /// 当前进程的补充组里是否含 `apiary` 组。
-    pub apiary_active: bool,
+    /// 按 NSS 的组成员数据库，登录用户是否在 `bee` 组。
+    pub bee_configured: bool,
+    /// 当前进程的补充组里是否含 `bee` 组。
+    pub bee_active: bool,
 }
 
-/// 当前登录用户与两个层面的 `apiary` 组成员关系。
+/// 当前登录用户与两个层面的 `bee` 组成员关系。
 ///
 /// 用户名走 `getuid` + `getpwuid_r`，不读 `$USER`：后者可由环境伪造，复制出来的
 /// 命令会指向错误的账户。组成员关系分别走 `getgrouplist` 与
 /// `getgroups`/`getegid`，不解析 `/etc/group` 文本。
 ///
-/// 组查询失败时按「不在组里」上报是保守取向：界面会落到「加入 apiary 组」分支。
+/// 组查询失败时按「不在组里」上报是保守取向：界面会落到「加入 bee 组」分支。
 /// 对确实在组里的用户，这最多是一次无用的授权提示（助手回 `already`），
 /// 好过伪造「已在组里」让用户以为只能注销重登。
 #[tauri::command]
@@ -438,11 +438,11 @@ pub fn apiary_session_user() -> Option<SessionUser> {
     let (name, primary_gid) = session_passwd()?;
     let configured = configured_groups(&name, primary_gid).unwrap_or_default();
     let active = active_groups();
-    let (apiary_configured, apiary_active) = group_membership(apiary_gid(), configured, active);
+    let (bee_configured, bee_active) = group_membership(bee_gid(), configured, active);
     Some(SessionUser {
         name,
-        apiary_configured,
-        apiary_active,
+        bee_configured,
+        bee_active,
     })
 }
 
@@ -488,22 +488,22 @@ fn session_user() -> Option<String> {
     session_passwd().map(|(name, _)| name)
 }
 
-/// 两个 `apiary` 成员判定的纯逻辑：`apiary_gid` 为 `None` 表示组不存在。
+/// 两个 `bee` 成员判定的纯逻辑：`bee_gid` 为 `None` 表示组不存在。
 ///
 /// 输入分别是组成员数据库里的 gid 列表与当前进程的有效 gid 列表；只做包含判断，
 /// 不碰任何 NSS 调用，因此可以直接单测。
-fn group_membership(apiary_gid: Option<u32>, configured: Vec<u32>, active: Vec<u32>) -> (bool, bool) {
-    match apiary_gid {
+fn group_membership(bee_gid: Option<u32>, configured: Vec<u32>, active: Vec<u32>) -> (bool, bool) {
+    match bee_gid {
         Some(gid) => (configured.contains(&gid), active.contains(&gid)),
         None => (false, false),
     }
 }
 
-/// `apiary` 组的 gid；组不存在时 `None`。
+/// `bee` 组的 gid；组不存在时 `None`。
 ///
 /// `getgrnam` 返回 libc 的静态存储，下一次同名调用会覆盖它，所以这里立即复制 gid。
-fn apiary_gid() -> Option<u32> {
-    let name = std::ffi::CString::new("apiary").ok()?;
+fn bee_gid() -> Option<u32> {
+    let name = std::ffi::CString::new("bee").ok()?;
     let group = unsafe { libc::getgrnam(name.as_ptr()) };
     if group.is_null() {
         return None;
@@ -559,7 +559,7 @@ fn active_groups() -> Vec<u32> {
     groups
 }
 
-/// 把当前登录用户加入 `apiary` 组。
+/// 把当前登录用户加入 `bee` 组。
 ///
 /// 只运行打包侧安装的固定助手，调用方无法传路径、参数或用户名。授权由 polkit
 /// 的 `io.github.sunnysab.apiary.join-group`（`auth_admin`）弹出；用户取消授权
@@ -611,7 +611,7 @@ mod tests {
         assert_eq!(join_detail(""), "");
     }
 
-    // —— apiary 组成员判定 ——
+    // —— bee 组成员判定 ——
 
     #[test]
     fn missing_group_is_never_a_member() {

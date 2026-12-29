@@ -19,11 +19,11 @@ import {
   RELOGIN_HINT,
 } from '../src/shell/gate.ts'
 
-const denied = { code: 'PERMISSION_DENIED', message: '当前用户不在 apiary 组' }
+const denied = { code: 'PERMISSION_DENIED', message: '当前用户不在 bee 组' }
 
-const notMember = { name: 'alice', apiaryConfigured: false, apiaryActive: false }
-const staleSession = { name: 'alice', apiaryConfigured: true, apiaryActive: false }
-const activeSession = { name: 'alice', apiaryConfigured: true, apiaryActive: true }
+const notMember = { name: 'alice', beeConfigured: false, beeActive: false }
+const staleSession = { name: 'alice', beeConfigured: true, beeActive: false }
+const activeSession = { name: 'alice', beeConfigured: true, beeActive: true }
 
 test('探测中与已连接：门禁不放行页面的判定', () => {
   assert.equal(gateState('probing', null, notMember).kind, 'probing')
@@ -44,9 +44,9 @@ test('权限拒绝：拦在门外，给出事实行与可做的动作', () => {
   if (gate.kind !== 'blocked') return
   assert.equal(gate.blocked, 'group')
   assert.equal(gate.copy.title, '无法连接本机管理面')
-  assert.equal(gate.copy.reason, '当前用户不在 apiary 组')
+  assert.equal(gate.copy.reason, '当前用户不在 bee 组')
   assert.equal(gate.copy.authorizer, 'wheel 组成员')
-  assert.equal(gate.copy.command, 'sudo usermod -aG apiary alice')
+  assert.equal(gate.copy.command, 'sudo usermod -aG bee alice')
   // 不承诺这条命令对谁都成立：sudo 只接受 wheel 组账户的密码。
   assert.match(gate.copy.commandNote ?? '', /wheel/)
   assert.match(gate.copy.commandNote ?? '', /管理员代跑/)
@@ -63,14 +63,14 @@ test('组已写入但会话未刷新：不给加入与重试，只给退出与�
   assert.equal(gate.kind, 'blocked')
   if (gate.kind !== 'blocked') return
   assert.equal(gate.blocked, 'stale-group')
-  assert.equal(gate.copy.title, '已加入 apiary 组，当前会话未生效')
-  assert.equal(gate.copy.reason, '进程的补充组在登录时固定；磁盘上已有 apiary 组')
+  assert.equal(gate.copy.title, '已加入 bee 组，当前会话未生效')
+  assert.equal(gate.copy.reason, '进程的补充组在登录时固定；磁盘上已有 bee 组')
   assert.equal(
     gate.copy.recovery,
-    '注销并重新登录。或在终端执行 newgrp apiary，然后从该终端启动 Apiary',
+    '注销并重新登录。或在终端执行 newgrp bee，然后从该终端启动 Apiary',
   )
   assert.equal(gate.copy.impact, '本进程无法获得新组；重新打开 Apiary 也会复用旧实例')
-  assert.equal(gate.copy.command, 'newgrp apiary')
+  assert.equal(gate.copy.command, 'newgrp bee')
   assert.equal(gate.copy.commandNote, null)
   // 已在组里，再点「加入」只会得到 already；同一进程内重试也不可能成功。
   assert.equal(gate.copy.canJoin, false)
@@ -78,7 +78,7 @@ test('组已写入但会话未刷新：不给加入与重试，只给退出与�
   assert.equal(gate.copy.canExit, true)
 })
 
-test('会话已含 apiary 组却仍被拒绝：不归因成「不在组里」', () => {
+test('会话已含 bee 组却仍被拒绝：不归因成「不在组里」', () => {
   const gate = gateState('unavailable', denied, activeSession)
   assert.equal(gate.kind, 'blocked')
   if (gate.kind !== 'blocked') return
@@ -86,7 +86,7 @@ test('会话已含 apiary 组却仍被拒绝：不归因成「不在组里」', 
   assert.equal(gate.copy.title, '无法连接本机管理面')
   assert.equal(
     gate.copy.reason,
-    '当前会话已含 apiary 组，但仍被拒绝；检查网络注册表与 admin 密钥权限',
+    '当前会话已含 bee 组，但仍被拒绝；检查网络注册表与 admin 密钥权限',
   )
   assert.equal(gate.copy.canJoin, false)
   assert.equal(gate.copy.canRetry, true)
@@ -96,8 +96,8 @@ test('会话已含 apiary 组却仍被拒绝：不归因成「不在组里」', 
 test('会话有、配置无：按「不在组里」处理，不 panic', () => {
   const gate = gateState('unavailable', denied, {
     name: 'alice',
-    apiaryConfigured: false,
-    apiaryActive: true,
+    beeConfigured: false,
+    beeActive: true,
   })
   assert.equal(gate.kind, 'blocked')
   if (gate.kind !== 'blocked') return
@@ -110,7 +110,7 @@ test('读不到登录用户时仍走「不在组里」的保守分支', () => {
   assert.equal(gate.kind, 'blocked')
   if (gate.kind !== 'blocked') return
   assert.equal(gate.blocked, 'group')
-  assert.equal(gate.copy.command, 'sudo usermod -aG apiary <你的用户名>')
+  assert.equal(gate.copy.command, 'sudo usermod -aG bee <你的用户名>')
 })
 
 test('只有权限拒绝分支需要等登录用户落定', () => {
@@ -154,11 +154,11 @@ test('没有失败对象也拦在门外，而不是放行', () => {
 })
 
 test('回退命令用真实用户名，读不到时用占位符', () => {
-  assert.equal(joinGroupCommand('alice'), 'sudo usermod -aG apiary alice')
-  assert.equal(joinGroupCommand(null), 'sudo usermod -aG apiary <你的用户名>')
-  assert.equal(joinGroupCommand(''), 'sudo usermod -aG apiary <你的用户名>')
+  assert.equal(joinGroupCommand('alice'), 'sudo usermod -aG bee alice')
+  assert.equal(joinGroupCommand(null), 'sudo usermod -aG bee <你的用户名>')
+  assert.equal(joinGroupCommand(''), 'sudo usermod -aG bee <你的用户名>')
   for (const bad of ['alice; rm -rf /', 'a b', '$(id)', 'alice\nroot']) {
-    assert.equal(joinGroupCommand(bad), 'sudo usermod -aG apiary <你的用户名>', bad)
+    assert.equal(joinGroupCommand(bad), 'sudo usermod -aG bee <你的用户名>', bad)
   }
 })
 
@@ -187,7 +187,7 @@ test('重新检测的文案点明「重新登录」，成功文案说清 newgrp 
   assert.doesNotMatch(RETRY_STILL_BLOCKED, /newgrp/)
   // 成功加入组不等于本进程立刻可用：必须说清「重新登录继承」或「从终端启动」。
   assert.match(RELOGIN_HINT, /需要重新登录才会被本进程继承/)
-  assert.match(RELOGIN_HINT, /从执行 newgrp apiary 的终端启动/)
+  assert.match(RELOGIN_HINT, /从执行 newgrp bee 的终端启动/)
   assert.equal(AUTHORIZER, 'wheel 组成员')
 })
 

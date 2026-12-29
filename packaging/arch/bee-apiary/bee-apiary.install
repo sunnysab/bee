@@ -1,10 +1,7 @@
 post_install() {
-    if ! getent passwd bee >/dev/null; then
-        echo '警告：未找到 bee 账户。apiary.conf 需要它；'
-        echo '请先安装 bee-cli，再执行：'
-        echo '  sudo systemd-sysusers /usr/lib/sysusers.d/apiary.conf'
-    else
-        systemd-sysusers /usr/lib/sysusers.d/apiary.conf
+    if ! getent passwd bee >/dev/null || ! getent group bee >/dev/null; then
+        echo '未找到 bee 账户或组，请先修复 bee-cli。' >&2
+        return 1
     fi
     systemd-tmpfiles --create /usr/lib/tmpfiles.d/bee-apiary.conf
 
@@ -26,14 +23,14 @@ post_install() {
     fi
 
     echo 'Apiary 已安装，直接读取 /etc/bee/networks.d 并连接成员/admin socket。'
-    echo '把需要运行 Apiary 的用户加入 apiary 组（重新登录后生效），以读取 admin 密钥：'
+    echo '仅把受信任的管理员加入 bee 组（重新登录后生效），以读取 admin 密钥：'
     if [[ -n $login_user ]]; then
-        echo "  sudo usermod -aG apiary $login_user"
+        echo "  sudo usermod -aG bee $login_user"
     else
-        echo '  sudo usermod -aG apiary <user>'
+        echo '  sudo usermod -aG bee <user>'
         echo '（安装时未检测到登录用户；可在自己的图形会话里执行上面的命令）'
     fi
-    echo '也可以在 Apiary 界面点击「加入 apiary 组」，经管理员授权后自动完成。'
+    echo '如果能查看网络但不能管理，请核对当前会话的组成员资格和专用管理密钥权限。'
     echo '管理密钥与成员配置见 /usr/share/doc/bee-apiary/apiary-install.md。'
 }
 
@@ -43,7 +40,10 @@ pre_upgrade() {
 }
 
 post_upgrade() {
-    post_install
+    post_install || return 1
+    echo '从旧版升级时，先核对 bee 组成员，只保留获授权人员的管理访问。'
+    echo '已有目录和密钥不会自动迁移。请按安装指南将专用管理目录和管理密钥的属组改为 bee。'
+    echo '不要递归修改权限，也不要更改成员身份文件或治理根密钥的权限。'
 }
 
 pre_remove() {
@@ -51,5 +51,5 @@ pre_remove() {
 }
 
 post_remove() {
-    echo '已移除 Apiary。apiary 组、/var/lib/bee/apiary 与成员配置保留。'
+    echo '已移除 Apiary。bee 账户和组、/var/lib/bee/apiary 与成员配置保留。'
 }

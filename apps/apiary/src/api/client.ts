@@ -118,7 +118,7 @@ export const api = {
     invoke<PrepareOpResult>('management.prepare_op', params),
   /** 本机管理员身份与自身授权；不需要参数，服务端只回调用方自己的数据。 */
   managementSelf: () => invoke<ManagementSelf>('management.self'),
-  /** 用 apiary 组可读的 admin 私钥签管理 op 的签名输入（准备字节由 `prepare_op` 产出）。 */
+  /** 用 bee 组可读的 admin 私钥签管理 op 的签名输入（准备字节由 `prepare_op` 产出）。 */
   signOp: (signingInputBase64: string) =>
     invoke<SignOpResult>('apiary.sign_op', { signing_input_base64: signingInputBase64 }),
   /** 已签名 op 的本机状态；成员 socket 免认证，1 秒一次的轮询用它。 */

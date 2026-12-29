@@ -1,7 +1,7 @@
 //! 桌面端的节点链路：直接读取本机网络注册表并连接 bee socket。
 //!
 //! Apiary 以登录用户身份运行。网络注册表 `/etc/bee/networks.d` 是 root 所有的公开
-//! 元数据；成员与 admin socket 允许本机用户连接，admin 请求仍需用 apiary 组可读的
+//! 元数据；成员与 admin socket 允许本机用户连接，admin 请求仍需用 bee 组可读的
 //! 私钥完成挑战签名，私钥必须与网络注册项及成员配置的 `admin_public_key` 一致。
 //!
 //! 每次调用按需新建一条到成员或 admin socket 的连接，一条请求一次往返；请求与响应的

@@ -167,11 +167,11 @@ Arch 的用户态程序分成两个包，取代原来的单个 `bee`：
 | 包 | 内容 |
 | --- | --- |
 | `bee-cli` | `bee` 二进制、`bee@.service`、`bee-dns@.service`、`bee` 系统账户与 `/etc/bee`、`/etc/bee/member`、`/var/lib/bee`、`/run/bee` 的 tmpfiles、许可证 |
-| `bee-apiary` | `apiary` GUI、`apiary` 组与 `/var/lib/bee/apiary` 的 tmpfiles、polkit 规则、`.desktop` 与各档图标、[安装指南](../docs/apiary-install.md) |
+| `bee-apiary` | `apiary` GUI、 `/var/lib/bee/apiary` 的 tmpfiles、polkit 规则、`.desktop` 与各档图标、[安装指南](../docs/apiary-install.md) |
 
-`bee-apiary` 依赖 `bee-cli`（提供 `bee` 账户、成员/admin socket 和成员服务）。`apiary.conf`
-只创建 `apiary` 组；`/var/lib/bee/apiary` 为 `bee:apiary 0750`，供 `apiary` 组读取
-权限为 `0640` 的 admin 密钥。`bee-cli` 声明 `provides=('bee')` 与 `replaces=('bee')`：已安装旧 `bee`
+`bee-apiary` 依赖 `bee-cli`（提供 `bee` 账户和组、成员/admin socket 和成员服务），不安装独立的 sysusers 定义。
+tmpfiles 仅在新建时将 `/var/lib/bee/apiary` 设为 `bee:bee 0750`，供 `bee` 组读取
+权限为 `0640` 或 `0440` 的 admin 密钥。`bee-cli` 声明 `provides=('bee')` 与 `replaces=('bee')`：已安装旧 `bee`
 的机器 `pacman -Syu` 时由 pacman 自动换成 `bee-cli`，依赖 `bee` 的第三方配方也仍被满足。
 只有一个 `PKGBUILD`、靠 `pkgname=('bee-cli' 'bee-apiary')` 多包输出会把 GUI 的
 WebKitGTK/pnpm 依赖塞进 CLI 的构建环境，两个包依赖与架构面（GUI 只有 x86_64）也不同，
@@ -253,7 +253,7 @@ Debian 包将程序放到 `/usr/lib/bee/bee`，由 `/usr/bin/bee` 链接。模�
 
 手工安装使用 `scripts/install-bee.sh`，程序在 `/usr/local/libexec/bee/bee`，包装命令在 `/usr/local/bin/bee`。不要将手工安装与原生包混装，先用 `type -a bee` 和 `systemctl cat bee@.service` 确认实际程序和模板来源。
 
-以下以新实例 `office` 为例。安装会准备 `/etc/bee/networks.d`（root 所有，0755）、`/etc/bee/member` 和 `/var/lib/bee`（bee 所有，0711 以便 apiary 组穿越到受控子目录），并通过 tmpfiles 创建 `/run/bee`（bee 所有，0755）。只有在新实例目录尚不存在时才执行下面的初始化。已有实例保留身份、票据、治理状态和序号。
+以下以新实例 `office` 为例。安装会准备 `/etc/bee/networks.d`（root 所有，0755）、`/etc/bee/member` 和 `/var/lib/bee`（bee 所有，0711 以便 bee 组穿越到受控子目录），并通过 tmpfiles 创建 `/run/bee`（bee 所有，0755）。只有在新实例目录尚不存在时才执行下面的初始化。已有实例保留身份、票据、治理状态和序号。
 
 ```bash
 set -euo pipefail

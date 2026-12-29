@@ -69,7 +69,6 @@ if (( cli_only )); then
     exit 0
 fi
 
-copy_source "$repo/packaging/sysusers/apiary.conf"        "$here/bee-apiary/apiary.conf"
 copy_source "$repo/packaging/tmpfiles/bee-apiary.conf"    "$here/bee-apiary/bee-apiary.conf"
 copy_source "$repo/packaging/polkit/io.github.sunnysab.apiary.policy" \
     "$here/bee-apiary/io.github.sunnysab.apiary.policy"
@@ -95,7 +94,7 @@ fi
 install -Dm755 -- "$apiary" "$here/bee-apiary/apiary"
 (
     cd "$here/bee-apiary"
-    sha256sum apiary apiary.conf bee-apiary.conf \
+    sha256sum apiary bee-apiary.conf \
         io.github.sunnysab.apiary.policy join-group apiary.desktop \
         apiary-install.md 32x32.png 128x128.png 256x256.png 512x512.png apiary.svg \
         LICENSE > SOURCES
