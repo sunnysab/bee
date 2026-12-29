@@ -374,7 +374,18 @@ fn subnet_and_exit_returns_need_the_advertising_deliverer() {
     routes.note_return(destination, public, exit.id(), 100);
     assert!(routes.returns(exit.id(), public, destination, 100));
     assert!(!routes.returns(exit.id(), public, destination, 100 + RETURN_WINDOW_MS));
+    // 满表拒绝新地址对，但已登记的回程必须能刷新到新的截止时间。
+    for index in 1..MAX_RETURNS {
+        let peer = IpAddr::V4(std::net::Ipv4Addr::from(index as u32));
+        routes.note_return(destination, peer, exit.id(), 100);
+    }
+    assert_eq!(routes.returns.len(), MAX_RETURNS);
+    let extra: IpAddr = "8.8.8.8".parse().unwrap();
+    routes.note_return(destination, extra, exit.id(), 200);
+    assert!(!routes.returns(exit.id(), extra, destination, 200));
     routes.note_return(destination, public, exit.id(), 200);
+    assert!(routes.returns(exit.id(), public, destination, 100 + RETURN_WINDOW_MS));
+    assert!(!routes.returns(exit.id(), public, destination, 200 + RETURN_WINDOW_MS));
     // 只有公告该路由的那个邻居才能交付回程。
     assert!(routes.authorizes_return(exit.id(), public, destination, 200));
     assert!(!routes.authorizes_return(origin.id(), public, destination, 200));

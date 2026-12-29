@@ -531,14 +531,19 @@ impl Routes {
 
     /// Remember the reverse flow one subnet or exit packet is expected to produce.
     pub fn note_return(&mut self, source: IpAddr, destination: IpAddr, next: NodeId, now: u64) {
+        let key = (destination, source);
+        let route = (now.saturating_add(RETURN_WINDOW_MS), next);
         if self.returns.len() >= MAX_RETURNS {
+            if let Some(existing) = self.returns.get_mut(&key) {
+                *existing = route;
+                return;
+            }
             self.returns.retain(|_, (deadline, _)| *deadline > now);
             if self.returns.len() >= MAX_RETURNS {
                 return;
             }
         }
-        self.returns
-            .insert((destination, source), (now.saturating_add(RETURN_WINDOW_MS), next));
+        self.returns.insert(key, route);
     }
 
     /// Whether this receiver is waiting for that return, and from that exact peer.
