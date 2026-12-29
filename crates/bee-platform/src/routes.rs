@@ -24,7 +24,7 @@ use std::{
 const NAME_MAX: usize = 15;
 /// 单份物化意图按一份 Linux 路由快照预留空间。地址、主表与私有表路由、
 /// 策略源和 NAT 各占一个目标槽位，不能把同一预算分给每个集合各用一次。
-pub(crate) const VIEW_CAPACITY: usize = bee_interface::ROUTE_DUMP_CAPACITY;
+pub const VIEW_CAPACITY: usize = bee_interface::ROUTE_DUMP_CAPACITY;
 /// A wedged netlink request must not hang the runtime loop forever.
 const TIMEOUT: Duration = Duration::from_secs(5);
 // 路由变更逐条等待 ip，减少一批命令中累加的轮询等待。
@@ -58,6 +58,10 @@ pub struct Desired {
 impl Desired {
     /// Trust boundary: a desired state is checked whole before a single `ip` call.
     fn validate(&self) -> Result<()> {
+        self.validate_with_pools(&BTreeSet::new())
+    }
+
+    fn validate_with_pools(&self, pools: &BTreeSet<CidrPrefix>) -> Result<()> {
         if self.addresses.len()
             + self.routes.len()
             + self.peering_routes.len()
@@ -85,10 +89,10 @@ impl Desired {
                 reason: "address or prefix is not routable",
             }));
         }
-        // 一个地址同时是本机地址与该链路的目标会自相矛盾。
+        // 仅经独立授权的池路由可覆盖本机地址，内核 local 表仍保留精确主机地址。
         if self
             .routes
-            .iter()
+            .difference(pools)
             .any(|route| self.addresses.iter().any(|address| route.contains(*address)))
         {
             return Err(Error::Decode(DecodeError::InvalidValue {
@@ -251,7 +255,17 @@ impl Routes {
 
     /// Host requests share one deadline, including validation and every kernel operation.
     pub fn apply_host(&mut self, desired: &Desired, endpoints: &BTreeSet<IpAddr>, deadline: Instant) -> Result<()> {
-        desired.validate()?;
+        self.apply_host_with_pools(desired, &BTreeSet::new(), endpoints, deadline)
+    }
+
+    pub fn apply_host_with_pools(
+        &mut self,
+        desired: &Desired,
+        pools: &BTreeSet<CidrPrefix>,
+        endpoints: &BTreeSet<IpAddr>,
+        deadline: Instant,
+    ) -> Result<()> {
+        desired.validate_with_pools(pools)?;
         if self
             .accepted
             .as_ref()
@@ -267,6 +281,7 @@ impl Routes {
             return Err(Error::Host(HostError::HostRoutesContextRequired));
         };
         resource.validate(
+            pools,
             &desired.addresses,
             &desired.routes,
             &desired.peering_routes,
@@ -277,7 +292,7 @@ impl Routes {
             deadline,
         )?;
         *current = deadline;
-        self.apply(desired)
+        self.apply_validated(desired)
     }
 
     pub fn fence_host(&mut self, deadline: Instant) -> Result<()> {
@@ -325,6 +340,23 @@ impl Routes {
         self.version
     }
 
+    /// 显式宿主授权与有效治理池的交集。两个 CIDR 相交时，交集必为其中较小的一段。
+    pub fn host_pool_routes(
+        &self,
+        pools: impl Iterator<Item = CidrPrefix>,
+        blocked: BTreeSet<CidrPrefix>,
+        safe: impl Fn(CidrPrefix) -> bool,
+    ) -> BTreeSet<CidrPrefix> {
+        let Context::Host { resource, .. } = &self.context else {
+            return BTreeSet::new();
+        };
+        let grants = resource.pool_grants();
+        let blocked = crate::host::policy::disjoint(blocked);
+        crate::host::policy::pool_routes(&grants, pools, |p| {
+            !crate::host::policy::overlaps(&blocked, p) && safe(p)
+        })
+    }
+
     /// 当前宿主实例是否允许将此前缀引流到其 TUN。
     pub fn host_route_permitted(&self, prefix: CidrPrefix) -> bool {
         match &self.context {
@@ -339,6 +371,10 @@ impl Routes {
     /// kernel accepted and retrying the same version resumes instead of replaying.
     pub fn apply(&mut self, desired: &Desired) -> Result<()> {
         desired.validate()?;
+        self.apply_validated(desired)
+    }
+
+    fn apply_validated(&mut self, desired: &Desired) -> Result<()> {
         self.check_version(desired)?;
         let host = matches!(&self.context, Context::Host { .. });
         if !host && (!desired.peering_routes.is_empty() || !desired.peering_sources.is_empty()) {

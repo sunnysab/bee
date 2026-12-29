@@ -6,7 +6,7 @@ use bee_platform::{
         TIMEOUT,
         check::{HostCheck, HostCheckEvent},
     },
-    routes::{Desired, Routes},
+    routes::{Desired, Routes, VIEW_CAPACITY},
     tun::Tun,
 };
 use std::{
@@ -22,6 +22,7 @@ pub(super) struct HostIo {
     pub(super) tun: Tun,
     pub(super) send_cpu: crate::native::SendCpu,
     endpoints: BTreeSet<IpAddr>,
+    pool_routes: BTreeSet<bee_core::routing::CidrPrefix>,
     locals: BTreeSet<IpAddr>,
     next_check: u64,
     check: Option<HostCheck>,
@@ -139,6 +140,7 @@ impl HostIo {
             tun,
             send_cpu: Default::default(),
             endpoints: BTreeSet::new(),
+            pool_routes: BTreeSet::new(),
             locals: BTreeSet::new(),
             next_check: 0,
             check: None,
@@ -210,12 +212,14 @@ impl HostIo {
         wall: u64,
         now: u64,
     ) -> Result<bool> {
+        let deadline = Instant::now() + TIMEOUT;
         let endpoints = node.host_endpoints()?;
-        let mut routes: BTreeSet<bee_core::routing::CidrPrefix> = addresses
+        let member_routes: BTreeSet<bee_core::routing::CidrPrefix> = addresses
             .iter()
             .filter(|(_, owner)| **owner != node.id())
             .map(|(ip, _)| host_prefix(*ip))
             .collect();
+        let mut routes = member_routes.clone();
         // 有路由模块的节点都要把「判定有效的转接前缀」装进下发链路：客户端借别人的子网要装，
         // 网关转发自己发布的前缀也要装远端前缀。只有发布前缀的节点才会转发并对自己的前缀做
         // NAT，所以客户端那次 install 不带 masquerade/forward。
@@ -229,7 +233,10 @@ impl HostIo {
         // dropped and counted here, and the rest of the view still materializes.
         let mut conflicting = 0u64;
         let mut plan_lan_prefixes = BTreeSet::new();
+        let mut blocked = BTreeSet::new();
         if let Some(plan) = node.routing_plan() {
+            // 业务下一跳来自原始计划，宿主拒绝的转接前缀也不得经池路由重新引入。
+            blocked.extend(plan.routes.iter().copied());
             for prefix in &plan.routes {
                 if route_conflicts(*prefix, local, &endpoints) {
                     conflicting = conflicting.saturating_add(1);
@@ -327,6 +334,49 @@ impl HostIo {
             policy_table.is_some(),
             &applied_governance,
         ));
+        // 池只用于宿主引流。保留原有成员、Guest 与跨网业务判定，不生成下一跳。
+        let realm = node.config_realm();
+        let mut pools = node
+            .management_state()
+            .filter(|_| node.management_ready())
+            .into_iter()
+            .flat_map(|state| state.iter_pools())
+            .take(VIEW_CAPACITY + 1)
+            .collect::<Vec<_>>();
+        if pools.len() > VIEW_CAPACITY {
+            pools.clear();
+        }
+        pools.retain(|p| Some(p.realm) == realm);
+        blocked.extend(
+            routes
+                .difference(&member_routes)
+                .chain(&peering_routes)
+                .chain(&plan_lan_prefixes)
+                .copied(),
+        );
+        let families = [local.iter().any(IpAddr::is_ipv4), local.iter().any(IpAddr::is_ipv6)];
+        if blocked.len() > VIEW_CAPACITY || bee_core::ipam::validate_pools(&pools).is_err() {
+            pools.clear();
+        }
+        let pool_routes = self.routes.host_pool_routes(
+            pools
+                .into_iter()
+                .filter_map(|p| bee_core::routing::CidrPrefix::new(p.address, p.prefix_len).ok()),
+            blocked,
+            |prefix| {
+                families[usize::from(prefix.addr().is_ipv6())]
+                    && !bee_platform::host::guard::contains_endpoint(prefix, &endpoints)
+            },
+        );
+        if !pool_routes.is_empty() {
+            routes.retain(|route| {
+                !pool_routes
+                    .range(..=*route)
+                    .next_back()
+                    .is_some_and(|pool| pool.covers(route))
+            });
+            routes.extend(&pool_routes);
+        }
         if conflicting > 0 {
             node.record_drop_count(Error::Invalid("ROUTE_LOCAL_CONFLICT"), conflicting);
         }
@@ -344,8 +394,13 @@ impl HostIo {
             self.verified = false;
             node.withdraw_address_forwarding();
         })?;
-        let deadline = Instant::now() + TIMEOUT;
-        let changed = self.routes.version() != Some(desired.version);
+        if Instant::now() >= deadline {
+            self.verified = false;
+            node.withdraw_address_forwarding();
+            return Err(Error::Host(HostError::CheckDeadline));
+        }
+        // 相同内核前缀从池路由切换为普通路由时，也要重新核对 Guest 回程例外。
+        let changed = self.routes.version() != Some(desired.version) || self.pool_routes != pool_routes;
         // 新端点先做内存冲突检查；变更路由时 apply_host 会同步校验并安装新内容。
         // 已确认的视图在后台复查期间保持可用，首次确认或检查失败仍会拒绝转发。
         if !changed && self.endpoints != endpoints {
@@ -361,7 +416,7 @@ impl HostIo {
             })?;
         }
         if changed || self.endpoints != endpoints {
-            self.check_generation = self.check_generation.wrapping_add(1);
+            self.invalidate_check(node);
             self.endpoints = endpoints.clone();
             self.next_check = 0;
         }
@@ -369,7 +424,6 @@ impl HostIo {
             if self.locals.iter().any(|address| !desired.addresses.contains(address)) {
                 node.withdraw_guest_gateway_routes();
             }
-            node.withdraw_address_forwarding();
             let protected: BTreeSet<_> = desired
                 .addresses
                 .iter()
@@ -381,11 +435,12 @@ impl HostIo {
                 .collect();
             node.protect_host_routes(protected.clone(), true)?;
             self.routes
-                .apply_host(&desired, &endpoints, deadline)
+                .apply_host_with_pools(&desired, &pool_routes, &endpoints, deadline)
                 .inspect_err(|_| {
                     self.verified = false;
                     node.withdraw_address_forwarding();
                 })?;
+            self.pool_routes = pool_routes;
             self.locals = desired.addresses.clone();
             if applied_peering_routes {
                 super::super::runtime::startup_stage("peering_routes_applied");
@@ -410,6 +465,12 @@ impl HostIo {
             self.next_check = now.saturating_add(1_000);
         }
         confirm_host_routes(node, self.verified, address_version, desired.version)
+    }
+
+    fn invalidate_check(&mut self, node: &mut Node) {
+        self.verified = false;
+        self.check_generation = self.check_generation.wrapping_add(1);
+        node.withdraw_address_forwarding();
     }
 
     fn poll_host_check(&mut self, node: &mut Node) -> Result<()> {
@@ -566,6 +627,13 @@ mod tests {
         assert!(confirm_host_routes(node, true, version, 1).unwrap());
         node.confirm_address_forwarding(version).unwrap();
         assert_eq!(node.kernel_route_version(), Some(1));
+        let (tun, _peer) = Tun::test_pair().unwrap();
+        let mut host = HostIo::new(Routes::new(std::process::id(), 1, "test").unwrap(), tun);
+        host.verified = true;
+        host.invalidate_check(node);
+        assert!(!host.verified);
+        assert_eq!(host.check_generation, 1);
+        assert!(node.kernel_route_version().is_none());
         assert!(!confirm_host_routes(node, false, version, 1).unwrap());
         assert!(node.kernel_route_version().is_none());
         assert!(!node.managed_business_ready());
@@ -621,13 +689,14 @@ mod tests {
             )
             .unwrap();
         host.endpoints.insert("192.0.2.1".parse().unwrap());
-        host.check_generation = 2;
+        host.invalidate_check(node);
+        assert_eq!(host.check_generation, 2);
         while host.check_pending {
             host.poll_host_check(node).unwrap();
             std::thread::yield_now();
         }
-        assert!(host.verified);
-        assert!(node.managed_business_ready());
+        assert!(!host.verified);
+        assert!(!node.managed_business_ready());
 
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         host.check_pending = true;
@@ -645,8 +714,8 @@ mod tests {
             host.poll_host_check(node).unwrap();
             std::thread::yield_now();
         }
-        assert!(host.verified);
-        assert!(node.managed_business_ready());
+        assert!(!host.verified);
+        assert!(!node.managed_business_ready());
 
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         host.check_pending = true;

@@ -246,6 +246,8 @@ fn deserialize_gso<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::re
 pub struct Config {
     pub tun_name: String,
     pub allowed_prefixes: Vec<Prefix>,
+    explicit_prefixes: bool,
+    pub(super) guest_routes: super::guest::GatewayRoutes,
     pub coexist: Vec<Coexist>,
     pub peering_routing: Option<PeeringRouting>,
     /// 缺省为自动协商，显式值指定是否强制启用。
@@ -269,6 +271,19 @@ impl Config {
                 .allowed_prefixes
                 .iter()
                 .any(|allowed| allowed.contains(route.addr()) && allowed.length <= route.prefix_len())
+    }
+
+    /// 内建地址范围不授予整段引流权限。相邻授权仅在完整覆盖父段时折叠。
+    pub(crate) fn pool_grants(&self) -> BTreeSet<CidrPrefix> {
+        if !self.explicit_prefixes {
+            return BTreeSet::new();
+        }
+        aggregate(
+            self.allowed_prefixes
+                .iter()
+                .filter_map(|p| CidrPrefix::new(p.address, p.length).ok())
+                .collect(),
+        )
     }
 
     /// 核对策略路由规则的容量、优先区间和源/导入前缀授权。
@@ -327,6 +342,8 @@ impl Config {
     pub fn defaults() -> Result<Self> {
         Ok(Self {
             tun_name: DEFAULT_TUN_NAME.to_owned(),
+            explicit_prefixes: false,
+            guest_routes: Default::default(),
             allowed_prefixes: DEFAULT_PREFIXES.into_iter().map(Prefix::parse).collect::<Result<_>>()?,
             coexist: Vec::new(),
             peering_routing: None,
@@ -371,6 +388,8 @@ impl Config {
         }
         Ok(Self {
             tun_name: tun_name(&raw.tun_name)?,
+            explicit_prefixes: true,
+            guest_routes: Default::default(),
             allowed_prefixes: prefixes(&raw.allowed_prefixes)?,
             coexist: raw.coexist,
             peering_routing: raw.peering_routing,
@@ -488,7 +507,7 @@ impl Config {
     }
 
     /// Bounded sets, before either half looks at a single entry.
-    fn check_limits(
+    pub(super) fn check_limits(
         &self,
         addresses: &BTreeSet<IpAddr>,
         routes: &BTreeSet<CidrPrefix>,
@@ -505,6 +524,75 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// 去掉已被父段覆盖的条目，保证查找时只需检查紧邻项。
+pub(crate) fn disjoint(prefixes: BTreeSet<CidrPrefix>) -> BTreeSet<CidrPrefix> {
+    let mut result = BTreeSet::<CidrPrefix>::new();
+    for p in prefixes {
+        if !result.last().is_some_and(|prev| prev.covers(&p)) {
+            result.insert(p);
+        }
+    }
+    result
+}
+
+pub(crate) fn covers(prefixes: &BTreeSet<CidrPrefix>, prefix: CidrPrefix) -> bool {
+    prefixes
+        .range(..=prefix)
+        .next_back()
+        .is_some_and(|prev| prev.covers(&prefix))
+}
+
+pub(crate) fn overlaps(prefixes: &BTreeSet<CidrPrefix>, prefix: CidrPrefix) -> bool {
+    covers(prefixes, prefix) || prefixes.range(prefix..).next().is_some_and(|next| prefix.covers(next))
+}
+
+pub(crate) fn pool_routes(
+    grants: &BTreeSet<CidrPrefix>,
+    pools: impl Iterator<Item = CidrPrefix>,
+    safe: impl Fn(CidrPrefix) -> bool,
+) -> BTreeSet<CidrPrefix> {
+    let mut routes = BTreeSet::new();
+    // 两组前缀各自不重叠。每个授权最多在一个更大的池中被枚举一次。
+    for pool in pools {
+        let mut add = |prefix: CidrPrefix| {
+            if prefix.prefix_len() < if prefix.addr().is_ipv4() { 32 } else { 128 } && safe(prefix) {
+                routes.insert(prefix);
+            }
+        };
+        if covers(grants, pool) {
+            add(pool);
+        } else {
+            for &grant in grants.range(pool..).take_while(|grant| pool.covers(grant)) {
+                add(grant);
+            }
+        }
+    }
+    aggregate(routes)
+}
+
+/// 输入为互不重叠、按地址排序的前缀。只有同一个父段的左右两半才能消去边界。
+pub(crate) fn aggregate(prefixes: BTreeSet<CidrPrefix>) -> BTreeSet<CidrPrefix> {
+    let mut merged = BTreeSet::<CidrPrefix>::new();
+    for mut right in prefixes {
+        while let Some(&left) = merged.last() {
+            let len = right.prefix_len();
+            if len <= 1 || left.prefix_len() != len {
+                break;
+            }
+            let Ok(parent) = CidrPrefix::new(left.addr(), len - 1) else {
+                break;
+            };
+            if !parent.covers(&right) || !parent.routable() {
+                break;
+            }
+            merged.pop_last();
+            right = parent;
+        }
+        merged.insert(right);
+    }
+    merged
 }
 
 /// Pins the parent of `path` level by level and returns it with the final plain name, so the
@@ -935,6 +1023,33 @@ mod tests {
 
     #[test]
     fn prefixes_are_parsed_private_and_disjoint() {
+        assert!(Config::defaults().unwrap().pool_grants().is_empty());
+        let left = CidrPrefix::new("10.7.0.0".parse().unwrap(), 17).unwrap();
+        let right = CidrPrefix::new("10.7.128.0".parse().unwrap(), 17).unwrap();
+        let whole = Config::parse(&single("10.7.0.0/16")).unwrap().pool_grants();
+        assert_eq!(pool_routes(&whole, [right, left].into_iter(), |_| true), whole);
+        let blocked = disjoint(BTreeSet::from([
+            left,
+            CidrPrefix::new("10.6.0.0".parse().unwrap(), 15).unwrap(),
+        ]));
+        assert!(pool_routes(&whole, [left, right].into_iter(), |p| !overlaps(&blocked, p)).is_empty());
+        assert!(overlaps(&BTreeSet::from([right]), *whole.first().unwrap()));
+        assert_eq!(
+            pool_routes(&whole, [left, right].into_iter(), |p| p != right),
+            BTreeSet::from([left])
+        );
+        assert_eq!(
+            pool_routes(&BTreeSet::from([right]), whole.into_iter(), |_| true),
+            BTreeSet::from([right])
+        );
+        let split = Config::parse(&document("tun0", &["10.7.128.0/17", "10.7.0.0/17", "10.8.0.0/17"])).unwrap();
+        assert_eq!(
+            split.pool_grants(),
+            BTreeSet::from([
+                CidrPrefix::new("10.7.0.0".parse().unwrap(), 16).unwrap(),
+                CidrPrefix::new("10.8.0.0".parse().unwrap(), 17).unwrap(),
+            ])
+        );
         for prefix in [
             "10.0.0.0/8",
             "172.16.0.0/12",

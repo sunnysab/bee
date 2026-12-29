@@ -100,6 +100,7 @@ struct State {
 
 #[derive(Debug, Clone)]
 struct Accepted {
+    pools: BTreeSet<CidrPrefix>,
     addresses: BTreeSet<IpAddr>,
     routes: BTreeSet<CidrPrefix>,
     peering_routes: BTreeSet<CidrPrefix>,
@@ -180,6 +181,8 @@ impl RouteKind {
 
 /// 与宿主资源的可变状态分离，供后台线程核对一次已安装的内容。
 pub struct MaterializedCheck {
+    pools: BTreeSet<CidrPrefix>,
+    gateway: super::guest::GatewayRoutes,
     index: u32,
     name: String,
     addresses: BTreeSet<IpAddr>,
@@ -194,6 +197,8 @@ impl MaterializedCheck {
     #[doc(hidden)]
     pub fn test_empty() -> Self {
         Self {
+            pools: BTreeSet::new(),
+            gateway: Default::default(),
             index: 0,
             name: "test".to_owned(),
             addresses: BTreeSet::new(),
@@ -215,8 +220,14 @@ impl MaterializedCheck {
     }
 
     pub fn run(self, deadline: Instant) -> Result<bool> {
-        let snapshot = Snapshot::read(deadline, Some((self.index, &self.name)))?;
-        let observation = snapshot.foreign(self.index, &self.name)?;
+        let (snapshot, observation) = Snapshot::member(
+            deadline,
+            self.index,
+            &self.name,
+            &self.gateway,
+            &self.pools,
+            &self.addresses,
+        )?;
         conflicts(
             &observation,
             &self.addresses,
@@ -242,7 +253,162 @@ impl MaterializedCheck {
     }
 }
 
+fn matches_return(row: &Value, device: &str, source: Option<IpAddr>, metric: u32) -> bool {
+    row.get("dev").and_then(Value::as_str) == Some(device)
+        && row.get("metric").and_then(Value::as_u64) == Some(u64::from(metric))
+        && match (row.get("prefsrc"), source) {
+            (None, None) => true,
+            (Some(value), Some(ip)) => value.as_str().and_then(|s| s.parse::<IpAddr>().ok()) == Some(ip),
+            _ => false,
+        }
+}
+
+/// 仅在安装结果未知时核对该代的精确主表路由。不同 metric 的同目的路由不属于本次操作。
+pub(super) fn return_installed(remote: IpAddr, entry: &super::guest::GatewayRoute) -> Result<bool> {
+    entry.device.check()?;
+    let deadline = Instant::now() + super::TIMEOUT;
+    let family = if remote.is_ipv4() { "-4" } else { "-6" };
+    let args = [
+        "-j",
+        "-N",
+        family,
+        "route",
+        "show",
+        "table",
+        "main",
+        "exact",
+        &remote.to_string(),
+    ]
+    .map(str::to_owned);
+    let rows = ip_json(&pin_ip()?, HostError::GuestTunLost, &args, deadline)?;
+    let mut found = false;
+    for row in rows.as_array().ok_or(Error::Host(HostError::SnapshotMalformed))? {
+        if row.get("metric").and_then(Value::as_u64) != Some(u64::from(entry.metric)) {
+            continue;
+        }
+        if found
+            || row.get("dst").and_then(Value::as_str).and_then(|v| v.parse().ok()) != Some(remote)
+            || row.get("protocol").and_then(Value::as_str).and_then(|v| v.parse().ok())
+                != Some(super::guest::GUEST_PROTOCOL)
+            || !matches_return(row, entry.device.name(), entry.source, entry.metric)
+            || [
+                "gateway",
+                "via",
+                "multipath",
+                "nexthops",
+                "nhid",
+                "encap",
+                "from",
+                "tos",
+            ]
+            .iter()
+            .any(|k| row.get(k).is_some())
+        {
+            return Err(Error::Host(HostError::RouteConflict));
+        }
+        found = true;
+    }
+    Ok(found)
+}
+
 impl Snapshot {
+    fn member(
+        deadline: Instant,
+        index: u32,
+        name: &str,
+        gateway: &super::guest::GatewayRoutes,
+        pools: &BTreeSet<CidrPrefix>,
+        addresses: &BTreeSet<IpAddr>,
+    ) -> Result<(Self, Observation)> {
+        loop {
+            let (revision, owned) = gateway.snapshot(deadline)?;
+            let snapshot = Self::read(deadline, Some((index, name)))?;
+            let mut observation = snapshot.foreign(index, name)?;
+            let checked = snapshot.check_returns(&owned, pools, addresses, &mut observation, deadline);
+            if gateway.current(revision, deadline)? {
+                checked?;
+                return Ok((snapshot, observation));
+            }
+        }
+    }
+
+    fn check_returns(
+        &self,
+        owned: &BTreeMap<IpAddr, super::guest::GatewayRoute>,
+        pools: &BTreeSet<CidrPrefix>,
+        addresses: &BTreeSet<IpAddr>,
+        observation: &mut Observation,
+        deadline: Instant,
+    ) -> Result<()> {
+        if owned.is_empty() {
+            return Ok(());
+        }
+        let mut found = BTreeSet::new();
+        let mut returns = BTreeSet::new();
+        let mut checked = BTreeSet::new();
+        for route in self.v4.iter().chain(&self.v6) {
+            let ip = route.destination;
+            let Some(entry) = owned.get(&ip) else { continue };
+            if route.table != 254 || route.prefix_len != if ip.is_ipv4() { 32 } else { 128 } {
+                continue;
+            }
+            if !found.insert(ip)
+                || addresses.contains(&ip)
+                || route.protocol != super::guest::GUEST_PROTOCOL
+                || installed_route(route, entry.device.index(), ip.is_ipv6())?.is_none()
+            {
+                return Err(Error::Host(HostError::RouteConflict));
+            }
+            if checked.insert(entry.device.index()) {
+                entry.device.check()?;
+            }
+            if super::policy::covers(pools, route_destination(route, ip.is_ipv6())?) {
+                returns.insert((ip, route.prefix_len));
+            }
+        }
+        if found.len() != owned.len() {
+            return Err(Error::Host(HostError::GuestTunLost));
+        }
+        // RouteInfo 不包含 RTA_PREFSRC 和 metric。按族批量读取主表，复核实际源和安装代次。
+        let pin = pin_ip()?;
+        for (v6, family) in [(false, "-4"), (true, "-6")] {
+            if !owned.keys().any(|ip| ip.is_ipv6() == v6) {
+                continue;
+            }
+            let args = [
+                "-j",
+                "-N",
+                family,
+                "route",
+                "show",
+                "table",
+                "main",
+                "proto",
+                &super::guest::GUEST_PROTOCOL.to_string(),
+            ]
+            .map(str::to_owned);
+            let rows = ip_json(&pin, HostError::GuestTunLost, &args, deadline)?;
+            for row in rows.as_array().ok_or(Error::Host(HostError::SnapshotMalformed))? {
+                let Some(ip) = row
+                    .get("dst")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<IpAddr>().ok())
+                else {
+                    continue;
+                };
+                let Some(entry) = owned.get(&ip) else { continue };
+                if !found.remove(&ip) || !matches_return(row, entry.device.name(), entry.source, entry.metric) {
+                    return Err(Error::Host(HostError::RouteConflict));
+                }
+            }
+        }
+        if !found.is_empty() {
+            return Err(Error::Host(HostError::GuestTunLost));
+        }
+        observation.routes.retain(|prefix| !returns.remove(prefix));
+        Ok(())
+    }
+
     fn read(deadline: Instant, owned: Option<(u32, &str)>) -> Result<Self> {
         let addresses = bee_interface::addresses(deadline)?;
         let mut links = std::collections::BTreeMap::<u32, LinkSnapshot>::new();
@@ -330,8 +496,13 @@ impl Snapshot {
         let mut installed_peering_routes = BTreeSet::new();
         for (routes, ipv6) in [(&self.v4, false), (&self.v6, true)] {
             for route in routes {
-                if let Some(prefix) = installed_route(route, index, ipv6)? {
-                    installed_routes.insert(prefix);
+                if route.interface == Some(index) && route.table == 254 && route_destination(route, ipv6)?.routable() {
+                    let Some(prefix) = installed_route(route, index, ipv6)? else {
+                        return Ok(false);
+                    };
+                    if !installed_routes.insert(prefix) {
+                        return Ok(false);
+                    }
                 }
                 if let Some(table) = peering_table
                     && let Some(prefix) = installed_route_in_table(route, index, ipv6, table)?
@@ -340,7 +511,7 @@ impl Snapshot {
                 }
             }
         }
-        Ok(routes.is_subset(&installed_routes) && peering_routes.is_subset(&installed_peering_routes))
+        Ok(routes == &installed_routes && peering_routes == &installed_peering_routes)
     }
 }
 
@@ -805,6 +976,10 @@ impl Resource {
     }
 
     /// 宿主策略是否允许将该路由前缀引流到自有链路。
+    pub(crate) fn pool_grants(&self) -> BTreeSet<CidrPrefix> {
+        self.config.pool_grants()
+    }
+
     pub fn allows_route(&self, prefix: CidrPrefix) -> bool {
         self.config.allows_route(prefix)
     }
@@ -825,6 +1000,7 @@ impl Resource {
     #[allow(clippy::too_many_arguments)]
     pub fn validate(
         &self,
+        pools: &BTreeSet<CidrPrefix>,
         addresses: &BTreeSet<IpAddr>,
         routes: &BTreeSet<CidrPrefix>,
         peering_routes: &BTreeSet<CidrPrefix>,
@@ -837,12 +1013,41 @@ impl Resource {
         // 先核对宿主授权；越权视图不进入内核快照检查。
         let mut all_routes = routes.clone();
         all_routes.extend(peering_routes.iter().copied());
-        self.config.check_addresses(addresses, &all_routes, endpoints)?;
+        self.config.check_limits(addresses, &all_routes, endpoints)?;
+        let grants = self.pool_grants();
+        let ordinary: BTreeSet<_> = all_routes.difference(pools).copied().collect();
+        let blocked = super::policy::disjoint(
+            ordinary
+                .iter()
+                .chain(masquerade)
+                .copied()
+                .filter(|p| !p.is_default())
+                .collect(),
+        );
+        if !pools.is_subset(routes)
+            || super::policy::disjoint(pools.clone()).len() != pools.len()
+            || pools.iter().any(|p| {
+                p.is_default()
+                    || !p.routable()
+                    || p.prefix_len() == if p.addr().is_ipv4() { 32 } else { 128 }
+                    || !super::policy::covers(&grants, *p)
+                    || super::policy::overlaps(&blocked, *p)
+            })
+        {
+            return Err(Error::Invalid("HOST_POOL_ROUTE_CONFLICT"));
+        }
+        self.config.check_addresses(addresses, &ordinary, endpoints)?;
         self.config.check_peering(peering_sources, peering_routes)?;
-        self.config.check_gateway(&all_routes, masquerade, forward, endpoints)?;
+        self.config.check_gateway(&ordinary, masquerade, forward, endpoints)?;
         self.check()?;
-        let snapshot = self.snapshot(deadline)?;
-        let observation = snapshot.foreign(self.index, &self.name)?;
+        let (snapshot, observation) = Snapshot::member(
+            deadline,
+            self.index,
+            &self.name,
+            &self.config.guest_routes,
+            pools,
+            addresses,
+        )?;
         // 其他接口和其他表已占用的快照空间不能再分给本次下发。主表与私有表
         // 可以包含同一前缀，内核会返回两条记录；本机地址还会产生 local 路由。
         for (existing, ipv4) in [(&snapshot.v4, true), (&snapshot.v6, false)] {
@@ -880,6 +1085,7 @@ impl Resource {
             return Err(Error::Host(HostError::TunLost));
         }
         state.accepted = Some(Accepted {
+            pools: pools.clone(),
             addresses: addresses.clone(),
             routes: routes.clone(),
             peering_routes: peering_routes.clone(),
@@ -899,6 +1105,13 @@ impl Resource {
         endpoints: &BTreeSet<IpAddr>,
     ) -> MaterializedCheck {
         MaterializedCheck {
+            pools: self
+                .lock()
+                .accepted
+                .as_ref()
+                .map(|a| a.pools.clone())
+                .unwrap_or_default(),
+            gateway: self.config.guest_routes.clone(),
             index: self.index,
             name: self.name.clone(),
             addresses: addresses.clone(),
@@ -936,7 +1149,14 @@ impl Resource {
         };
         self.check()?;
         if let Some(accepted) = &install {
-            let observation = self.observe(deadline)?;
+            let (_, observation) = Snapshot::member(
+                deadline,
+                self.index,
+                &self.name,
+                &self.config.guest_routes,
+                &accepted.pools,
+                &accepted.addresses,
+            )?;
             conflicts(
                 &observation,
                 &accepted.addresses,
@@ -1173,16 +1393,6 @@ impl Resource {
             return Err(lost(&mut state, HostError::TunName));
         }
         Ok(())
-    }
-
-    /// Reads current host addresses and all routing tables within one deadline.
-    /// The write side stays on exact host routes in the main table; this is read-only inspection.
-    fn observe(&self, deadline: Instant) -> Result<Observation> {
-        self.snapshot(deadline)?.foreign(self.index, &self.name)
-    }
-
-    fn snapshot(&self, deadline: Instant) -> Result<Snapshot> {
-        Snapshot::read(deadline, Some((self.index, &self.name)))
     }
 
     fn read_json(&self, kind: HostError, args: &[String], deadline: Instant) -> Result<Value> {
@@ -2605,6 +2815,7 @@ mod tests {
 
     fn accepted(addresses: &[&str], routes: &[&str], endpoints: &[&str]) -> Accepted {
         Accepted {
+            pools: BTreeSet::new(),
             addresses: set(addresses),
             routes: prefixes(routes),
             peering_routes: BTreeSet::new(),
@@ -3108,6 +3319,28 @@ priority = 5200";
                 .contains(4, "bee0", &addresses, &routes, &BTreeSet::new(), None)
                 .unwrap()
         );
+        snapshot.v4.push(route_info("10.7.0.0/16", Some(4)));
+        assert!(
+            !snapshot
+                .contains(4, "bee0", &addresses, &routes, &BTreeSet::new(), None)
+                .unwrap(),
+            "撤回的聚合前缀仍在主表"
+        );
+        snapshot.v4.pop();
+        let gateway = super::super::guest::GatewayRoutes::default();
+        let _live = gateway.check_stale_release("10.7.128.4".parse().unwrap());
+        let deadline = Instant::now() + super::super::TIMEOUT;
+        let owned = gateway.snapshot(deadline).unwrap().1;
+        assert_eq!(
+            failure(snapshot.check_returns(&owned, &routes, &addresses, &mut Observation::default(), deadline)),
+            "GuestTunLost"
+        );
+        let row = serde_json::json!({"dev":"guest0", "prefsrc":"10.7.0.1", "metric":7});
+        let source = Some("10.7.0.1".parse().unwrap());
+        assert!(matches_return(&row, "guest0", source, 7));
+        assert!(!matches_return(&row, "guest1", source, 7));
+        assert!(!matches_return(&row, "guest0", Some("10.7.0.2".parse().unwrap()), 7));
+        assert!(!matches_return(&row, "guest0", source, 8));
         let observed = snapshot.v6.clone();
         for replacement in [
             vec![],
@@ -3138,6 +3371,25 @@ priority = 5200";
 
     #[test]
     fn guest_binding_refuses_host_routes_in_any_table_before_install() {
+        let remote = "10.240.1.2".parse().unwrap();
+        let mut full = vec![
+            RouteInfo {
+                table: 100,
+                ..route_info("10.8.0.0/16", Some(6))
+            };
+            bee_interface::ROUTE_DUMP_CAPACITY
+        ];
+        assert_eq!(
+            failure(super::super::guest::check_return_slot(&full, remote)),
+            "RouteLimit"
+        );
+        full.pop();
+        assert!(super::super::guest::check_return_slot(&full, remote).is_ok());
+        full[0] = route_info("10.240.1.2", Some(8));
+        assert_eq!(
+            failure(super::super::guest::check_return_slot(&full, remote)),
+            "RouteConflict"
+        );
         let config = Config::defaults().unwrap();
         let addresses = set(&["10.240.1.3", "fd42:7::3"]);
         let routes = prefixes(&["10.240.1.2", "fd42:7::2"]);
@@ -3558,6 +3810,7 @@ priority = 5200";
                 dead: false,
                 forwarding_written: BTreeSet::new(),
                 accepted: Some(Accepted {
+                    pools: BTreeSet::new(),
                     addresses: set(&["10.7.0.1"]),
                     routes: prefixes(&["10.7.0.2/32"]),
                     peering_routes: BTreeSet::new(),
@@ -3686,6 +3939,83 @@ priority = 5200";
         )
         .unwrap();
         let deadline = || Instant::now() + super::super::TIMEOUT;
+        // 内核已接受请求，但调用者只收到超时；同目的、不同代次的路由必须保留。
+        ip(&["link", "set", "lo", "up"]);
+        let device = super::super::guest::Device::open("lo").unwrap();
+        let guest = "10.240.1.5".parse().unwrap();
+        let result = super::super::guest::Network::install_return(device, guest, None, &config, |args| {
+            ip(&args.iter().map(String::as_str).collect::<Vec<_>>());
+            ip(&[
+                "route",
+                "add",
+                "10.240.1.5/32",
+                "dev",
+                "lo",
+                "proto",
+                "67",
+                "metric",
+                "8000",
+            ]);
+            Err(Error::Host(HostError::GuestOwnedNetworkCommandTimeout))
+        });
+        assert!(matches!(
+            result,
+            Err(Error::Host(HostError::GuestOwnedNetworkCommandTimeout))
+        ));
+        let remaining: Value = serde_json::from_slice(&ip(&["-j", "route", "show", "exact", "10.240.1.5/32"])).unwrap();
+        assert_eq!(remaining.as_array().unwrap().len(), 1, "超时后本代路由仍在");
+        assert_eq!(remaining[0]["metric"], 8000);
+        ip(&[
+            "route",
+            "del",
+            "10.240.1.5/32",
+            "dev",
+            "lo",
+            "proto",
+            "67",
+            "metric",
+            "8000",
+        ]);
+        let guest6 = "fd42:7::5".parse().unwrap();
+        let source = "::1".parse().unwrap();
+        for installed in [false, true] {
+            let result = super::super::guest::Network::install_return(device, guest6, Some(source), &config, |args| {
+                if installed {
+                    ip(&args.iter().map(String::as_str).collect::<Vec<_>>());
+                }
+                Err(Error::Host(HostError::GuestOwnedNetworkCommandTimeout))
+            });
+            assert!(matches!(
+                result,
+                Err(Error::Host(HostError::GuestOwnedNetworkCommandTimeout))
+            ));
+            assert!(ip(&["-6", "route", "show", "exact", "fd42:7::5/128"]).is_empty());
+            assert!(config.guest_routes.snapshot(deadline()).unwrap().1.is_empty());
+        }
+        // 同一目的、设备、协议和 metric 也不能代替首选源校验。
+        let other = Config::defaults().unwrap();
+        let conflict = super::super::guest::Network::install_return(device, guest, None, &other, |args| {
+            let mut changed = args.iter().map(String::as_str).collect::<Vec<_>>();
+            changed.extend(["src", "127.0.0.1"]);
+            ip(&changed);
+            Err(Error::Host(HostError::GuestOwnedNetworkCommandTimeout))
+        });
+        assert!(matches!(conflict, Err(Error::Host(HostError::RouteConflict))));
+        assert!(!ip(&["route", "show", "exact", "10.240.1.5/32"]).is_empty());
+        assert!(!other.guest_routes.current(1, deadline()).unwrap());
+        ip(&[
+            "route",
+            "del",
+            "10.240.1.5/32",
+            "dev",
+            "lo",
+            "proto",
+            "67",
+            "metric",
+            "1",
+            "src",
+            "127.0.0.1",
+        ]);
         let sources = BTreeSet::from([CidrPrefix::new("10.7.0.0".parse().unwrap(), 16).unwrap()]);
         let imports = BTreeSet::from([CidrPrefix::new("10.99.0.0".parse().unwrap(), 16).unwrap()]);
 
@@ -4250,22 +4580,22 @@ fallback_priority = 10256";
             v6: vec![],
         };
         let empty_addresses = BTreeSet::<IpAddr>::new();
-        let empty_routes = BTreeSet::<CidrPrefix>::new();
+        let main_routes = prefixes(&["10.97.0.0/16"]);
         let peering = prefixes(&["10.99.0.0/16"]);
         assert!(
             snapshot
-                .contains(4, "bee0", &empty_addresses, &empty_routes, &peering, Some(100))
+                .contains(4, "bee0", &empty_addresses, &main_routes, &peering, Some(100))
                 .unwrap()
         );
         assert!(
             !snapshot
-                .contains(4, "bee0", &empty_addresses, &empty_routes, &peering, Some(101))
+                .contains(4, "bee0", &empty_addresses, &main_routes, &peering, Some(101))
                 .unwrap()
         );
         snapshot.v4[0].protocol = 0;
         assert!(
             !snapshot
-                .contains(4, "bee0", &empty_addresses, &empty_routes, &peering, Some(100))
+                .contains(4, "bee0", &empty_addresses, &main_routes, &peering, Some(100))
                 .unwrap(),
             "a private-table route without the Bee protocol marker must not be adopted"
         );
@@ -4276,7 +4606,7 @@ fallback_priority = 10256";
                     4,
                     "bee0",
                     &empty_addresses,
-                    &empty_routes,
+                    &main_routes,
                     &prefixes(&["10.97.0.0/16"]),
                     Some(100)
                 )
@@ -4285,7 +4615,7 @@ fallback_priority = 10256";
         snapshot.v4[0].has_gateway = true;
         assert!(
             !snapshot
-                .contains(4, "bee0", &empty_addresses, &empty_routes, &peering, Some(100))
+                .contains(4, "bee0", &empty_addresses, &main_routes, &peering, Some(100))
                 .unwrap()
         );
     }
